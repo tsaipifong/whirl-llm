@@ -112,6 +112,15 @@ inline Sustain sustainFromEnv(const char* seg, const char* gap) {
     if (gap != nullptr && *gap != '\0') s.valid = s.valid && parseSeconds(gap, -1e-9, 600.0, s.gap_s);
     return s;
 }
+// v0252-attnsx round 9: WHIRL_KT_BENCH_SUSTAIN_COPY (sustained mode only): unset / "0" = off; "1" = before EVERY attention call the
+// KG-3 copy of the forward (kv_dq_rows_r of keys 0 .. L - 1 from a q8 cache into the f16 rows the call reads; src/ops/attention.cpp
+// dqRange(0, rows)), event-timed on its own; anything else = invalid (refused). Needs contiguous pages (the copy writes rows in order).
+enum class Copy { off, on, invalid };
+inline Copy copyFromEnv(const char* v) {
+    if (v == nullptr || *v == '\0') return Copy::off;
+    const std::string s = v;
+    return s == "0" ? Copy::off : s == "1" ? Copy::on : Copy::invalid;
+}
 // the arm ('A' / 'B') of segment k (0..3) of round rd (0-based): A B B A for even rd, B A A B for odd rd (the SXAB order)
 inline char sustainArm(int rd, int k) {
     const bool outer = k == 0 || k == 3;

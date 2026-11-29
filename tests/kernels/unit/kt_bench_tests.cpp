@@ -1376,6 +1376,10 @@ static void test_sx_arm_env() {
         for (int rd = 0; rd < 4; ++rd)
             for (int k = 0; k < 4; ++k) (sxarm::sustainArm(rd, k) == 'A' ? na : nb)++;
         check("sxsus: each arm runs half of the segments and first in half of the rounds", na == 8 && nb == 8 && sxarm::sustainArm(0, 0) != sxarm::sustainArm(1, 0));
+        check("sxcopy (round 9): unset / '' / 0 -> off, 1 -> on, other -> invalid",
+              sxarm::copyFromEnv(nullptr) == sxarm::Copy::off && sxarm::copyFromEnv("") == sxarm::Copy::off && sxarm::copyFromEnv("0") == sxarm::Copy::off &&
+                  sxarm::copyFromEnv("1") == sxarm::Copy::on && sxarm::copyFromEnv("yes") == sxarm::Copy::invalid &&
+                  sxarm::copyFromEnv("2") == sxarm::Copy::invalid && sxarm::copyFromEnv(" 1") == sxarm::Copy::invalid);
         check("sxsus: clockMhz = cycles / ticks * 100 (2267 MHz example of 2026-11-07)", std::fabs(sxarm::clockMhz(113350, 5000) - 2267.0) < 1e-9 &&
                                                                                            sxarm::clockMhz(1, 0) < 0);
     }

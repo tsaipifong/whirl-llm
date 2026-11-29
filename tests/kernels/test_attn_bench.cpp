@@ -569,6 +569,21 @@ static void benchSx1151(Ctx& c) {
     const sxarm::Sustain sus = sxarm::sustainFromEnv(std::getenv("WHIRL_KT_BENCH_SUSTAIN"), std::getenv("WHIRL_KT_BENCH_SUSTAIN_GAP"));
     const auto t_bench0 = std::chrono::steady_clock::now();
     if (sus.on || !sus.valid) std::printf("   SXSUSTAIN %s\n", !sus.valid ? "invalid" : !sxg ? "refused (needs an attn_sx-geometry arm B)" : "on");
+    // v0252-attnsx round 9: the KG-3 copy before every sustained call (kt_sx_arm.h copyFromEnv)
+    const sxarm::Copy copy = sxarm::copyFromEnv(std::getenv("WHIRL_KT_BENCH_SUSTAIN_COPY"));
+    const hip::Function fDq = copy == sxarm::Copy::on ? c.fnOpt("kv_dq_rows_r") : hip::Function{};
+    if (copy != sxarm::Copy::off) {
+        const char* why = copy == sxarm::Copy::invalid ? "WHIRL_KT_BENCH_SUSTAIN_COPY: not 0 / 1"
+                          : !sus.on                    ? "WHIRL_KT_BENCH_SUSTAIN_COPY needs WHIRL_KT_BENCH_SUSTAIN"
+                          : layout != sxarm::Pages::contig ? "WHIRL_KT_BENCH_SUSTAIN_COPY needs WHIRL_KT_BENCH_PAGES=contig"
+                          : !fDq                       ? "kv_dq_rows_r not in this code object"
+                                                       : nullptr;
+        std::printf("   SXCOPY %s\n", why ? "refused" : "on (kv_dq_rows_r of keys 0 .. L - 1 before every call)");
+        if (why) {
+            c.rep.skip("attnbench", "kernel A/B sustained + copy", why);
+            return;
+        }
+    }
     if (!sus.valid || (sus.on && !sxg)) {
         c.rep.skip("attnbench", "kernel A/B sustained", !sus.valid ? "WHIRL_KT_BENCH_SUSTAIN / _GAP: not seconds in (0, 600] / [0, 600]"
                                                                    : "WHIRL_KT_BENCH_SUSTAIN: needs an sx_same_bits / sx_probe arm B");
@@ -753,8 +768,38 @@ static void benchSx1151(Ctx& c) {
                         const auto h = clk.down<unsigned long long>(2);
                         return sxarm::clockMhz(h[0], h[1]);
                     };
-                    std::printf("   SXSUSCFG %d/%d n %d L %d seg_s %.1f gap_s %.1f rounds %d clock %s A %s B %s\n", heads, nkv, n, L, sus.seg_s, sus.gap_s,
-                                rounds, fClk ? "probe_clock" : "none", nameA.c_str(), arm.kernel.c_str());
+                    // round 9: the q8 cache the KG-3 copy reads (int8 K / V of every row + an f16 scale per 32, identity pages) and the
+                    // copy of keys 0 .. L - 1 into dk / dv (the f16 rows both arms read; contiguous pages = row r at r x rel)
+                    const int rel = nkv * hd;
+                    Buf q8k, q8v, q8ks, q8vs, q8pt;
+                    wk::KvArgs qa{};
+                    if (fDq) {
+                        const std::size_t qn = static_cast<std::size_t>(L) * rel;
+                        std::vector<std::int8_t> qk(qn), qv(qn);
+                        for (std::size_t i = 0; i < qn; ++i) {
+                            qk[i] = static_cast<std::int8_t>(static_cast<int>(c.rng() % 255) - 127);
+                            qv[i] = static_cast<std::int8_t>(static_cast<int>(c.rng() % 255) - 127);
+                        }
+                        const std::vector<std::uint16_t> sc(qn / 32, f2h(0.3f / 64.0f));
+                        std::vector<int> idt(static_cast<std::size_t>(L / wk::kKvPage + 1));
+                        std::iota(idt.begin(), idt.end(), 0);
+                        q8k = Buf(qk);
+                        q8v = Buf(qv);
+                        q8ks = Buf(sc);
+                        q8vs = Buf(sc);
+                        q8pt = Buf(idt);
+                        qa.k = q8k.p();
+                        qa.v = q8v.p();
+                        qa.ks = q8ks.p();
+                        qa.vs = q8vs.p();
+                        qa.ptab = q8pt.p();
+                    }
+                    auto goCopy = [&] {
+                        hip::launch(fDq, {static_cast<unsigned>(cdiv(static_cast<long long>(L) * rel, 2048)), 1, 1}, {256, 1, 1}, 0, c.s, qa, dk.p(), dv.p(), 0, L,
+                                    rel);
+                    };
+                    std::printf("   SXSUSCFG %d/%d n %d L %d seg_s %.1f gap_s %.1f rounds %d clock %s A %s B %s%s\n", heads, nkv, n, L, sus.seg_s, sus.gap_s,
+                                rounds, fClk ? "probe_clock" : "none", nameA.c_str(), arm.kernel.c_str(), fDq ? " copy kv_dq_rows_r" : "");
                     for (int rd = 0; rd < rounds; ++rd)
                         for (int k = 0; k < 4; ++k) {
                             const char side = sxarm::sustainArm(rd, k);
@@ -764,11 +809,16 @@ static void benchSx1151(Ctx& c) {
                             int calls = 0;
                             double sum = 0;
                             while (std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count() < sus.seg_s) {
+                                const double cus = fDq ? timed(goCopy) : -1.0;  // round 9: the copy right before the call, own events
                                 const double us = side == 'A' ? timed(goA) : timed(goB);
                                 const double tms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bench0).count();
                                 const double mhz = mhzNow();
-                                std::printf("   SXSUS %d/%d n %d L %d round %d seg %d arm %c call %d t_ms %.1f us %.1f mhz %.0f\n", heads, nkv, n, L, rd + 1,
-                                            k + 1, side, calls, tms, us, mhz);
+                                if (fDq)
+                                    std::printf("   SXSUS %d/%d n %d L %d round %d seg %d arm %c call %d t_ms %.1f us %.1f mhz %.0f copy_us %.1f\n", heads, nkv, n,
+                                                L, rd + 1, k + 1, side, calls, tms, us, mhz, cus);
+                                else
+                                    std::printf("   SXSUS %d/%d n %d L %d round %d seg %d arm %c call %d t_ms %.1f us %.1f mhz %.0f\n", heads, nkv, n, L, rd + 1,
+                                                k + 1, side, calls, tms, us, mhz);
                                 sum += us;
                                 ++calls;
                             }
