@@ -184,10 +184,11 @@ struct Profile {
     // copy (numerics::Target::attn_pfx_profile, flag attn_pfx); every mode (same bits). WHIRL_ATTN_PFX: "0" / "" off, other
     // on. Opt-in candidate: off in both rows (kernel test 16/2 +5..+7 %, 24/4 open; no end-to-end screen yet)
     bool attn_pfx_f16r;
-    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> in place of attn_sx<NP> (balance prefill attention without the key < kv_end
-    // select at the K / V load: the address clamp stays, masked keys give P = 0, same bits; gfx1151 object only;
-    // numerics::Target::attn_sxn_profile, flag attn_sxn). WHIRL_ATTN_SXN: "0" / "" off, other on. Opt-in candidate: off in
-    // both rows (kernel test 16/2 -6.45 % / -5.81 % kernel time at 32k / 129k, bitwise; no end-to-end screen yet)
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> in place of attn_sx<NP> (balance prefill attention with the key < kv_end select
+    // of the K / V loads moved to the LDS store: raw loads, the same LDS contents, same bits by construction; gfx1151 object
+    // only; numerics::Target::attn_sxn_profile, flag attn_sxn). WHIRL_ATTN_SXN: "0" / "" off, other on. Opt-in candidate: off
+    // in both rows (kt probe of the select-free form 16/2 -6.45 % / -5.81 % kernel time at 32k / 129k; that form was NOT
+    // bit-identical for odd kv_end, round 3 replaced it; no end-to-end screen yet)
     bool attn_sx_nosel;
     std::size_t prefill_exec_moe;  // default forward rows of a MoE solo prefill (prefillExecDefault)
     bool prefill_fill_batch;       // forwards fill whole chunks up to the batch (prefillExecFor fill, SRV-PP)

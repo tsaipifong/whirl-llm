@@ -193,13 +193,25 @@ static __device__ __forceinline__ void load_K(u32x4_t * regs, const char * K, co
         }
     }
 }
-template <int D, bool Q8>
-static __device__ __forceinline__ void store_K(const u32x4_t * regs, _Float16 * sK) {
+// v0252-attnsx round 3: ZST = the key < kv_end select applied HERE, at the LDS store (the loads were raw, SEL = false): the
+// same select on the same values as load_K's, so LDS holds exactly what attn_sx<NP> stores; it waits for the load only where
+// the store needs the data anyway (after barrier B1), not before the first Q.K^T WMMA. k0 / kv_end unused without ZST.
+template <int D, bool Q8, bool ZST = false>
+static __device__ __forceinline__ void store_K(const u32x4_t * regs, _Float16 * sK, const int k0 = 0, const int kv_end = 0) {
     using C = cfg<D>;
 #pragma unroll
     for (int p = 0; p < C::KPT; ++p) {
         const int idx = p*C::NTHR + threadIdx.x;
-        *(u32x4_t *) (sK + (idx/C::SEGS)*C::SQK + (idx % C::SEGS)*8) = Q8 ? dequant_seg_q8(regs[p], idx % C::SEGS) : regs[p];
+        u32x4_t x = Q8 ? dequant_seg_q8(regs[p], idx % C::SEGS) : regs[p];
+        if constexpr (ZST) {
+            // idx / SEGS = p*(NTHR/SEGS) + threadIdx.x/32 exactly (SEGS = 32 = the wave, NTHR % SEGS == 0): the key row is
+            // wave-uniform, so the compare runs on scalars (readfirstlane) and keeps no per-lane key in a VGPR (build 1 of this
+            // form kept them and spilled 6 VGPRs, 3 scratch reloads per key step)
+            static_assert(C::SEGS == 32 && C::NTHR % C::SEGS == 0, "ZST: one K row per wave and p");
+            const int row = p*(C::NTHR/C::SEGS) + __builtin_amdgcn_readfirstlane(int(threadIdx.x) / 32);
+            x = k0 + row < kv_end ? x : u32x4_t{0u, 0u, 0u, 0u};
+        }
+        *(u32x4_t *) (sK + (idx/C::SEGS)*C::SQK + (idx % C::SEGS)*8) = x;
     }
 }
 
@@ -236,8 +248,9 @@ static __device__ __forceinline__ int vt_unit(const int unit, const int dim) {
     return unit ^ ((dim / 8) % cfg<D>::NUNITS);
 }
 // registers -> LDS as V^T: the KPT keys x 8 dims block of the thread is transposed with v_perm_b32.
-template <int D, bool Q8>
-static __device__ __forceinline__ void store_Vt(const u32x4_t * regs_in, _Float16 * sVt) {
+// v0252-attnsx round 3: ZST as in store_K (key = k0 + KPT*kg + kk, load_V's key)
+template <int D, bool Q8, bool ZST = false>
+static __device__ __forceinline__ void store_Vt(const u32x4_t * regs_in, _Float16 * sVt, const int k0 = 0, const int kv_end = 0) {
     using C = cfg<D>;
     int kg, seg;
     v_thread_coords<D>(kg, seg);
@@ -245,6 +258,13 @@ static __device__ __forceinline__ void store_Vt(const u32x4_t * regs_in, _Float1
 #pragma unroll
     for (int kk = 0; kk < C::KPT; ++kk) {
         regs[kk] = Q8 ? dequant_seg_q8(regs_in[kk], seg) : regs_in[kk];
+        if constexpr (ZST) {
+            // key = k0 + KPT*kg + kk < kv_end  <=>  KPT*kg < (kv_end - k0) - kk: one per-lane value against a scalar per kk
+            // (exact integer rewrite). Register cost measured on the probe builds of 2026-11-28 (co_checks.r3*.txt): this form
+            // VGPR 256, 2 spilled (12 B), ONE scratch reload per key step (an LDS address of the softmax, after B1); per-kk keys:
+            // 4 spilled, 1 reload; a tail-step-only branch around this compare: the same 2 / 1 and 17 more instructions per step
+            regs[kk] = C::KPT*kg < (kv_end - k0) - kk ? regs[kk] : u32x4_t{0u, 0u, 0u, 0u};
+        }
     }
     // regs[kk][q]: dims (2q, 2q+1) of key kk
     const int col = 8*vt_unit<D>(C::KPT*kg/8, 8*seg) + (C::KPT*kg) % 8;
@@ -296,7 +316,9 @@ static __device__ __forceinline__ half16_t load_Vt_operand(const _Float16 * sVt,
 //                steps (no extra instruction) and folded into O after the loop so that the Q.K^T WMMAs stay live
 //   4 nosel:     the clamped K / V rows kept as loaded (no key < kv_end select at the load): keys >= kv_end are masked
 //                (-inf -> P = 0) and the clamped row is a valid row, so the output is bitwise equal (round 1: 0 of 8388608
-//                mismatches at L 32768 / 129166). PRB 4 is also the product form attn_sxn<NP> (round 2, below the entries)
+//                mismatches at L 32768 / 129166 - both with EVEN kv_end; round 2's 33 rows: it differs whenever kv_end is odd)
+//   5 zst:       (the product form attn_sxn<NP>, round 3) raw loads, the key < kv_end select applied at the LDS store
+//   6 ksel / 7 vsel: (diagnosis probes) only K / only V selected at the load, the other raw
 template <int D, int NCOLS2, bool Q8, int PRB = 0>
 static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q, const KvArgs & kv, float * __restrict__ out,
         const int n_head, const int n_kv, const int q_stride, const int * __restrict__ pos, const int n_tok, const float scale,
@@ -314,9 +336,13 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
     constexpr int SVT    = C::SVT;
     static_assert(!Q8, "WHIRL attn_sx: f16 K / V only");
     static_assert(KV_PAGE % NKEYS == 0, "a key step never straddles a KV page");
-    static_assert(PRB >= 0 && PRB <= 4 && (PRB == 0 || (C::OWN && !C::TIGHT)), "v0252-attnsx probes: D = 256 only");
+    static_assert(PRB >= 0 && PRB <= 7 && (PRB == 0 || (C::OWN && !C::TIGHT)), "v0252-attnsx probes: D = 256 only");
     constexpr bool P_LOAD = PRB != 1 && PRB != 3;  // global K / V loads in the key loop
-    constexpr bool P_SEL  = PRB != 4;              // key < kv_end select at the load
+    // key < kv_end select at the load: K (P_SELK) and V (P_SELV); round 3: 5 = both at the LDS store instead (P_ZST),
+    // 6 = K selected at the load, V raw; 7 = V selected at the load, K raw (diagnosis probes)
+    constexpr bool P_SELK = PRB != 4 && PRB != 5 && PRB != 7;
+    constexpr bool P_SELV = PRB != 4 && PRB != 5 && PRB != 6;
+    constexpr bool P_ZST  = PRB == 5;
     constexpr bool P_SKEL = PRB == 3;
 
     __shared__ __attribute__((aligned(16))) char smem[C::SZ_SMEM];
@@ -410,8 +436,8 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
     u32x4_t vregs[C::KPT];
     int cur = next_active(st_begin);
     if (cur < st_end) {
-        load_K<D, Q8, P_SEL>(kregs, page_k(cur*NKEYS), nb11u, cur*NKEYS, kv_end);
-        store_K<D, Q8>(kregs, sK);
+        load_K<D, Q8, P_SELK>(kregs, page_k(cur*NKEYS), nb11u, cur*NKEYS, kv_end);
+        store_K<D, Q8, P_ZST>(kregs, sK, cur*NKEYS, kv_end);
         if constexpr (PRB == 1) {
 #pragma unroll
             for (int p = 0; p < C::KPT; ++p) { // noload: zeros are staged at every step (no register stays live across the loop)
@@ -493,10 +519,10 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
         // V of this step (not at D = 512) and K of the next one: in flight while the scores are computed.
         if constexpr (P_LOAD) {
             if constexpr (!C::TIGHT) {
-                load_V<D, Q8, P_SEL>(vregs, page_v(k0), nb21u, k0, kv_end);
+                load_V<D, Q8, P_SELV>(vregs, page_v(k0), nb21u, k0, kv_end);
             }
             if (has_next) {
-                load_K<D, Q8, P_SEL>(kregs, page_k(nxt*NKEYS), nb11u, nxt*NKEYS, kv_end);
+                load_K<D, Q8, P_SELK>(kregs, page_k(nxt*NKEYS), nb11u, nxt*NKEYS, kv_end);
             }
         }
 
@@ -688,9 +714,9 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
             load_V<D, Q8>(vregs, page_v(k0), nb21u, k0, kv_end);
         }
         if constexpr (!P_SKEL) {
-            store_Vt<D, Q8>(vregs, sVt);
+            store_Vt<D, Q8, P_ZST>(vregs, sVt, k0, kv_end);
             if (has_next) {
-                store_K<D, Q8>(kregs, sK);
+                store_K<D, Q8, P_ZST>(kregs, sK, nxt*NKEYS, kv_end);
             }
         }
         lds_barrier(); // B2: P, V^T, rescale factors and the next K visible
@@ -853,16 +879,19 @@ WHIRL_ATTN_SX_ENTRY(attn_sx4, 4)
 WHIRL_ATTN_SX_ENTRY(attn_sx8, 8)
 #undef WHIRL_ATTN_SX_ENTRY
 
-// v0252-attnsx round 2 (PLAN V1-148): attn_sxn<NP> = attn_sx<NP> without the key < kv_end select at the K / V load (PRB 4;
-// the min(key, kv_end - 1) clamp of the address stays, so no row >= kv_end is ever read; keys >= kv_end of the last step are
-// masked to -inf -> P = +0, and their V rows are copies of row kv_end - 1, which attn_sx<NP> already multiplies by P = 0 in the
-// same step: the same output bits). The K loads then stay in flight during the Q.K^T WMMAs. Opt-in: WHIRL_ATTN_SXN
-// (ops::attnSxFor, numerics flag attn_sxn); kt rows attn_sxn<NP> == attn_sx<NP> bitwise (tests/kernels/test_attn.cpp).
+// v0252-attnsx (PLAN V1-148): attn_sxn<NP> = attn_sx<NP> with the key < kv_end select of the K / V loads moved from the load
+// to the LDS store (PRB 5, round 3): the loads are raw (the min(key, kv_end - 1) address clamp stays, so no row >= kv_end is
+// ever read) and the SAME select on the SAME values zeroes keys >= kv_end as they are stored - the LDS contents, and so every
+// later instruction's inputs, are attn_sx<NP>'s: bit-identical by construction. The K loads then stay in flight during the
+// Q.K^T WMMAs (their first use is the store after barrier B1). Round 2 had dropped the select (PRB 4): NOT bit-identical when
+// kv_end is odd (kt 2026-11-28 13:36, 24 of 33 rows differ; the differing outputs are the column of the tile's last token, whose
+// key kv_end - 1 shares a 2-key pair with the first clamped key). Opt-in: WHIRL_ATTN_SXN (ops::attnSxFor, numerics flag
+// attn_sxn); kt rows attn_sxn<NP> == attn_sx<NP> bitwise (tests/kernels/test_attn.cpp testSxnBits).
 #define WHIRL_ATTN_SXN_ENTRY(NAME, NC2)                                                                                \
     extern "C" __global__ void __launch_bounds__(fattn_rdna35::cfg<256>::NTHR, 1)                                      \
         NAME(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos, int n_tok,   \
              float scale, int h0) {                                                                                  \
-        fattn_rdna35::attn_sx_impl<256, NC2, false, 4>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0);    \
+        fattn_rdna35::attn_sx_impl<256, NC2, false, 5>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0);    \
     }
 WHIRL_ATTN_SXN_ENTRY(attn_sxn2, 2)
 WHIRL_ATTN_SXN_ENTRY(attn_sxn4, 4)
@@ -883,6 +912,8 @@ WHIRL_ATTN_SXP_ENTRY(attn_sxp_noload8, 1)
 WHIRL_ATTN_SXP_ENTRY(attn_sxp_norescale8, 2)
 WHIRL_ATTN_SXP_ENTRY(attn_sxp_skel8, 3)
 WHIRL_ATTN_SXP_ENTRY(attn_sxp_nosel8, 4)
+WHIRL_ATTN_SXP_ENTRY(attn_sxp_ksel8, 6)  // round 3 diagnosis: K selected at the load, V raw
+WHIRL_ATTN_SXP_ENTRY(attn_sxp_vsel8, 7)  // round 3 diagnosis: V selected at the load, K raw
 #undef WHIRL_ATTN_SXP_ENTRY
 #endif // WHIRL_ATTNSX_PROBES
 
