@@ -7,11 +7,13 @@
 // different ways; the CPU tolerance tests are in test_attn.cpp).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <numeric>
+#include <thread>
 
 #include "kt.h"
 #include "kt_sx_arm.h"
@@ -563,6 +565,15 @@ static void benchSx1151(Ctx& c) {
     const std::string nameA = !sxg ? "attn_prefill_wmma" : armA != nullptr && *armA != '\0' ? std::string(armA) : "attn_sx" + std::to_string(armNp);
     std::printf("   SXPAGES %s\n", layout == sxarm::Pages::contig ? "contig" : layout == sxarm::Pages::shuffled ? "shuffled" : "invalid");
     if (sxg) std::printf("   SXARM A %s\n", armA == nullptr ? "invalid" : nameA.c_str());
+    // v0252-attnsx round 8: sustained mode, only for the attn_sx-geometry arms (both arms attn_sx<NP>-shaped)
+    const sxarm::Sustain sus = sxarm::sustainFromEnv(std::getenv("WHIRL_KT_BENCH_SUSTAIN"), std::getenv("WHIRL_KT_BENCH_SUSTAIN_GAP"));
+    const auto t_bench0 = std::chrono::steady_clock::now();
+    if (sus.on || !sus.valid) std::printf("   SXSUSTAIN %s\n", !sus.valid ? "invalid" : !sxg ? "refused (needs an attn_sx-geometry arm B)" : "on");
+    if (!sus.valid || (sus.on && !sxg)) {
+        c.rep.skip("attnbench", "kernel A/B sustained", !sus.valid ? "WHIRL_KT_BENCH_SUSTAIN / _GAP: not seconds in (0, 600] / [0, 600]"
+                                                                   : "WHIRL_KT_BENCH_SUSTAIN: needs an sx_same_bits / sx_probe arm B");
+        return;
+    }
     if (layout == sxarm::Pages::invalid || armA == nullptr) {
         c.rep.skip("attnbench", "kernel A/B", layout == sxarm::Pages::invalid ? "WHIRL_KT_BENCH_PAGES: not shuffled / contig" : "WHIRL_KT_BENCH_SX_A: not a same-bits kernel of the arm's NP");
         return;
@@ -731,6 +742,41 @@ static void benchSx1151(Ctx& c) {
                     r.metric = rel / 4e-3;
                     r.pass = fin && rel <= 4e-3;
                     c.rep.add(r);
+                }
+                if (sus.on) {  // v0252-attnsx round 8: sustained segments (kt_sx_arm.h sustainFromEnv), per-call lines
+                    const hip::Function fClk = c.fnOpt("sxp_probe_clock");  // only in the round-8 probe object (-include)
+                    Buf clk(4 * sizeof(unsigned long long));
+                    auto mhzNow = [&]() -> double {
+                        if (!fClk) return -1.0;
+                        hip::launch(fClk, {1, 1, 1}, {32, 1, 1}, 0, c.s, clk.p(), 5000);  // ~50 us at 100 MHz, as on 2026-11-07
+                        c.sync();
+                        const auto h = clk.down<unsigned long long>(2);
+                        return sxarm::clockMhz(h[0], h[1]);
+                    };
+                    std::printf("   SXSUSCFG %d/%d n %d L %d seg_s %.1f gap_s %.1f rounds %d clock %s A %s B %s\n", heads, nkv, n, L, sus.seg_s, sus.gap_s,
+                                rounds, fClk ? "probe_clock" : "none", nameA.c_str(), arm.kernel.c_str());
+                    for (int rd = 0; rd < rounds; ++rd)
+                        for (int k = 0; k < 4; ++k) {
+                            const char side = sxarm::sustainArm(rd, k);
+                            std::fflush(stdout);
+                            std::this_thread::sleep_for(std::chrono::duration<double>(sus.gap_s));  // GPU idle, as between server cells
+                            const auto s0 = std::chrono::steady_clock::now();
+                            int calls = 0;
+                            double sum = 0;
+                            while (std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count() < sus.seg_s) {
+                                const double us = side == 'A' ? timed(goA) : timed(goB);
+                                const double tms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bench0).count();
+                                const double mhz = mhzNow();
+                                std::printf("   SXSUS %d/%d n %d L %d round %d seg %d arm %c call %d t_ms %.1f us %.1f mhz %.0f\n", heads, nkv, n, L, rd + 1,
+                                            k + 1, side, calls, tms, us, mhz);
+                                sum += us;
+                                ++calls;
+                            }
+                            std::printf("   SXSEG %d/%d n %d L %d round %d seg %d arm %c calls %d mean_us %.1f\n", heads, nkv, n, L, rd + 1, k + 1, side, calls,
+                                        calls ? sum / calls : 0.0);
+                        }
+                    std::fflush(stdout);
+                    continue;
                 }
                 for (int rd = 0; rd < rounds; ++rd) {
                     double ta = 0, tb = 0;

@@ -1274,7 +1274,8 @@ static void test_sx_arm_env() {
     // v0252-attnsx: attn_sx8-geometry arms (A = attn_sx8)
     check("sxarm: attn_sx8 -> sx_same_bits (A/A control at attn_sx8's geometry)", sxarm::armFromEnv("attn_sx8").kind == Kind::sx_same_bits);
     check("sxarm: attn_sxp_nosel8 -> sx_same_bits (bitwise row vs attn_sx8)", sxarm::armFromEnv("attn_sxp_nosel8").kind == Kind::sx_same_bits);
-    for (const char* p : {"attn_sxp_noload8", "attn_sxp_norescale8", "attn_sxp_skel8"}) {
+    // round 8: + ksel8 / vsel8 (attnsx7 refused them: listed in attn_sx.hip, missing from kSxProbes)
+    for (const char* p : {"attn_sxp_noload8", "attn_sxp_norescale8", "attn_sxp_skel8", "attn_sxp_ksel8", "attn_sxp_vsel8"}) {
         const sxarm::Arm a = sxarm::armFromEnv(p);
         check(std::string("sxarm: ") + p + " -> sx_probe (numerics info only)", a.kind == Kind::sx_probe && a.kernel == p, sxarm::kindName(a.kind));
     }
@@ -1316,6 +1317,22 @@ static void test_sx_arm_env() {
         const std::size_t at = sx.find(std::string("WHIRL_ATTN_SXP_ENTRY(") + k + ",");
         check(std::string("sxarm: diagnosis probe ") + k + " inside the WHIRL_ATTNSX_PROBES block", at != std::string::npos && at > b0 && at < b1);
     }
+    // round 8 (the attnsx7 BLOCKED cause, made structural): EVERY attn_sxp_* entry of the probe block is a bench arm (sx_same_bits or
+    // sx_probe), so a probe kernel can no longer be added to attn_sx.hip without being reachable from WHIRL_KT_BENCH_SX_B
+    {
+        const std::string tag = "WHIRL_ATTN_SXP_ENTRY(";
+        int n = 0;
+        for (std::size_t at = sx.find(tag, b0); at != std::string::npos && at < b1; at = sx.find(tag, at + 1)) {
+            const std::size_t s = at + tag.size(), e = sx.find(',', s);
+            const std::string name = sx.substr(s, e - s);
+            if (name.rfind("attn_sxp_", 0) != 0) continue;  // the macro's own #define line names a parameter, not an entry
+            ++n;
+            const Kind kd = sxarm::armFromEnv(name.c_str()).kind;
+            check("sxarm: probe-block entry " + name + " is a bench arm (sx_same_bits / sx_probe)", kd == Kind::sx_same_bits || kd == Kind::sx_probe,
+                  sxarm::kindName(kd));
+        }
+        check("sxarm: the probe block has the 6 attn_sxp_* entries (noload, norescale, skel, nosel, ksel, vsel)", n == 6, std::to_string(n));
+    }
     check("sxarm: sxArmNp = the name's last digit", sxarm::sxArmNp("attn_sxn2") == 2 && sxarm::sxArmNp("attn_sxn4") == 4 && sxarm::sxArmNp("attn_sx8") == 8 &&
                                                        sxarm::sxArmNp("attn_sxp_skel8") == 8 && sxarm::sxArmNp("attn_prefill_wmma") == 0 && sxarm::sxArmNp("") == 0);
     // v0252-attnsx round 7: the server-shape switches of the attn_sx arms
@@ -1332,6 +1349,35 @@ static void test_sx_arm_env() {
     for (const char* p : {"attn_sxn", "attn_sxn6", "ATTN_SXN8"}) {
         const sxarm::Arm a = sxarm::armFromEnv(p);
         check(std::string("sxarm: '") + p + "' -> invalid", a.kind == Kind::invalid, sxarm::kindName(a.kind));
+    }
+    // v0252-attnsx round 8: the sustained mode
+    {
+        const sxarm::Sustain off = sxarm::sustainFromEnv(nullptr, nullptr), off2 = sxarm::sustainFromEnv("", "");
+        check("sxsus: unset -> off, valid", !off.on && off.valid && !off2.on && off2.valid);
+        const sxarm::Sustain g0 = sxarm::sustainFromEnv(nullptr, "15");
+        check("sxsus: a gap without a segment length -> invalid", !g0.on && !g0.valid);
+        const sxarm::Sustain a = sxarm::sustainFromEnv("110", nullptr);
+        check("sxsus: 110 -> on, 110 s, default gap 15 s", a.on && a.valid && a.seg_s == 110.0 && a.gap_s == 15.0);
+        const sxarm::Sustain b = sxarm::sustainFromEnv("15", "0");
+        check("sxsus: 15 / gap 0 -> on, gap 0 allowed", b.on && b.valid && b.seg_s == 15.0 && b.gap_s == 0.0);
+        const sxarm::Sustain c2 = sxarm::sustainFromEnv("2.5", "7.5");
+        check("sxsus: fractional seconds", c2.valid && c2.seg_s == 2.5 && c2.gap_s == 7.5);
+        bool bad = true;
+        for (const char* v : {"0", "-1", "601", "abc", "10s", " 10", "nan"}) bad = bad && !sxarm::sustainFromEnv(v, nullptr).valid;
+        check("sxsus: 0 / negative / > 600 / not a number -> invalid", bad);
+        bool badg = true;
+        for (const char* v : {"-1", "601", "x", "1 "}) badg = badg && !sxarm::sustainFromEnv("10", v).valid;
+        check("sxsus: bad gap -> invalid", badg);
+        check("sxsus: order A B B A (round 1), B A A B (round 2), A B B A (round 3)",
+              sxarm::sustainArm(0, 0) == 'A' && sxarm::sustainArm(0, 1) == 'B' && sxarm::sustainArm(0, 2) == 'B' && sxarm::sustainArm(0, 3) == 'A' &&
+                  sxarm::sustainArm(1, 0) == 'B' && sxarm::sustainArm(1, 1) == 'A' && sxarm::sustainArm(1, 2) == 'A' && sxarm::sustainArm(1, 3) == 'B' &&
+                  sxarm::sustainArm(2, 0) == 'A' && sxarm::sustainArm(2, 3) == 'A');
+        int na = 0, nb = 0;
+        for (int rd = 0; rd < 4; ++rd)
+            for (int k = 0; k < 4; ++k) (sxarm::sustainArm(rd, k) == 'A' ? na : nb)++;
+        check("sxsus: each arm runs half of the segments and first in half of the rounds", na == 8 && nb == 8 && sxarm::sustainArm(0, 0) != sxarm::sustainArm(1, 0));
+        check("sxsus: clockMhz = cycles / ticks * 100 (2267 MHz example of 2026-11-07)", std::fabs(sxarm::clockMhz(113350, 5000) - 2267.0) < 1e-9 &&
+                                                                                           sxarm::clockMhz(1, 0) < 0);
     }
 }
 
