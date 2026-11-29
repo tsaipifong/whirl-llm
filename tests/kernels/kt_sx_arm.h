@@ -62,6 +62,24 @@ inline Arm armFromEnv(const char* v) {
     return a;
 }
 
+// v0252-attnsx round 7: the server shape of the attn_sx arms. WHIRL_KT_BENCH_PAGES: unset / "shuffled" = the shuffled page table
+// (the default, a pool after many sessions), "contig" = identity pages (the layout of the server's KG-3 f16 copy, dq_ptab), any
+// other value = invalid (the bench refuses, nothing timed). WHIRL_KT_BENCH_SX_A: unset = arm A is attn_sx<NP> (as before); a
+// sx_same_bits kernel name of the arm's NP (attn_sx8 / attn_sxn8 for NP 8) = arm A is that kernel; anything else = invalid.
+enum class Pages { shuffled, contig, invalid };
+inline Pages pagesFromEnv(const char* v) {
+    if (v == nullptr || *v == '\0') return Pages::shuffled;
+    const std::string s = v;
+    return s == "shuffled" ? Pages::shuffled : s == "contig" ? Pages::contig : Pages::invalid;
+}
+// "" = the default arm A (attn_sx<np>); the kernel name when it is a same-bits attn_sx-geometry kernel of NP np; nullptr = invalid
+inline const char* armAFromEnv(const char* v, int np) {
+    if (v == nullptr || *v == '\0') return "";
+    for (const char* k : kSxSameBits)
+        if (std::string(v) == k && sxArmNp(k) == np && std::string(k).rfind("attn_sxp_", 0) != 0) return k;
+    return nullptr;
+}
+
 inline const char* kindName(Kind k) {
     switch (k) {
     case Kind::sx: return "sx";

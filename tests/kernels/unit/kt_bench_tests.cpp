@@ -1318,6 +1318,17 @@ static void test_sx_arm_env() {
     }
     check("sxarm: sxArmNp = the name's last digit", sxarm::sxArmNp("attn_sxn2") == 2 && sxarm::sxArmNp("attn_sxn4") == 4 && sxarm::sxArmNp("attn_sx8") == 8 &&
                                                        sxarm::sxArmNp("attn_sxp_skel8") == 8 && sxarm::sxArmNp("attn_prefill_wmma") == 0 && sxarm::sxArmNp("") == 0);
+    // v0252-attnsx round 7: the server-shape switches of the attn_sx arms
+    check("sxarm: pages unset / '' / shuffled -> shuffled", sxarm::pagesFromEnv(nullptr) == sxarm::Pages::shuffled && sxarm::pagesFromEnv("") == sxarm::Pages::shuffled &&
+                                                              sxarm::pagesFromEnv("shuffled") == sxarm::Pages::shuffled);
+    check("sxarm: pages contig -> contig", sxarm::pagesFromEnv("contig") == sxarm::Pages::contig);
+    check("sxarm: pages other -> invalid", sxarm::pagesFromEnv("Contig") == sxarm::Pages::invalid && sxarm::pagesFromEnv("identity") == sxarm::Pages::invalid);
+    check("sxarm: arm A unset -> default (attn_sx<NP>)", std::string(sxarm::armAFromEnv(nullptr, 8)).empty() && std::string(sxarm::armAFromEnv("", 8)).empty());
+    check("sxarm: arm A attn_sxn8 / attn_sx8 at NP 8", std::string(sxarm::armAFromEnv("attn_sxn8", 8) ? sxarm::armAFromEnv("attn_sxn8", 8) : "") == "attn_sxn8" &&
+                                                         std::string(sxarm::armAFromEnv("attn_sx8", 8) ? sxarm::armAFromEnv("attn_sx8", 8) : "") == "attn_sx8");
+    check("sxarm: arm A of another NP, a probe or an unknown name -> invalid",
+          sxarm::armAFromEnv("attn_sxn2", 8) == nullptr && sxarm::armAFromEnv("attn_sxp_nosel8", 8) == nullptr && sxarm::armAFromEnv("attn_sxn9", 8) == nullptr &&
+              sxarm::armAFromEnv("attn_prefill_wmma", 8) == nullptr);
     for (const char* p : {"attn_sxn", "attn_sxn6", "ATTN_SXN8"}) {
         const sxarm::Arm a = sxarm::armFromEnv(p);
         check(std::string("sxarm: '") + p + "' -> invalid", a.kind == Kind::invalid, sxarm::kindName(a.kind));

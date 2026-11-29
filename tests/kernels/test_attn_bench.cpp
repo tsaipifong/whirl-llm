@@ -554,8 +554,19 @@ static void benchSx1151(Ctx& c) {
     // the arm name's last digit (attn_sxn2 -> attn_sx2, the probes and attn_sxn8 -> attn_sx8)
     const bool sxg = sxarm::sxGeometry(arm.kind);
     const int armNp = sxg ? sxarm::sxArmNp(arm.kernel) : 0;
-    const hip::Function fSxA = armNp == 8 ? fsx[2] : armNp == 4 ? fsx[1] : armNp == 2 ? fsx[0] : hip::Function{};
-    const std::string nameA = sxg ? "attn_sx" + std::to_string(armNp) : "attn_prefill_wmma";
+    const hip::Function fSxA0 = armNp == 8 ? fsx[2] : armNp == 4 ? fsx[1] : armNp == 2 ? fsx[0] : hip::Function{};
+    // v0252-attnsx round 7: WHIRL_KT_BENCH_SX_A (arm A = attn_sxn<NP> instead of attn_sx<NP>) and WHIRL_KT_BENCH_PAGES (contig =
+    // identity pages, the server's KG-3 copy layout); both kt_sx_arm.h, unit-tested
+    const sxarm::Pages layout = sxarm::pagesFromEnv(std::getenv("WHIRL_KT_BENCH_PAGES"));
+    const char* armA = sxg ? sxarm::armAFromEnv(std::getenv("WHIRL_KT_BENCH_SX_A"), armNp) : "";
+    const hip::Function fSxA = armA != nullptr && *armA != '\0' ? c.fnOpt(armA) : fSxA0;
+    const std::string nameA = !sxg ? "attn_prefill_wmma" : armA != nullptr && *armA != '\0' ? std::string(armA) : "attn_sx" + std::to_string(armNp);
+    std::printf("   SXPAGES %s\n", layout == sxarm::Pages::contig ? "contig" : layout == sxarm::Pages::shuffled ? "shuffled" : "invalid");
+    if (sxg) std::printf("   SXARM A %s\n", armA == nullptr ? "invalid" : nameA.c_str());
+    if (layout == sxarm::Pages::invalid || armA == nullptr) {
+        c.rep.skip("attnbench", "kernel A/B", layout == sxarm::Pages::invalid ? "WHIRL_KT_BENCH_PAGES: not shuffled / contig" : "WHIRL_KT_BENCH_SX_A: not a same-bits kernel of the arm's NP");
+        return;
+    }
     if (arm.kind != sxarm::Kind::sx) {
         std::printf("   SXARM B %s kind %s\n", arm.kernel.c_str(), sxarm::kindName(arm.kind));
         if (arm.kind == sxarm::Kind::invalid || (sxg ? !fSxA : !fA) || !fX) {
@@ -583,7 +594,7 @@ static void benchSx1151(Ctx& c) {
         const std::size_t nel = static_cast<std::size_t>(pages) * wk::kKvPage * nkv * hd;
         std::vector<int> pt(static_cast<std::size_t>(pages));
         std::iota(pt.begin(), pt.end(), 0);
-        std::shuffle(pt.begin(), pt.end(), c.rng);
+        if (layout == sxarm::Pages::shuffled) std::shuffle(pt.begin(), pt.end(), c.rng);  // v0252-attnsx r7: contig = identity pages
         Buf dpt(pt);
         std::vector<std::uint16_t> kh(nel), vh(nel);
         {
