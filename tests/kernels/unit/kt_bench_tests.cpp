@@ -1309,8 +1309,13 @@ static void test_sx_arm_env() {
         const std::size_t at = sx.find(std::string("WHIRL_ATTN_SXN_ENTRY(") + p + ", " + p[8] + ")");
         check(std::string("sxarm: ") + p + " is a PRODUCT entry (outside the WHIRL_ATTNSX_PROBES block) with its NCOLS2", at != std::string::npos && at < b0);
     }
-    check("sxarm: the product entries instantiate attn_sx_impl<256, NC2, false, 4> (PRB 4 = the select-free form)",
-          sx.find("fattn_rdna35::attn_sx_impl<256, NC2, false, 4>") < b0);
+    // round 3: PRB 5 = the select moved to the LDS store (PRB 4, the select-free form, was not bit-identical for odd kv_end)
+    check("sxarm: the product entries instantiate attn_sx_impl<256, NC2, false, 5> (PRB 5 = select at the LDS store)",
+          sx.find("fattn_rdna35::attn_sx_impl<256, NC2, false, 5>") < b0 && sx.find("fattn_rdna35::attn_sx_impl<256, NC2, false, 4>") == std::string::npos);
+    for (const char* k : {"attn_sxp_ksel8", "attn_sxp_vsel8"}) {
+        const std::size_t at = sx.find(std::string("WHIRL_ATTN_SXP_ENTRY(") + k + ",");
+        check(std::string("sxarm: diagnosis probe ") + k + " inside the WHIRL_ATTNSX_PROBES block", at != std::string::npos && at > b0 && at < b1);
+    }
     check("sxarm: sxArmNp = the name's last digit", sxarm::sxArmNp("attn_sxn2") == 2 && sxarm::sxArmNp("attn_sxn4") == 4 && sxarm::sxArmNp("attn_sx8") == 8 &&
                                                        sxarm::sxArmNp("attn_sxp_skel8") == 8 && sxarm::sxArmNp("attn_prefill_wmma") == 0 && sxarm::sxArmNp("") == 0);
     for (const char* p : {"attn_sxn", "attn_sxn6", "ATTN_SXN8"}) {

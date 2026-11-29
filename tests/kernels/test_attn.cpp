@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <numeric>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>  // v0252-attnsx: std::memcmp of the diagnosis rows
 #include <span>
 
 #include "cpu_ref.h"
@@ -720,6 +722,33 @@ static void testSxnBits(Ctx& c) {
             ++rows_run;
             rows_ok += r.pass ? 1 : 0;
             c.rep.add(r);
+            // v0252-attnsx round 3 diagnosis (info rows, never a check): the kt-only probes of a -DWHIRL_ATTNSX_PROBES code object
+            // (WHIRL_KT_CODE_OBJECT) against attn_sx8 on the same case - nosel (no select), ksel (K selected, V raw), vsel (V
+            // selected, K raw); absent from the product object, then nothing is printed
+            if (np == 8)
+                for (const char* dn : {"attn_sxp_nosel8", "attn_sxp_ksel8", "attn_sxp_vsel8"}) {
+                    const hip::Function fd = c.fnOpt(dn);
+                    if (!fd) continue;
+                    Buf od(cnt * 4);
+                    od.fill(0x7f);
+                    for (int p = 0; p < cs.parts; ++p)
+                        hip::launch(fd, hip::Dim3{cdiv(cs.n, cols) * static_cast<unsigned>(hp / np), 1, 1}, {256, 1, 1}, 0, c.s, dq.p(), a, od.p(), nh, nkv,
+                                    qstride, dpos.p(), cs.n, scale, p * hp);
+                    c.sync();
+                    const auto va = oa.down<float>(cnt), vd = od.down<float>(cnt);
+                    std::size_t bad = 0, first = cnt;
+                    double ma = 0;
+                    for (std::size_t i = 0; i < cnt; ++i)
+                        if (std::memcmp(&va[i], &vd[i], 4) != 0) {
+                            ++bad;
+                            if (first == cnt) first = i;
+                            ma = std::max(ma, std::fabs(static_cast<double>(vd[i]) - va[i]));
+                        }
+                    std::printf("   SXNDIAG %s vs attn_sx8 (16 / 2 heads, n %d, pos %d, L %d, parts %d): %zu of %zu differ, max|d| %.3g, first %zd (token %zd)\n", dn,
+                                cs.n, cs.p0, cs.p0 + cs.n, cs.parts, bad, cnt, ma, bad ? static_cast<std::ptrdiff_t>(first) : -1,
+                                bad ? static_cast<std::ptrdiff_t>(first / (static_cast<std::size_t>(nh) * hd)) : -1);
+                    c.rep.skip("attn", std::string(dn) + " vs attn_sx8 (diagnosis)", "kt-only probe, info row (not a check)");
+                }
         }
     }
     std::printf("   SXNINV attn_sxn == attn_sx: %zu of %zu rows bitwise equal\n", rows_ok, rows_run);
@@ -732,6 +761,9 @@ void testAttn(Ctx& c) {
         const std::mt19937_64 saved = c.rng;
         testSxnBits(c);
         c.rng = saved;
+        // round 3: WHIRL_KT_ATTN_SXN_ONLY=1 runs only these rows (the attnsx job's invariant / diagnosis cells; the whole family
+        // took over 600 s with them on 2026-11-28 13:37 and kt was stopped by its cell cap after printing SXNINV)
+        if (const char* e = std::getenv("WHIRL_KT_ATTN_SXN_ONLY"); e != nullptr && *e != '\0' && *e != '0') return;
     }
     {  // v0252-attnlat: first, so the queue job's invariant step fails fast; the family's random stream is restored, so every
        // other attn row sees the same data as before this item
