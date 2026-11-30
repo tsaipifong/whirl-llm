@@ -836,7 +836,7 @@ struct DeltaNetKernels {
     using F = Function;
     PerType<F> gdn_ab{}, gdn_abconv{};
     F gdn_conv_seq{}, gdn_gates{}, gdn_gates_ba{}, gdn_seq_128{}, gdn_gated_norm{};
-    F gdn_chunk_prep{}, gdn_chunk_scan{}, gdn_wprep{}, gdn_wscan8{}, gdn_sx_prep{}, gdn_sx_scan{};
+    F gdn_chunk_prep{}, gdn_chunk_scan{}, gdn_wprep{}, gdn_wscan8{}, gdn_sx_prep{}, gdn_sx_scan{}, gdn_sx_scan_nt{};
     F gdn_conv_par{}, gdn_conv_state{}, gdn_ab_q8_0{}, gdn_conv_l2{}, gdn_step_norm{};
     F gdn_conv_l2n{}, gdn_conv_l2n_h{}, gdn_conv_state_h{};
     // v0252-e1s8 round 2: the select-mode twins of gdn_conv_l2 / gdn_abconv_<T> / gdn_step_norm (gfx1151 object only,

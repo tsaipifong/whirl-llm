@@ -58,6 +58,8 @@ public:
     Value dq_full;
     // Model::load (v0252-pp2k2, through gemmTailEnv below): the f16 GEMM token-tail split (ops::GemmFlags::gemm_tail)
     Value gemm_tail;
+    // Model::load (v0252-gemm8s3, PLAN V1-53, through gdnSxNtEnv below): WHIRL_GDN_SX_NT=1 = gdn_sx_scan_nt (non-temporal output stores)
+    Value gdn_sx_nt;
     // numerics::loadFlags (v0252-8smoe, PLAN V1-147): WHIRL_MOEP_GUW, the routing-aware wide moep gate + up variant (or 0 = off)
     Value moep_guw;
     // numerics::loadFlags (v0252-8smoe2, PLAN V1-147): WHIRL_MOEP_DHS (C, coalesced f16 down epilogue), WHIRL_MOEP_DNA (D, the
@@ -72,7 +74,7 @@ public:
         const char* name;  // without the WHIRL_ prefix
         Value EnvSnapshot::* field;
     };
-    static constexpr std::size_t n_names = 82;  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
+    static constexpr std::size_t n_names = 83;  // v0252-gemm8s3: + gdn_sx_nt (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
     // every field, once; the reflection test checks the count against sizeof(EnvSnapshot)
     static const std::array<Entry, n_names>& names();
 
@@ -119,6 +121,11 @@ inline int gemmTailEnv(const EnvSnapshot& env) {
     if (!env.gemm_tail || env.gemm_tail->empty()) return -1;
     return *env.gemm_tail == "0" ? 0 : 1;
 }
+
+// v0252-gemm8s3 (PLAN V1-53): WHIRL_GDN_SX_NT, read once per load (Model::load -> Context::gdn_sx_nt). Opt-in, default off: only
+// "1" turns on gdn_sx_scan_nt, the gfx1151 GDN-8S scan with non-temporal stores of its f32 output (the same bits; it keeps 50 MB
+// of dirty lines out of L2 / MALL before the K 6144 ssm_out GEMM). An object without the kernel ignores it.
+inline bool gdnSxNtEnv(const EnvSnapshot& env) { return env.gdn_sx_nt && *env.gdn_sx_nt == "1"; }
 
 // The snapshot of the load that made `m` (LoadOptions::env, kept by Model::load). A Model that did not come from
 // Model::load (host-only tests) has none: then the environment is read now, at the call, as the sites did before N1.

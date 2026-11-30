@@ -157,6 +157,8 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.fdq_min = fq.fdq_min;
         // v0252-pp2k2: the GEMM token-tail split switch (read by Context::gemmFlags)
         m.gemm_tail = whirl::config::gemmTailEnv(env);
+        // v0252-gemm8s3: gdn_sx_scan's output with non-temporal stores (read by forward/gdn.cpp)
+        m.gdn_sx_nt = whirl::config::gdnSxNtEnv(env);
     }
     m.cfg = Config::fromGguf(f);
     const Config& cfg = m.cfg;

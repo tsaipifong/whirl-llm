@@ -586,6 +586,7 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_wscan8, "gdn_wscan8"},
         {&KernelTable::gdn_sx_prep, "gdn_sx_prep"},
         {&KernelTable::gdn_sx_scan, "gdn_sx_scan"},
+        {&KernelTable::gdn_sx_scan_nt, "gdn_sx_scan_nt"},  // v0252-gemm8s3 (gfx1151): WHIRL_GDN_SX_NT
         {&KernelTable::gdn_gates_ba, "gdn_gates_ba"},
         {&KernelTable::gdn_conv_l2_sel, "gdn_conv_l2_sel"},      // v0252-e1s8 round 2 (gfx1151)
         {&KernelTable::gdn_step_norm_sel, "gdn_step_norm_sel"},  // v0252-e1s8 round 2 (gfx1151)

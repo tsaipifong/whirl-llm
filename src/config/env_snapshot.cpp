@@ -88,6 +88,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"ATTN_I4PF", &S::attn_i4pf},  // v0252-8sattn3
     {"DQ_FULL", &S::dq_full},  // v0252-kvlong2 (WHIRL_DQ_FULL)
     {"GEMM_TAIL", &S::gemm_tail},  // v0252-pp2k2
+    {"GDN_SX_NT", &S::gdn_sx_nt},  // v0252-gemm8s3
     {"MOEP_GUW", &S::moep_guw},  // v0252-8smoe
     {"MOEP_DHS", &S::moep_dhs},  // v0252-8smoe2 (C)
     {"MOEP_DNA", &S::moep_dna},  // v0252-8smoe2 (D)

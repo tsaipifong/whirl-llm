@@ -144,7 +144,9 @@ void Context::gdnChunked(std::size_t i, DevPtr conv_o, DevPtr alpha_b, DevPtr be
         hip::launch(k.gdn_sx_prep, D(Hk, nch), D(256), 0, stream, conv_o, alpha_b, beta_b, gc_m, gc_m + tp, gc_u + 2 * qk, gc_u, gc_u + qk, gc_w,
                     I(H), I(Hk), I(n), I(nch), I(ch), scale);
         // state in place (curr_state == state); no fused output norm (on_* = null)
-        hip::launch(k.gdn_sx_scan, D(H), D(256), 0, stream, gc_u, gc_u + qk, gc_w, ssm_state[i], out, ssm_state[i], gc_m, gc_m + tp,
+        // v0252-gemm8s3: WHIRL_GDN_SX_NT=1 -> the same scan with non-temporal output stores (bit-identical)
+        const auto scan = gdn_sx_nt && k.gdn_sx_scan_nt ? k.gdn_sx_scan_nt : k.gdn_sx_scan;
+        hip::launch(scan, D(H), D(256), 0, stream, gc_u, gc_u + qk, gc_w, ssm_state[i], out, ssm_state[i], gc_m, gc_m + tp,
                     gc_u + 2 * qk, I(H), I(Hk), I(n), I(nch), scale, u64(0), u64(0), u64(0), u64(0), 0.0f, false);
         return;
     }

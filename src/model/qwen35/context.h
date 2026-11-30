@@ -207,6 +207,9 @@ public:
     // v0252-pp2k2 (F1 GEMM tail split): WHIRL_GEMM_TAIL of the load's snapshot (config::gemmTailEnv, set by Model::load);
     // gemmFlags reads it. -1 = the device default (device::Profile::gemm_tail), 0 = off, 1 = on
     int gemm_tail = -1;
+    // v0252-gemm8s3 (PLAN V1-53): WHIRL_GDN_SX_NT=1 of the load's snapshot (config::gdnSxNtEnv): the GDN-8S scan launches
+    // gdn_sx_scan_nt (non-temporal output stores, same bits) when the object has it
+    bool gdn_sx_nt = false;
     // precise decode: the kernels every weight type of this model needs; "" = all present
     std::string precMissing() const;
 
