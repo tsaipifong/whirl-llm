@@ -232,6 +232,8 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"ATTN_SX", &S::attn_sx},      // v0252-strixc2
         {"ATTN_I4QK", &S::attn_i4qk},  // v0252-8sfp
         {"ATTN_I4PF", &S::attn_i4pf},  // v0252-8sattn3
+        {"ATTN_PFX", &S::attn_pfx},    // v0252-attnlat
+        {"ATTN_SXN", &S::attn_sxn},    // v0252-attnsx
         {"MOEP_GUW", &S::moep_guw},    // v0252-8smoe
         {"MOEP_DHS", &S::moep_dhs},    // v0252-8smoe2 (C)
         {"MOEP_DNA", &S::moep_dna},    // v0252-8smoe2 (D)
@@ -583,11 +585,13 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // (device::Profile::attn_sx_balance, like gdn_strix); ops::chooseAttnPrefill still needs the kernel and the shape.
     // Like h16 itself on this GPU ("MXFP4 models only"), only for models with MXFP4 tensors (the product models).
     // WHIRL_ATTN_SX=0 turns it off (A/B arm); other values change nothing (loadOverrides notes them in precise / fast).
-    // v0252-b5 round 3, item (h): the DEFAULT is the MoE class only (Ornith screen KEEP: balance long prefill +1.60 % +-0.63 /
-    // +1.37 % +-1.25; Swift's is still OPEN, +1.16 % +-2.02: a dense model stays on the old kernel until its screen decides).
+    // v0252-b5 round 3, item (h): the DEFAULT was the MoE class only (Ornith screen KEEP: balance long prefill +1.60 % +-0.63 /
+    // +1.37 % +-1.25). v0252-swattn (PLAN V1-148): dense models too where the row says so (device::Profile::attn_sx_dense, the
+    // 8060S; Swift screen swattn-sx KEEP: balance server pp98304 +0.53 % +-0.38; the per-chunk gate then gives attn_sxn2 up to
+    // attn_sxn_kv_max keys and attn_sx2 deeper).
     // WHIRL_ATTN_SX=1 forces it on wherever it may run (a dense model too: the arm of that screen), =0 forces the old kernel.
     const bool sx_can = r.mode == Mode::balance && t.attn_sx_profile && t.has_mxfp4 && r.has(Item::h16);
-    const bool sx_default = t.moe;
+    const bool sx_default = t.moe || t.attn_sx_dense_profile;
     const bool sx_on = e.attn_sx && *e.attn_sx == "1" ? true : sx_default;
     F.attn_sx = sx_can && sx_on && !(e.attn_sx && *e.attn_sx == "0");
     // v0252-8sfp (PLAN V1-144): the FAST gfx1151 prefill attention with int4 Q.K^T (attn_prefill_wmma_i4 / _s_i4 on
@@ -611,6 +615,16 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // gfx1151, dense MXFP4); it replaces any WHIRL_W4A4_SIM value by its reference arm wga + the iu4 bit (loadOverrides notes it)
     if (w4a4SimTaken(r, t) && e.w4a4)
         if (const std::optional<std::uint32_t> v = parseW4a4(*e.w4a4); v && *v != 0) F.w4a4_sim = *v;
+    // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in one clause
+    // (attn_pfx_f16r, bit-identical to attn_prefill_wmma), in EVERY mode (same bits: precise reads the f16 cache, balance /
+    // fast the one-range KG-3 copy). The card's row (device::Profile::attn_pfx_f16r, opt-in: off on both rows), then
+    // WHIRL_ATTN_PFX ("0" / "" off, any other value on: the WHIRL_DQ4_ORDER rule). ops::chooseAttnPrefill still needs the
+    // kernel (gfx1151 object only) and a K / V buffer below 4 GiB (32-bit byte offsets; ops::attnPfxPick).
+    F.attn_pfx = e.attn_pfx ? !e.attn_pfx->empty() && *e.attn_pfx != "0" : t.attn_pfx_profile;
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> (attn_sx<NP> without the key < kv_end select at the K / V load; same bits) only
+    // where attn_sx is on (balance, gfx1151 row). The card's row (device::Profile::attn_sx_nosel: on in the gfx1151 row since round 5),
+    // then WHIRL_ATTN_SXN ("0" / "" off, any other value on). ops::attnSxFor still needs the attn_sxn kernel of that NP.
+    if (F.attn_sx) F.attn_sxn = e.attn_sxn ? !e.attn_sxn->empty() && *e.attn_sxn != "0" : t.attn_sxn_profile;
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags
@@ -799,6 +813,11 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
     if (items)
         if (const Raw& v = e.attn_i4pf; v && *v != "0" && p.mode != Mode::fast)
             p.ignored.push_back(std::format("WHIRL_ATTN_I4PF={} ignored: the int4 Q.K^T prefill attention is fast-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+    // v0252-attnsx: WHIRL_ATTN_SXN other than "0" outside balance is noted once (it rides on the balance-only attn_sx)
+    if (items)
+        if (const Raw& v = e.attn_sxn; v && *v != "0" && p.mode != Mode::balance)
+            p.ignored.push_back(std::format("WHIRL_ATTN_SXN={} ignored: the strix prefill attention is balance-only ({} never takes it)", *v,
                                             modeName(p.mode)));
     // v0252-8sq4: WHIRL_DQ4_ORDER / WHIRL_DQ4_MINKEYS other than "0" outside fast are noted once each (q4 KV and its attn_dq4
     // path exist only in fast; the flags stay off there)

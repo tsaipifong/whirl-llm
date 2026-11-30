@@ -172,7 +172,7 @@ void testE1Default() {
     ISO_CHECK(e1Default(true, hip::Arch::gfx1201) == 2u);
     ISO_CHECK(e1Default(false, hip::Arch::gfx1201) == 0u);
     ISO_CHECK(e1Default(true, hip::Arch::gfx1151) == 2u);  // v0252-e1s8 round 3 (screens e1s8-orn / -r2 / -prec)
-    ISO_CHECK(e1Default(false, hip::Arch::gfx1151) == 0u);
+    ISO_CHECK(e1Default(false, hip::Arch::gfx1151) == 2u);  // v0252-swe1 round 2: screen swe1-bal 20261127-0323 KEEP (Swift balance)
     ISO_CHECK(e1Default(true) == e1Default(true, device::k_default_arch) && e1Default(false) == 0u);
     // v0252-e1fast: fast mode's own default - 0 on both cards until screen e1fast-orn (the gfx1201 object has no
     // spec_accept_relax_rows), dense always 0; each value is its profile row's
@@ -184,6 +184,16 @@ void testE1Default() {
     ISO_CHECK(e1DefaultFast(true, hip::Arch::gfx1201) == 0u && e1DefaultFast(true, hip::Arch::gfx1151) == 2u);
     ISO_CHECK(e1CtxMaxFast(hip::Arch::gfx1201) == 0u && e1CtxMaxFast(hip::Arch::gfx1151) == 131329u);
     ISO_CHECK(e1DefaultFast(false, hip::Arch::gfx1151) == 0u);  // dense (Swift) fast stays 0
+    // v0252-swe1 (PLAN V1-93 / V1-136): the dense default's own fields (device::Profile::e1_dense_fast, e1_ctx_max_dense), 0 in
+    // both rows until a dense screen (Swift, clamp instead of drain) keeps; each value is its row's
+    for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151}) {
+        ISO_CHECK(e1DefaultFast(false, a) == device::profile(a).e1_dense_fast);
+        ISO_CHECK(e1CtxMaxDense(a) == device::profile(a).e1_ctx_max_dense);
+        ISO_CHECK(device::profile(a).e1_dense_fast == 0u);  // fast: swe1-fast 20261127-0354 OPEN, nothing flipped
+    }
+    // swe1-bal KEEP (cycd2048 +0.94 % +-0.59, cycd32768 +1.00 % +-0.78): the 8060S dense limit 32768 + 256 + 1; the R9700 none
+    ISO_CHECK(e1CtxMaxDense(hip::Arch::gfx1151) == 33025u && e1CtxMaxDense(hip::Arch::gfx1201) == 0u);
+    ISO_CHECK(e1CtxMaxDense() == e1CtxMaxDense(device::k_default_arch));
     for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151})
         ISO_CHECK(e1Default(true, a) == device::profile(a).e1_moe && e1Default(false, a) == device::profile(a).e1_dense);
     // v0252-e1len (PLAN V1-93): the length boundary of that default - the smallest MEASURED length at which keeping it
@@ -466,6 +476,25 @@ void testDflashRules() {
     std::printf("dflash rules: %zu cases == 729c080 makeEngine\n", n);
 }
 
+// v0252-gdnrep round 2 (PLAN V1-136): the DeltaNet replay default of a server that does not set WHIRL_GDN_REPLAY
+// (qwen35::gdnReplayDefault): on only where the profile row says so (device::Profile::gdn_replay_dense_fast: the 8060S),
+// for a DENSE model in FAST mode, and never where the E1 lookahead would run (E1 select needs snapshot mode): not when
+// WHIRL_E1 is set, not when the mode's E1 default for the class is on. MoE (Ornith) keeps snapshot mode + E1 select.
+void testGdnReplayDefault() {
+    const hip::Arch r97 = hip::Arch::gfx1201, s8 = hip::Arch::gfx1151;
+    ISO_CHECK(gdnReplayDefault(false, true, false, s8));    // Swift fast on the 8060S: replay
+    ISO_CHECK(!gdnReplayDefault(true, true, false, s8));    // Ornith fast: E1 (e1_moe_fast = 2) keeps snapshot mode
+    ISO_CHECK(!gdnReplayDefault(false, false, false, s8));  // Swift precise / balance: E1 (e1_dense = 2) keeps snapshot mode
+    ISO_CHECK(!gdnReplayDefault(false, true, true, s8));    // WHIRL_E1 set: the user's lookahead order keeps snapshot mode
+    ISO_CHECK(!gdnReplayDefault(false, true, false, r97));  // gfx1201: not this rule (its shipping entries replay anyway)
+    ISO_CHECK(!gdnReplayDefault(true, false, false, r97));
+    // structural: the rule is on only where the class's fast E1 default is off
+    for (const hip::Arch a : {r97, s8})
+        for (const bool moe : {false, true})
+            if (gdnReplayDefault(moe, true, false, a)) ISO_CHECK(e1DefaultFast(moe, a) == 0u && device::profile(a).gdn_replay_dense_fast && !moe);
+    ISO_CHECK(gdnReplayDefault(false, true, false) == gdnReplayDefault(false, true, false, device::k_default_arch));
+}
+
 }  // namespace
 
 // ---- leg 10: verbatim c1ca7ce src/server/server_main.cpp:1440 (reportPool: the n-gram drafts the startup line prints)
@@ -504,7 +533,7 @@ int main(int argc, char** argv) {
     return iso::run("spec.policy",
                     {{"draft_vocab", testDraftVocab}, {"exe_directory", testExeDirectory}, {"exe_directory_files", testExeDirectoryFiles},
                      {"exe_directory_plain_long", testExeDirectoryPlainLong},
-                     {"mtp_defaults", testMtpDefaults}, {"e1_default", testE1Default}, {"ngram", testNgram},
+                     {"mtp_defaults", testMtpDefaults}, {"e1_default", testE1Default}, {"gdn_replay_default", testGdnReplayDefault}, {"ngram", testNgram},
                      {"batch_drafts", testBatchDrafts}, {"draft_vocab_gate", testDraftVocabGate}, {"draft_vocab_moe_row", testDraftVocabMoeRow}, {"draft_vocab_subset", testDraftVocabSubset}, {"mtp_auto_mode", testMtpAutoMode},
                      {"dflash_rules", testDflashRules}, {"ngram_shown", testNgramShown}, {"mtp_drafts_given", testMtpDraftsGiven}},
                     argc, argv);

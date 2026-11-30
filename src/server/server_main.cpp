@@ -876,6 +876,10 @@ private:
 void ServerRun::planSlots() {
     // slots: KV-cache regions, recurrent state, MTP hidden rows
     model.gdn_replay = settings::gdnReplay();
+    // v0252-gdnrep round 2: a code object with the replay twins (gfx1151) replays when WHIRL_GDN_REPLAY says so, or - unset -
+    // where the device row defaults it (dense model, fast mode, no E1 lookahead: qwen35::gdnReplayDefault); "0" opts out
+    model.gdn_replay_optin = settings::gdnReplayOptin(
+        qwen35::gdnReplayDefault(model.cfg.moe, nreq.mode == numerics::Mode::fast, settings::e1().has_value(), model.arch));
     // REVIEW-0221 C3: the pre-load estimate can be off (it lowered --parallel 16 -> 15 for a 16384-token request and the
     // real pool held 13312). With the weights and buffers loaded, measure the VRAM usable now (same rule as the pool
     // sizing below) and lower --parallel again, one slot at a time, until one request of min(ctx-per-slot, 16384)
@@ -1068,7 +1072,19 @@ void ServerRun::makeEngine() {
     eo.e1_ctx_max = e1DefaultCtxMax(e1c, qwen35::e1CtxMax(model.arch));  // v0252-e1s8 round 2: the card's own boundary
     // v0252-e1fast: fast mode's own boundary (device::Profile::e1_ctx_max_fast) for fast's own default
     if (nreq.mode == numerics::Mode::fast) eo.e1_ctx_max = e1DefaultCtxMax(e1c, qwen35::e1CtxMaxFast(model.arch));
+    // v0252-swe1: a dense model's default has its own boundary in every mode (device::Profile::e1_ctx_max_dense, 0 = none; the
+    // MoE boundaries above were measured on Ornith). Round 2: gfx1151 dense precise / balance below 33025 (swe1-bal KEEP)
+    if (!model.cfg.moe) eo.e1_ctx_max = e1DefaultCtxMax(e1c, qwen35::e1CtxMaxDense(model.arch));
     if (e1c.bad) logW("WHIRL_E1={} is not 0, 1 or 2; using 0", *e1_env);
+    // v0252-swe1 round 2: WHIRL_E1_GROW (EngineOptions::e1_grow: 0 = every growth of the draft count behind a cycle in flight drains)
+    if (const std::optional<std::string> g = settings::e1Grow()) {
+        if (const std::optional<float> v = parseE1Grow(*g)) {
+            eo.e1_grow = *v;
+            logI("decode: WHIRL_E1_GROW={} (a growth of the automatic draft count behind a cycle in flight drains once the clamps cost {} of a cycle)", *g, *v);
+        } else {
+            logW("WHIRL_E1_GROW={} is not a number >= 0; using {}", *g, eo.e1_grow);
+        }
+    }
     // v0252-b5 round 3 (C2): the explicit accept mode wins over the default lookahead (which would raise it to gpu-zc)
     if (e1c.yielded)
         logI("the default E1 lookahead is off: WHIRL_SPEC_ACC={} ({}) is set and stays as set (WHIRL_E1=2 turns the lookahead on)", eo.spec_acc,

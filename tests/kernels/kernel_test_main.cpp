@@ -50,7 +50,7 @@ std::string envOr(const char* name) {
 
 int usage() {
     std::printf(
-        "usage: whirl-kernel-test [--device SPEC] [--only quant,gemv,gemm,attn,attndq4,gdn,moe,moemx,moef,moefuse,silu,moeskip,misc,dflash,gemvh,gemvhv,ws4,ws4g,vision,attnkgl,specacc,specaccz,e1in] [--quick] [-v]\n"
+        "usage: whirl-kernel-test [--device SPEC] [--only quant,gemv,gemm,attn,attndq4,gdn,moe,moemx,moef,moefuse,silu,moeskip,misc,dflash,gemvh,gemvhv,ws4,ws4g,vision,attnkgl,specacc,specaccz,e1in,specaccx,gdnrep] [--quick] [-v]\n"
         "  specaccz (gpu-zc: the kernel writes pinned host memory through the host pointer) runs only when named\n"
         "                         [--q4 GGUF] [--mx GGUF] [--moe GGUF] [--moemx GGUF]\n"
         "  --require-all  a kernel missing from the code object fails unless the arch lacks it by design\n"
@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
     }
     const char* fam_names[] = {"quant", "gemv", "gemm", "attn", "attndq4", "gdn", "moe", "moemx", "moef", "moefuse", "silu", "moeskip", "misc", "attnbench",
                                "gemvh", "gemvhg", "gemvhbench", "gemvhv", "dflash", "ws4", "ws4bench", "ws4g", "ws4gbench", "vision", "gemvk", "attnkgl", "ws4r",
-                               "specacc", "specaccz", "e1in", "specaccx", "w4s"};  // = fams below
+                               "specacc", "specaccz", "e1in", "specaccx", "gdnrep", "w4s"};  // = fams below
     const bool bench = !bo.families.empty();
     if ((!bo.ggemv_nt.empty() || !bo.ggemv_v.empty()) && bo.families.count("ggemv") == 0) {
         std::printf("whirl-kernel-test: --bench-nt / --bench-v need --bench ggemv\n");
@@ -300,7 +300,8 @@ int main(int argc, char** argv) {
                         {"ws4r", kt::testAttnWs4r},  // ws4r: v0252-ws4r97 (gfx1201 attn_ws4r* == attn_wsplit1 / 2)
                         {"specacc", kt::testSpecAcc}, {"specaccz", kt::testSpecAccZc},  // v0252-e1p1 (specaccz on request)
                         {"e1in", kt::testE1Inputs},  // v0252-e1p1b (E1 device inputs, test_e1_inputs.cpp)
-                        {"specaccx", kt::testSpecAccRelax}};  // v0252-e1fast (relaxacc on the device, gfx1151)
+                        {"specaccx", kt::testSpecAccRelax},  // v0252-e1fast (relaxacc on the device, gfx1151)
+                        {"gdnrep", kt::testGdnReplay}};  // v0252-gdnrep (replay == snapshot path, test_e1_inputs.cpp)
     if (bench) {
         const auto t0 = std::chrono::steady_clock::now();
         try {

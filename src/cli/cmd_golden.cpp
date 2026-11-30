@@ -158,6 +158,7 @@ int goldenPair(const Args& a, const gguf::File& f, const Tok& tok, u32 n_dec) {
     }
     applyRuntimeEnv(m);
     m.gdn_replay = whirl::settings::gdnReplay();  // the server default (shared reader, arch025-N15 rest)
+    m.gdn_replay_optin = whirl::settings::gdnReplayExplicit();  // v0252-gdnrep (the server's rule)
     m.setupSeqs(2, slot_ctx);
     m.allocKvPool(2 * slot_ctx);
     for (u32 s = 0; s < 2; ++s) {

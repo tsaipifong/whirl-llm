@@ -100,6 +100,12 @@ inline std::uint32_t ngramMax(std::uint32_t def, const Warn& warn) { return envU
 inline bool mtpFullHead() { return envGet("MTP_FULLHEAD").has_value(); }
 // WHIRL_GDN_REPLAY (default on), WHIRL_NGRAM (the caller's default: on), WHIRL_NGRAM_FORCE: set and not "0".
 inline bool gdnReplay() { return envFlag("GDN_REPLAY", true); }
+// v0252-gdnrep: WHIRL_GDN_REPLAY set and not "0" - the explicit request a code object with only the replay twins (gfx1151,
+// Caps::gdn_replay_twins) needs before it replays (its default stays snapshot mode; kernels::gdnReplayUsable).
+inline bool gdnReplayExplicit() { return envFlag("GDN_REPLAY", false); }
+// v0252-gdnrep round 2: the replay request of a code object with the twins - WHIRL_GDN_REPLAY set: not "0" = on, "0" = off (the
+// opt-out); unset = `def` (whirl-server: qwen35::gdnReplayDefault of the model class / mode / E1 setting)
+inline bool gdnReplayOptin(bool def) { return envFlag("GDN_REPLAY", def); }
 inline bool ngram(bool def) { return envFlag("NGRAM", def); }
 inline bool ngramForce(bool def) { return envFlag("NGRAM_FORCE", def); }
 // WHIRL_NGRAM_SLOPE: std::strtof of the text (both former readers); `def` when unset.
@@ -135,6 +141,9 @@ inline std::optional<std::string> specAcc() { return envGet("SPEC_ACC"); }
 // v0252-e1p1b (E1, PLAN V1-93 P1b): WHIRL_E1 as text; whirl-server parses it with server::parseE1 (0 / 1 / 2, v0252-e1p1c:
 // 2 = the one-cycle lookahead; a bad value warns there and runs 0)
 inline std::optional<std::string> e1() { return envGet("E1"); }
+// v0252-swe1 round 2: WHIRL_E1_GROW as text; whirl-server parses it with server::parseE1Grow (a number >= 0, the fraction of a
+// cycle one growth drain of the snapshot-mode lookahead costs: EngineOptions::e1_grow; a bad value warns there, the default runs)
+inline std::optional<std::string> e1Grow() { return envGet("E1_GROW"); }
 // WHIRL_GATHER_MS: std::stod (a leading number counts); unset or unreadable nullopt (the engine's default stays).
 std::optional<double> parseGatherMs(const std::optional<std::string>& v);
 inline std::optional<double> gatherMs() { return parseGatherMs(envGet("GATHER_MS")); }

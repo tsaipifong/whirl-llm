@@ -167,6 +167,7 @@ Caps Caps::probe(const hip::Module& m) {
     c.xd_sum = L.opt("whirl_cap_xd_sum") != nullptr;
     c.attn_group1 = L.opt("whirl_cap_attn_group1") != nullptr;
     c.gdn_select = L.opt("whirl_cap_gdn_select") != nullptr;  // v0252-e1s8
+    c.gdn_replay_twins = L.opt("whirl_cap_gdn_replay_twins") != nullptr;  // v0252-gdnrep
     c.draft_window = L.opt("whirl_cap_no_draft_window") == nullptr;
     return c;
 }
@@ -460,10 +461,15 @@ void loadAttn(AttnKernels& k, const Loader& L, KvFormat kv) {
         k.attn_pws_i4p = L.opt("attn_prefill_wmma_s_i4p");
         if (k.attn_pws_i4p != nullptr) k.attn_pwf_i4p = L.opt("attn_prefill_wmma_i4p");
         if (k.attn_pwf_i4p == nullptr) k.attn_pws_i4p = nullptr;
+        // v0252-attnlat: the one-clause f16 prefill attention (opt-in, ops::attnPfxPick)
+        k.attn_pfx = L.opt("attn_pfx_f16r");
         // v0252-strixc2: f16 entries for every KV format (the f16 cache, or the KG-3 f16 copy of q8 / q8h keys)
         k.attn_sx2 = L.opt("attn_sx2");
         k.attn_sx4 = L.opt("attn_sx4");
         k.attn_sx8 = L.opt("attn_sx8");
+        k.attn_sxn2 = L.opt("attn_sxn2");  // v0252-attnsx
+        k.attn_sxn4 = L.opt("attn_sxn4");
+        k.attn_sxn8 = L.opt("attn_sxn8");
     }
     // vision: multi-section RoPE attention prep (same KV-format choice as attn_prep)
     k.attn_prep_m = L.opt(kv == KvFormat::q8v ? "attn_prep_m_q8v" : kv == KvFormat::q8h ? "attn_prep_m_q8h" : kv == KvFormat::q8 ? "attn_prep_m_q8" : kv == KvFormat::q4 ? "attn_prep_m_q4" : "attn_prep_m");
@@ -592,6 +598,7 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         k.gdn_ab[ti(t)] = L.req("gdn_ab_" + s);
         k.gdn_abconv[ti(t)] = L.opt("gdn_abconv_" + s);
         k.gdn_abconv_sel[ti(t)] = L.opt("gdn_abconv_sel_" + s);  // v0252-e1s8 round 2
+        k.gdn_abconv_rep[ti(t)] = L.opt("gdn_abconv_rep_" + s);  // v0252-gdnrep
     }
     static constexpr Named optional[] = {
         {&KernelTable::gdn_wprep, "gdn_wprep"},
@@ -601,6 +608,8 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_gates_ba, "gdn_gates_ba"},
         {&KernelTable::gdn_conv_l2_sel, "gdn_conv_l2_sel"},      // v0252-e1s8 round 2 (gfx1151)
         {&KernelTable::gdn_step_norm_sel, "gdn_step_norm_sel"},  // v0252-e1s8 round 2 (gfx1151)
+        {&KernelTable::gdn_conv_l2_rep, "gdn_conv_l2_rep"},      // v0252-gdnrep (gfx1151)
+        {&KernelTable::gdn_step_norm_rep, "gdn_step_norm_rep"},  // v0252-gdnrep (gfx1151)
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {
@@ -608,6 +617,7 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         k.gdn_ab[i] = L.opt("gdn_ab_mxfp4");
         k.gdn_abconv[i] = L.opt("gdn_abconv_mxfp4");
         k.gdn_abconv_sel[i] = L.opt("gdn_abconv_sel_mxfp4");  // v0252-e1s8 round 2
+        k.gdn_abconv_rep[i] = L.opt("gdn_abconv_rep_mxfp4");  // v0252-gdnrep
         static constexpr Named mx[] = {
             {&KernelTable::gdn_conv_l2n, "gdn_conv_l2n"},
             {&KernelTable::gdn_conv_l2n_h, "gdn_conv_l2n_h"},

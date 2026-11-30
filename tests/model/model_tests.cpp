@@ -2587,6 +2587,8 @@ void testEnvSnapshot() {
                                      "W4A4_SIM",  // v0252-w4a4k2: numerics loadFlags, not in the exec dump (unit testW4a4SimFlag)
                                      "W4A4",  // v0252-w4a4p: numerics loadFlags, not in the exec dump (unit testW4a4Flag)
                                      "ATTN_I4PF",  // v0252-8sattn3: numerics loadFlags, not in the exec dump (unit testAttnI4pfFlag)
+                                     "ATTN_SXN",  // v0252-attnsx: numerics loadFlags, not in the exec dump (unit testAttnSxnFlag)
+                                     "ATTN_PFX",  // v0252-attnlat: numerics loadFlags, not in the exec dump (unit testAttnPfxFlag)
                                      "MOEP_GUW",  // v0252-8smoe: numerics loadFlags, not in the exec dump (unit testMoepGuwFlag)
                                      "MOEP_DHS", "MOEP_DNA", "MOEP_FQ",  // v0252-8smoe2: numerics loadFlags (unit testMoep2Flags)
                                      "DQ4_ORDER", "DQ4_MINKEYS",  // v0252-8sq4: numerics loadFlags (unit testDq4F8Flags)
@@ -3118,8 +3120,11 @@ nu::Target targetOf(const q::Model& m) {
     t.k_moe_skip = m.k.moe_topk_skip != nullptr && m.k.moe_skip_apply != nullptr && m.k.moe_route_skip != nullptr && m.k.moe_combine_skip != nullptr;
     t.moeskip_default = t.gfx1151 ? nu::moeskip_fast_default_8060s : nu::moeskip_fast_default_r9700;
     t.attn_sx_profile = whirl::device::profile(m.arch).attn_sx_balance;  // v0252-strixc2
+    t.attn_sx_dense_profile = whirl::device::profile(m.arch).attn_sx_dense;  // v0252-swattn
     t.attn_i4qk_profile = whirl::device::profile(m.arch).attn_i4qk_fast;  // v0252-8sfp
     t.attn_i4pf_profile = whirl::device::profile(m.arch).attn_i4_qlds_pf;  // v0252-8sattn3
+    t.attn_pfx_profile = whirl::device::profile(m.arch).attn_pfx_f16r;  // v0252-attnlat
+    t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
     t.moep_guw_profile = whirl::device::profile(m.arch).moep_guw;  // v0252-8smoe (B)
     t.moep_dhs_profile = whirl::device::profile(m.arch).moep_dhs;  // v0252-8smoe2 (C)

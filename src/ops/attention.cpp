@@ -446,7 +446,9 @@ AttnPrefillPlan chooseAttnPrefill(const AttnPrefillProblem& p, const AttnPrefill
     const bool pow2 = std::frexp(p.scale, &sexp) == 0.5f;
     // v0252-strixc2: the balance attn_sx<NP> for this shape (nullptr unless the plan's attn_sx flag is on and the code
     // object has the kernel); grid ceil(n / (64 / NP)) query tiles x (hp / NP) head groups, block 256
-    const AttnSxPick sx = f.attn_sx_on ? attnSxFor(k, grp, hp, p.head_dim) : AttnSxPick{};
+    // v0252-attnsx round 10: attn_sxn<NP> only for a chunk whose KV end (pos0 + n) is <= attn_sxn_kv_max (attnSxnAt; same bits)
+    const AttnSxPick sx =
+        f.attn_sx_on ? attnSxFor(k, grp, hp, p.head_dim, attnSxnAt(f.attn_sxn_on, static_cast<u64>(p.pos0) + n, f.attn_sxn_kv_max)) : AttnSxPick{};
     const Dim3 sxGrid = sx.f != nullptr ? D((n + kAttnSxCols / sx.np - 1) / (kAttnSxCols / sx.np) * (hp / sx.np)) : D(0);
     if (f.attn_kg_on && p.head_dim == 256 && pow2) {
         for (const auto& [fn, c] : {std::pair{k.attn_kg6, 6u}, std::pair{k.attn_kg4, 4u}, std::pair{k.attn_kg2, 2u}})
@@ -498,8 +500,11 @@ AttnPrefillPlan chooseAttnPrefill(const AttnPrefillProblem& p, const AttnPrefill
         const bool i4 = f.attn_i4qk_on && k.attn_pwf_i4 != nullptr && k.attn_pws_i4 != nullptr;
         // v0252-8sattn3: the int4 Q-in-LDS + prefetch pair in place of the int4 pair (same bits, same grids)
         const bool i4p = i4 && f.attn_i4pf_on && k.attn_pwf_i4p != nullptr && k.attn_pws_i4p != nullptr;
-        const Function pwf = i4p ? k.attn_pwf_i4p : i4 ? k.attn_pwf_i4 : k.attn_pwf,
-                       pws = i4p ? k.attn_pws_i4p : i4 ? k.attn_pws_i4 : k.attn_pws;
+        Function pwf = i4p ? k.attn_pwf_i4p : i4 ? k.attn_pwf_i4 : k.attn_pwf;
+        const Function pws = i4p ? k.attn_pws_i4p : i4 ? k.attn_pws_i4 : k.attn_pws;
+        // v0252-attnlat: the one-clause f16 kernel in place of attn_pwf (= attn_prefill_wmma) on the one-range copy; the copy
+        // holds at most dq_rows rows, so its byte offsets stay below dq_rows x row bytes (the guard's size)
+        const PfxPick pfx_copy = i4 ? PfxPick::off : attnPfxPick(f.attn_pfx_on, k.attn_pfx != nullptr, static_cast<u64>(p.dq_rows) * row_el * 2);
         for (u32 r0 = 0; r0 < rows; r0 += seg) {
             const u32 r1 = std::min(rows, r0 + seg), nr = r1 - r0;
             dqRange(r0, nr);
@@ -509,6 +514,8 @@ AttnPrefillPlan chooseAttnPrefill(const AttnPrefillProblem& p, const AttnPrefill
                     for (u32 q = 0; q < parts; ++q) attn(sx.f, sxGrid, D(256), q * hp, true, false, r0, r1);
                     break;
                 }
+                if (pfx_copy == PfxPick::on) pwf = k.attn_pfx;
+                pl.pfx_guarded = pfx_copy == PfxPick::guarded;
                 for (u32 q = 0; q < parts; ++q) attn(pwf, D((n + 127) / 128, hp), D(256), q * hp, true, false, r0, r1);
                 break;
             }
@@ -569,26 +576,37 @@ AttnPrefillPlan chooseAttnPrefill(const AttnPrefillProblem& p, const AttnPrefill
     // from the cache keep attn_kg<np>_q8 / _q8v (the variants are f16 kernels)
     if (kg != nullptr && !p.kv_q8)
         if (const Function v = attnKgVariant(attnKgVarFor(f.attn_kg_var, np, KgPath::f16), k, np)) kg = v;
+    // v0252-attnlat: the f16 cache read in place by attn_prefill_wmma (no attn_kx): the one-clause kernel when the flag, the
+    // kernel and the 4 GiB guard on one K / V array (kv_bytes) allow it
+    Function pw = k.attn_prefill_wmma;
+    if (!kx && !p.kv_q8 && kg == nullptr && !(sx.f != nullptr)) {
+        const PfxPick pc = attnPfxPick(f.attn_pfx_on, k.attn_pfx != nullptr, p.kv_bytes);
+        if (pc == PfxPick::on) pw = k.attn_pfx;
+        pl.pfx_guarded = pc == PfxPick::guarded;
+    }
     for (u32 q = 0; q < parts; ++q) {
         if (kg != nullptr)
             attn(kg, D((n + 15) / 16, hp / np), D(64 * np), q * hp, false, false, 0, 0);
         else if (sx.f != nullptr && !p.kv_q8)  // v0252-strixc2: balance, f16 cache (in place of attn_kx / attn_prefill_wmma)
             attn(sx.f, sxGrid, D(256), q * hp, false, false, 0, 0);
         else
-            attn(kx ? k.attn_kx : k.attn_prefill_wmma, D((n + 127) / 128, hp), D(kx ? 512 : 256), q * hp, false, false, 0, 0);
+            attn(kx ? k.attn_kx : pw, D((n + 127) / 128, hp), D(kx ? 512 : 256), q * hp, false, false, 0, 0);
     }
     return pl;
 }
 
 // v0252-strixc2: strix fattn_rdna35_ncols2 (fattn-rdna35.cu:863-870) - the first of 8 / 4 / 2 dividing the GQA ratio - also
 // dividing the heads of one launch (the head groups of a block never cross a launch), written out per NP
-AttnSxPick attnSxFor(const kernels::AttnKernels& k, std::uint32_t grp, std::uint32_t hp, std::uint32_t head_dim) {
+AttnSxPick attnSxFor(const kernels::AttnKernels& k, std::uint32_t grp, std::uint32_t hp, std::uint32_t head_dim, bool nosel) {
     AttnSxPick r;
     if (head_dim != 256 || grp == 0 || hp == 0) return r;
     for (const std::uint32_t np : {8u, 4u, 2u})
         if (grp % np == 0) {
             if (hp % np != 0) return r;
             r.f = np == 8 ? k.attn_sx8 : np == 4 ? k.attn_sx4 : k.attn_sx2;
+            // v0252-attnsx: the select-free form of the same NP (same grid) when asked for and present
+            if (nosel && r.f != nullptr)
+                if (const Function n = np == 8 ? k.attn_sxn8 : np == 4 ? k.attn_sxn4 : k.attn_sxn2) r.f = n;
             r.np = r.f != nullptr ? np : 0;
             return r;
         }

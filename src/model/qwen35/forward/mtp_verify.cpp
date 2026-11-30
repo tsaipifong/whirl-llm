@@ -126,6 +126,7 @@ void Context::commitSeq(u32 s) {
     if (sq.npend == 0) return;
     const u32 ch = cfg.convCh();
     const float scale_g = 1.0f / std::sqrt(static_cast<float>(cfg.d_state));
+    const GdnDecodeFns cf = replayCommitFns();  // v0252-gdnrep: the gfx1151 twins when the shipping entries cannot replay
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const Layer& L = layers[i];
         if (L.kind != LayerKind::gdn) continue;
@@ -134,12 +135,12 @@ void Context::commitSeq(u32 s) {
         sc.s[0].state = sq.conv[i];
         sc.s[0].pend = pendPtr(sq, i, true);
         replayCount(sc.s[0], s);  // v0252-e1p1b: by value or the sequence's ctl_npend word (E1)
-        hip::launch(k.gdn_conv_l2, D(ch / 128), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps, sc);
+        hip::launch(cf.conv, D(ch / 128), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps, sc);
         GdnSegs ss;
         ss.s[0].state = sq.ssm[i];
         ss.s[0].pend = pendPtr(sq, i, false);
         replayCount(ss.s[0], s);
-        hip::launch(k.gdn_step_norm, D(cfg.n_v_heads), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
+        hip::launch(cf.step, D(cfg.n_v_heads), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
                     scale_g, cfg.eps, I(cfg.n_v_heads), I(ch), ss);
     }
     xq_src = 0;

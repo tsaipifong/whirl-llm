@@ -476,7 +476,8 @@ static_assert(sizeof(Tok16) == 64 && sizeof(RowTab) == 384 && sizeof(RowIdx) == 
 // snap[t] (if nonzero) receives the state after local row t. Replay mode
 // (pend != 0): the first npend kept rows in pend are applied first; v0252-e1p1b
 // (E1): npend < 0 = their count is the int at snap[0] (a sequence's NPEND control
-// word; gfx1201 kernels only - gfx1151 has no replay mode).
+// word). gfx1151: the shipping entries have no replay mode; its replay twins gdn_conv_l2_rep / gdn_abconv_rep_<T> /
+// gdn_step_norm_rep (kernels/gfx1151/gdn_replay.hip, v0252-gdnrep) implement this layout.
 struct GdnSeg {
     DevPtr state = 0;
     DevPtr snap[kGdnMaxSnap] = {};
@@ -673,6 +674,8 @@ struct Caps {
     bool mrope = false;        // multi-section RoPE attention prep (image prompts: attn_prep_m)
     bool xd_sum = false;       // marker whirl_cap_xd_sum: int8 scale words carry the block sum
     bool attn_group1 = false;  // marker whirl_cap_attn_group1: attn_wsplit1 groups of one query
+    bool gdn_replay_twins = false;  // marker whirl_cap_gdn_replay_twins (v0252-gdnrep, gfx1151 set): replay-mode twins
+                                    // gdn_conv_l2_rep / gdn_abconv_rep_<T> / gdn_step_norm_rep (opt-in: gdnReplayUsable)
     bool gdn_select = false;   // marker whirl_cap_gdn_select (v0252-e1s8, gfx1151 set): the fused DeltaNet kernels read
                                // GdnSeg::pend != 0 as the select mode of kernels/gdn_select.h (E1 in snapshot mode)
     bool draft_window = false; // attn_wsplit* honour KvArgs::win (MTP draft window); off when the
@@ -803,10 +806,17 @@ struct AttnKernels {
     // v0252-8sattn3 (PLAN V1-148): their second form attn_prefill_wmma_i4p / _s_i4p (int4 Q codes in LDS + K / V register
     // prefetch; bit-identical to the pair above; numerics flag attn_i4pf, fast opt-in; null unless both are in the object)
     F attn_pwf_i4p{}, attn_pws_i4p{};
+    // v0252-attnlat (PLAN V1-148): attn_pfx_f16r, attn_prefill_wmma with all 13 K / V loads of a key step in one clause (same
+    // arguments / grid / block / bits; 32-bit byte offsets: K / V buffers below 4 GiB, ops::attnPfxPick); gfx1151 object only;
+    // numerics flag attn_pfx (opt-in, every mode)
+    F attn_pfx{};
     // v0252-strixc2 (PLAN V1-09): the balance-mode prefill attention from strix-llama.cpp fattn-rdna35 (gfx1151 only, null
     // elsewhere): NCOLS2 = 2 / 4 / 8 query heads of one KV head per column group, f16 K / V (the cache or the KG-3 copy),
     // the attn_prefill_wmma arguments; not bitwise (ops::attnSxFor, numerics flag attn_sx: balance only)
     F attn_sx2{}, attn_sx4{}, attn_sx8{};
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> = attn_sx<NP> without the key < kv_end select at the K / V load (same
+    // arguments, grid, block and bits; gfx1151 object only; ops::attnSxFor with the numerics flag attn_sxn, the 8060S default)
+    F attn_sxn2{}, attn_sxn4{}, attn_sxn8{};
     // vision: attn_prep with multi-section RoPE positions (image prompts; KV-format
     // variant like attn_prep) and set_rpos(rpos, Rpos16 tab, n). Optional.
     F attn_prep_m{}, set_rpos{};
@@ -867,6 +877,11 @@ struct DeltaNetKernels {
     // kernels/gfx1151/gdn_select.hip; Caps::gdn_select): launched only for a select verify (Context::gdnDecodeFns)
     PerType<F> gdn_abconv_sel{};
     F gdn_conv_l2_sel{}, gdn_step_norm_sel{};
+    // v0252-gdnrep: the replay-mode twins of gdn_conv_l2 / gdn_abconv_<T> / gdn_step_norm (gfx1151 object only,
+    // kernels/gfx1151/gdn_replay.hip; Caps::gdn_replay_twins): launched only for a replay segment table (Context::isReplayTwin)
+    // and the replay commit (Context::replayCommitFns)
+    PerType<F> gdn_abconv_rep{};
+    F gdn_conv_l2_rep{}, gdn_step_norm_rep{};
 };
 
 // norms, activations (also the fused activation outputs of the FFN), embedding rows, sampling / drafting,
@@ -914,6 +929,15 @@ struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, Mi
     // std::invalid_argument when the module lacks that format, see Caps).
     static KernelTable load(const hip::Module& m, KvFormat kv);
 };
+
+// v0252-gdnrep (PLAN V1-136): whether a DeltaNet verify may replay kept rows with this table. The shipping fused entries
+// replay (gfx1201, Caps::gdn_replay: replay is the default there, as before), or the replay twins do (gfx1151, the marker
+// Caps::gdn_replay_twins and the conv / step twins loaded) when the run asked for replay explicitly (WHIRL_GDN_REPLAY=1,
+// settings::gdnReplayExplicit; the gfx1151 default stays snapshot mode).
+inline bool gdnReplayUsable(const KernelTable& k, bool explicit_on) {
+    if (k.caps.gdn_replay) return true;
+    return explicit_on && k.caps.gdn_replay_twins && k.gdn_conv_l2_rep != nullptr && k.gdn_step_norm_rep != nullptr;
+}
 
 // Kernel names (for diagnostics and for kernels outside the table, e.g. the
 // probe / bench kernels).

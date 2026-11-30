@@ -169,6 +169,9 @@ struct Profile {
     // v0252-strixc2 (PLAN V1-09): balance-mode prefill attention attn_sx<NP> (strix-llama.cpp fattn-rdna35, gfx1151 code
     // object only; not bitwise, so the numerics plan takes it in balance only: numerics::Target::attn_sx_profile)
     bool attn_sx_balance;
+    // v0252-swattn (PLAN V1-148): attn_sx_balance for DENSE models too by default (numerics.cpp sx_default; the MoE class
+    // always had it). Screen swattn-sx (Swift balance server pp98304 +0.53 % +-0.38 KEEP). WHIRL_ATTN_SX=0 turns it off
+    bool attn_sx_dense;
     // v0252-8sfp (PLAN V1-144): fast-mode prefill attention with int4 Q.K^T (attn_prefill_wmma_i4 / _s_i4: gfx1151 iu4 WMMA,
     // 2x its f16 rate; the gfx1201 object has no such kernel); not bitwise, so the numerics plan takes it in fast only
     // (numerics::Target::attn_i4qk_profile); WHIRL_ATTN_I4QK=0 turns it off
@@ -178,6 +181,25 @@ struct Profile {
     // attn_i4qk is on (numerics::Target::attn_i4pf_profile, flag attn_i4pf); WHIRL_ATTN_I4PF: "0" / "" off, other on;
     // round 3: on in the gfx1151 row (fast default), off in the gfx1201 row (no such kernel there)
     bool attn_i4_qlds_pf;
+    // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in ONE clause
+    // (attn_pfx_f16r: raw loads, 32-bit byte offsets from the uniform K / V base, the next page delta in an SGPR; bit-identical
+    // to attn_prefill_wmma; gfx1151 object only) in place of attn_prefill_wmma on the f16 cache and on the one-range KG-3
+    // copy (numerics::Target::attn_pfx_profile, flag attn_pfx); every mode (same bits). WHIRL_ATTN_PFX: "0" / "" off, other
+    // on. Opt-in candidate: off in both rows (kernel test 16/2 +5..+7 %, 24/4 open; no end-to-end screen yet)
+    bool attn_pfx_f16r;
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> in place of attn_sx<NP> (balance prefill attention with the key < kv_end select
+    // of the K / V loads moved to the LDS store: raw loads, the same LDS contents, same bits by construction; gfx1151 object
+    // only; numerics::Target::attn_sxn_profile, flag attn_sxn, wherever attn_sx is on). WHIRL_ATTN_SXN: "0" / "" off (attn_sx<NP>,
+    // the old kernel), other on. Round 5: ON in the gfx1151 row (kt 33 of 33 bitwise; kernel time 16/2 L 32768 -4.13 % [-5.91,
+    // -2.31]; Ornith balance pp 32768 +0.59 % [+0.22, +0.96] GAIN, 10 rounds, scratch/v0252_attnsx/out4/20261130-0327; speed_defaults
+    // row attn-sxn-balance), off in the gfx1201 row (no such kernel)
+    bool attn_sx_nosel;
+    // v0252-attnsx round 10 (PLAN V1-148): the per-chunk KV-length gate of attn_sxn: a balance prefill chunk takes attn_sxn<NP> only
+    // when attn_sx_nosel's flag (numerics attn_sxn, WHIRL_ATTN_SXN) is on AND its KV end pos0 + n <= attn_sxn_kv_max
+    // (ops::attnSxnAt; 0 = never). Measured, not hand-set: the end of the last depth bin where attn_sxn was a GAIN in the Ornith
+    // balance server prefill (scratch/v0252_attnsx/depthbins9.tsv from the pp 129024 rounds 1-4 logs: 16-24k +0.91 %, 24-32k +0.82 %,
+    // 32-40k +0.87 % GAIN; 40-80k OPEN; 80k+ LOSS -1.43 .. -3.16 %) -> 40960; speed_defaults row attn-sxn-balance
+    std::uint32_t attn_sxn_kv_max;
     std::size_t prefill_exec_moe;  // default forward rows of a MoE solo prefill (prefillExecDefault)
     bool prefill_fill_batch;       // forwards fill whole chunks up to the batch (prefillExecFor fill, SRV-PP)
     // v0252-n10: whirl-server writes the TAIL-CK checkpoint inside the solo prefill forward that contains the tail point
@@ -202,6 +224,18 @@ struct Profile {
     // e1_ctx_max_fast as e1_ctx_max, for that default. Dense fast stays 0 (its automatic draft count drains the select verify)
     std::uint8_t e1_moe_fast;
     std::uint32_t e1_ctx_max_fast;
+    // v0252-swe1 (PLAN V1-93 / V1-136): the DENSE model's default in fast mode (qwen35::e1DefaultFast(false, arch); precise /
+    // balance keep e1_dense) and the context limit of every dense default (qwen35::e1CtxMaxDense; the MoE limits above were
+    // measured on Ornith). The lookahead of a dense model with an automatic draft count runs "clamp instead of drain" in
+    // snapshot mode (spec::rules::aheadDrafts). 0 / 0 in both rows until a dense screen keeps (progress/v0252-swe1.HANDOFF.md)
+    std::uint8_t e1_dense_fast;
+    std::uint32_t e1_ctx_max_dense;
+    // v0252-gdnrep round 2 (PLAN V1-136): the DeltaNet verify REPLAYS the kept rows (one state write per verify instead of an
+    // f32 snapshot per verify row) by default for a DENSE model in FAST mode, where no E1 lookahead runs (E1 select needs
+    // snapshot mode): qwen35::gdnReplayDefault. Applies to a code object whose replay entries are the opt-in twins
+    // (gfx1151, Caps::gdn_replay_twins); the gfx1201 object replays in every mode through its shipping entries
+    // (Caps::gdn_replay) and keeps false here. WHIRL_GDN_REPLAY=0 = snapshot mode, =1 = replay whatever this says.
+    bool gdn_replay_dense_fast;
     // v0252-pp2k2 (PLAN V1-139, F1): ops::GemmFlags::gemm_tail default - a gemmh / gemmhq f16 GEMM whose rows are just past a
     // 256 multiple runs its tail rows on the narrowest gemms tile (ops::planGemmF16; same bits). WHIRL_GEMM_TAIL=0 / 1
     // overrides it. gfx1201 only: the gfx1151 prefill GEMMs are gemmfq with other grids (physical-isolation rule)
@@ -286,8 +320,12 @@ inline constexpr Profile k_profile_gfx1201{
     .argmax_mb_dense = false,  // gfx1201 dense: off (Swift balance -0.03 %)
     .argmax_mb_moe = true,  // gfx1201 MoE: on in fast (PLAN V1-117)
     .attn_sx_balance = false,  // v0252-strixc2: no attn_sx in the gfx1201 code object
+    .attn_sx_dense = false,    // v0252-swattn: no attn_sx in the gfx1201 code object
     .attn_i4qk_fast = false,   // v0252-8sfp: no attn_prefill_wmma_i4 in the gfx1201 code object (fp8 there, iu4 not used)
     .attn_i4_qlds_pf = false,  // v0252-8sattn3: no attn_prefill_wmma_i4p in the gfx1201 code object
+    .attn_pfx_f16r = false,    // v0252-attnlat: no attn_pfx_f16r in the gfx1201 code object
+    .attn_sx_nosel = false,    // v0252-attnsx: no attn_sxn in the gfx1201 code object
+    .attn_sxn_kv_max = 0,      // v0252-attnsx round 10: never (no attn_sxn in the gfx1201 code object)
     // v0252-ch4k (PLAN V1-75): MoE solo prefills run 4096-row forwards in the 8060S fill form (whole chunks up to the
     // batch 4096; no extra memory, the prefill buffers are sized for the batch). Timed e2e A/B on the R9700 (Ornith
     // MXFP4, 4 ABBA rounds, 4096-row forwards vs 2048, scratch/v0252_ch4k/gpu/20261111-0310/summary.md): precise pp 8k
@@ -306,6 +344,9 @@ inline constexpr Profile k_profile_gfx1201{
     .e1_ctx_max = 65536,  // v0252-e1len: = qwen35::e1_default_ctx_max (src/spec/policy.h cites the R9700 measurements)
     .e1_moe_fast = 0,      // v0252-e1fast: no spec_accept_relax_rows in the gfx1201 object (fast cycles stay synchronous)
     .e1_ctx_max_fast = 0,
+    .e1_dense_fast = 0,     // v0252-swe1: dense keeps the synchronous cycle by default (R9700 Swift balance -1.37 / +0.09 %: no gain)
+    .e1_ctx_max_dense = 0,
+    .gdn_replay_dense_fast = false,  // v0252-gdnrep: the shipping entries replay in every mode here (Caps::gdn_replay)
     // v0252-pp2k2: the 2k cell's 2058-row forward ran a 9th 256-token tile for 10 rows (+10.4 % time for +0.8 % rows,
     // KB v0252-pp2k:r97-precise-pp2k-tile-tail); screen progress/pp2k-gemmtail.json decides it
     .gemm_tail = true,
@@ -400,11 +441,18 @@ inline constexpr Profile k_profile_gfx1151{
     .argmax_mb_dense = false,  // gfx1151 dense: no twins
     .argmax_mb_moe = false,  // gfx1151 MoE: no twins
     .attn_sx_balance = true,  // v0252-strixc2: balance prefill attention (acceptance: progress/v0252-strixc2.HANDOFF.md)
+    .attn_sx_dense = true,    // v0252-swattn: dense models too (swattn-sx KEEP; evidence: speed_defaults attn-sx-dense-balance)
     // v0252-8sfp: on (fast only); screen progress/8sfp-screen.json decides it (8060S Swift fast pp 8k / 32k)
     .attn_i4qk_fast = true,
     // v0252-8sattn3: on (same bits; kt attn 14 _i4p rows exact, whirl bench Ornith fast hash equal). Kernel time V6/V1 -1.8..-7.8 % at L 2k-96k on both models (attnpv);
     // end to end open, no loss: Ornith fast pp 32k +0.21 % +- 1.24, 96k +0.76 % +- 1.13; Swift pp 8k -0.22 % +- 0.97, 32k +0.60 % +- 0.70. WHIRL_ATTN_I4PF=0 = old kernel
     .attn_i4_qlds_pf = true,
+    // v0252-attnlat: opt-in (WHIRL_ATTN_PFX=1) until an end-to-end screen decides (progress/attnpfx-sw.json)
+    .attn_pfx_f16r = false,
+    // v0252-attnsx round 5: the default (KEEP, out4/20261130-0327); WHIRL_ATTN_SXN=0 = attn_sx<NP>
+    .attn_sx_nosel = true,
+    // v0252-attnsx round 10: only chunks whose KV end is <= 40960 (depthbins9.tsv: the last GAIN bin ends at 40 Ki keys)
+    .attn_sxn_kv_max = 40960,
     .prefill_exec_moe = 4096,
     .prefill_fill_batch = true,
     .tail_ck_in_forward = true,  // v0252-tailck8s (PLAN V1-138, ADR-0022 supplement 4; was false = the 0.2.5.1 forward end)
@@ -425,7 +473,9 @@ inline constexpr Profile k_profile_gfx1151{
     // balance server cycles/s: screen e1grp-orn 20261125-1048 8192 +5.01 % +-1.33, 32768 +6.64 % +-2.80, 65536 +4.89 % +-2.90
     // GAIN; e1grp-orn-long 20261125-1106 131072 +4.66 % +-4.65 GAIN; e1grp-orn-xl 20261125-1138 262144 -0.49 % +-3.70 OPEN ->
     // 131329 = 131072 + 256 generated + 1 (the largest length with a gain stays inside); 196608 / 262144 synchronous (re-test)
-    .e1_dense = 0,
+    // v0252-swe1 round 2: Swift precise / balance with the lookahead (clamp instead of drain) - screen swe1-bal 20261127-0323 KEEP:
+    // cycd2048 +0.94 % +-0.59, cycd32768 +1.00 % +-0.78 (GAIN); tg2048 +0.88 % +-3.65, tg32768 +1.11 % +-5.82 (OPEN, guards)
+    .e1_dense = 2,
     .e1_moe = 2,  // v0252-e1s8 round 3: screens e1s8-orn 20261125-0619, e1s8-orn-r2 20261125-0721, e1s8-orn-prec 20261125-0757
     .e1_ctx_max = 131329,  // v0252-e1grp: 131072 + 256 + 1 (e1grp-orn-long 131072 +4.66 % +-4.65 GAIN; e1grp-orn-xl 262144 -0.49 % +-3.70 OPEN)
     // v0252-e1fast: Ornith fast with the lookahead (relaxacc decided on the GPU, spec_accept_relax_rows). Screen e1fast-orn
@@ -433,6 +483,9 @@ inline constexpr Profile k_profile_gfx1151{
     // scratch/v0252_e1fast/gpu/proof_20261125-1540 (kt specaccx ok, precise golden rc 0, fast check mode 910 compared / 0 disagree)
     .e1_moe_fast = 2,  // v0252-e1fast: screen e1fast-orn 20261125-1545 KEEP: 8192 +8.79 % +-2.51, 32768 +6.72 % +-1.35, 131072 +5.16 % +-1.72 (GAIN)
     .e1_ctx_max_fast = 131329,  // v0252-e1fast: 131072 + 256 + 1, the largest measured length with a gain (e1fast-orn 20261125-1545: 131072 +5.16 % +-1.72)
+    .e1_dense_fast = 0,     // v0252-swe1: swe1-fast 20261127-0354 OPEN (cycd confounded, tg2048 -6.34 % +-7.23): nothing flipped
+    .e1_ctx_max_dense = 33025,  // v0252-swe1 round 2: 32768 + 256 + 1, the largest measured length with a gain (swe1-bal cycd32768 +1.00 % +-0.78)
+    .gdn_replay_dense_fast = true,  // v0252-gdnrep: screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05 (speed_defaults gdn-replay-dense-fast-gfx1151)
     .gemm_tail = false,  // v0252-pp2k2: the 8060S keeps the 0.2.5.1 GEMM plans (object compare only)
     // v0252-8smoe (A): COMB 5 for Ornith fast (moeskip on). Shipped exe ef5652c, WHIRL_MOEP_COMB=5 against the shipped fast
     // default (KB v0252-retest:comb5-8s-ship, 4 rounds): pp 8192 +1.08 % +-1.07, pp 32768 +1.31 % +-0.83; the long band

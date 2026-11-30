@@ -142,6 +142,12 @@ struct EnvValues {
     // bit-identical to the int4 form; "0" / "" off, any other value on, unset = the profile; only where attn_i4qk is on -
     // Plan::ignored notes a non-"0" value in precise / balance)
     Raw attn_i4pf;
+    // v0252-attnlat (PLAN V1-148): attn_pfx (WHIRL_ATTN_PFX: the f16 prefill attention with its K / V loads in one clause,
+    // attn_pfx_f16r, bit-identical to attn_prefill_wmma; "0" / "" off, any other value on, unset = the profile; every mode)
+    Raw attn_pfx;
+    // v0252-attnsx (PLAN V1-148): attn_sxn (WHIRL_ATTN_SXN: attn_sxn<NP> in place of attn_sx<NP>, same bits; "0" / "" off,
+    // any other value on, unset = the profile; only where attn_sx is on, i.e. balance)
+    Raw attn_sxn;
     // v0252-8smoe (PLAN V1-147): moep_guw (WHIRL_MOEP_GUW: a kernels::kMoepGu variant name = the routing-aware wide gate + up
     // tile; "0", "" or an unknown name = off; class B: every moep gate + up variant stores the same bits)
     Raw moep_guw;
@@ -169,7 +175,7 @@ struct EnvValues {
         const char* name;  // without the WHIRL_ prefix
         Raw EnvValues::* field;
     };
-    static constexpr std::size_t n_fields = 52;  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 54;  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -270,10 +276,16 @@ struct Target {
     bool moeskip_default = false;
     // v0252-strixc2 (PLAN V1-09): device::Profile::attn_sx_balance (the gfx1151 row): balance prefill attention attn_sx
     bool attn_sx_profile = false;
+    // v0252-swattn (PLAN V1-148): device::Profile::attn_sx_dense (the gfx1151 row): attn_sx by default for dense models too
+    bool attn_sx_dense_profile = false;
     // v0252-8sfp (PLAN V1-144): device::Profile::attn_i4qk_fast (the gfx1151 row): fast prefill attention int4 Q.K^T
     bool attn_i4qk_profile = false;
     // v0252-8sattn3 (PLAN V1-148): device::Profile::attn_i4_qlds_pf (opt-in on both rows): the int4 Q-in-LDS + prefetch form
     bool attn_i4pf_profile = false;
+    // v0252-attnlat (PLAN V1-148): device::Profile::attn_pfx_f16r (opt-in, off on both rows): the one-clause f16 prefill attention
+    bool attn_pfx_profile = false;
+    // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (on in the gfx1151 row, round 5): attn_sxn<NP> for attn_sx<NP>
+    bool attn_sxn_profile = false;
     // v0252-8smoe (A, PLAN V1-95): device::Profile::moep_comb_fast_skip - the MoE prefill combine of a fast plan that runs
     // moeskip (MXFP4 routed experts, no WHIRL_MOEP_COMB); 0 = the family's non-f16 combine (moepCombMoeSkip)
     std::uint32_t moep_comb_fast_skip_profile = 0;
@@ -457,7 +469,8 @@ struct ItemState {
     X(U, moe_skip_min, 1, "")                                    \
     X(B, attn_sx, false, "")                                     \
     X(B, attn_i4qk, false, "")                                   \
-    X(B, attn_i4pf, false, "")                                   \
+    X(B, attn_i4pf, false, "")                                       X(B, attn_pfx, false, "")                                    \
+    X(B, attn_sxn, false, "")                                    \
     X(U, moep_guw, 0, "")                                            X(B, moep_dhs, false, "")                                        X(U, moep_dna, 0, "")                                            X(B, moep_fq, false, "")                                         X(B, dq4_order, false, "")                                       X(U, dq4_min_keys, 0, "")                                    \
     X(U, dq4_splits, 0, "")                                          X(U, w4a4_sim, 0, "")
 

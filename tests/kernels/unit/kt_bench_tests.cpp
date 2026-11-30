@@ -11,6 +11,7 @@
 #include "../kt_w4a4p.h"  // v0252-w4a4: the W4A4 speed probe's int4 packing, quantizer, references, shape table, projection
 #include "../../../kernels/shared/gemm_w4a4_sim.h"  // v0252-w4a4k2: the W4A4 fake-quant arm's math (host half)
 #include "../../../kernels/shared/gemm_w4a4_prod.h"  // v0252-w4a4p: the product W4A4 iu4 GEMM's packing / scales / fold (host half)
+#include "../kt_sx_arm.h"  // v0252-attnlat: attnbench SX arm B (WHIRL_KT_BENCH_SX_B)
 #include "../../../kernels/gfx1151/attn_ws4_index.h"  // ws4::block_range / block_range_ns (host-includable)
 #include "whirl/device_profile.h"
 #include "whirl/kernels_abi.h"
@@ -1885,6 +1886,172 @@ static void test_w4q_m_fold() {
           num(static_cast<double>(bad)));
 }
 
+// v0252-attnlat (PLAN V1-148): WHIRL_KT_BENCH_SX_B parsing (kt_sx_arm.h) and the named kernels exist as FA_ENTRY-signature
+// entries of kernels\gfx1151\attn.hip (arm B is launched with attn_prefill_wmma's geometry and arguments)
+static bool attn1151SourceHas(const std::string& pattern) {
+#ifdef WHIRL_KT_SRC_DIR
+    static std::string src;
+    if (src.empty()) {
+        std::ifstream in(std::string(WHIRL_KT_SRC_DIR) + "/kernels/gfx1151/attn.hip", std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        src = ss.str();
+    }
+    return src.find(pattern) != std::string::npos;
+#else
+    (void)pattern;
+    return false;
+#endif
+}
+
+// v0252-attnsx: the text of one source file of the worktree (empty without WHIRL_KT_SRC_DIR: the checks then fail)
+static std::string sourceText(const std::string& rel) {
+#ifdef WHIRL_KT_SRC_DIR
+    std::ifstream in(std::string(WHIRL_KT_SRC_DIR) + rel, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+#else
+    (void)rel;
+    return std::string();
+#endif
+}
+
+static void test_sx_arm_env() {
+    using sxarm::Kind;
+    check("sxarm: unset -> attn_sx arm (unchanged A/B)", sxarm::armFromEnv(nullptr).kind == Kind::sx && sxarm::armFromEnv(nullptr).kernel.empty());
+    check("sxarm: empty -> attn_sx arm", sxarm::armFromEnv("").kind == Kind::sx);
+    for (const char* p : {"fa_probe_noload", "fa_probe_nopv", "fa_probe_norescale"}) {
+        const sxarm::Arm a = sxarm::armFromEnv(p);
+        check(std::string("sxarm: ") + p + " -> probe (numerics info only)", a.kind == Kind::probe && a.kernel == p, sxarm::kindName(a.kind));
+    }
+    check("sxarm: attn_pfx_f16r -> same_bits (bitwise row)", sxarm::armFromEnv("attn_pfx_f16r").kind == Kind::same_bits);
+    check("sxarm: attn_prefill_wmma -> same_bits (A/A control)", sxarm::armFromEnv("attn_prefill_wmma").kind == Kind::same_bits);
+    for (const char* p : {"attn_sx2", "fa_probe_", "attn_pfx_f16r ", "ATTN_PFX_F16R", "attn_prefill_wmma_i4"}) {
+        const sxarm::Arm a = sxarm::armFromEnv(p);
+        check(std::string("sxarm: '") + p + "' -> invalid (refused, nothing timed)", a.kind == Kind::invalid && a.kernel == p, sxarm::kindName(a.kind));
+    }
+    // every accepted name is an entry of the gfx1151 attention source with attn_prefill_wmma's signature
+    for (const char* k : sxarm::kProbes)
+        check(std::string("sxarm: ") + k + " is an FA_ENTRY of kernels/gfx1151/attn.hip", attn1151SourceHas(std::string("FA_ENTRY(") + k + ","));
+    check("sxarm: attn_prefill_wmma is an FA_ENTRY of kernels/gfx1151/attn.hip", attn1151SourceHas("FA_ENTRY(attn_prefill_wmma, 0, false)"));
+    check("sxarm: attn_pfx_f16r is a bench entry of kernels/gfx1151/attn.hip with attn_prefill_wmma's arguments",
+          attn1151SourceHas("attn_pfx_f16r(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos, int n_tok,"
+                            " float scale, int h0)"));
+    // v0252-attnsx: attn_sx8-geometry arms (A = attn_sx8)
+    check("sxarm: attn_sx8 -> sx_same_bits (A/A control at attn_sx8's geometry)", sxarm::armFromEnv("attn_sx8").kind == Kind::sx_same_bits);
+    check("sxarm: attn_sxp_nosel8 -> sx_same_bits (bitwise row vs attn_sx8)", sxarm::armFromEnv("attn_sxp_nosel8").kind == Kind::sx_same_bits);
+    // round 8: + ksel8 / vsel8 (attnsx7 refused them: listed in attn_sx.hip, missing from kSxProbes)
+    for (const char* p : {"attn_sxp_noload8", "attn_sxp_norescale8", "attn_sxp_skel8", "attn_sxp_ksel8", "attn_sxp_vsel8"}) {
+        const sxarm::Arm a = sxarm::armFromEnv(p);
+        check(std::string("sxarm: ") + p + " -> sx_probe (numerics info only)", a.kind == Kind::sx_probe && a.kernel == p, sxarm::kindName(a.kind));
+    }
+    for (const char* p : {"attn_sxp_", "attn_sxp_noload", "attn_sxp_noload4", "attn_sx4", "ATTN_SX8"}) {
+        const sxarm::Arm a = sxarm::armFromEnv(p);
+        check(std::string("sxarm: '") + p + "' -> invalid (refused, nothing timed)", a.kind == Kind::invalid, sxarm::kindName(a.kind));
+    }
+    check("sxarm: sxGeometry only for the attn_sx8 arms", sxarm::sxGeometry(Kind::sx_same_bits) && sxarm::sxGeometry(Kind::sx_probe) &&
+                                                          !sxarm::sxGeometry(Kind::sx) && !sxarm::sxGeometry(Kind::same_bits) &&
+                                                          !sxarm::sxGeometry(Kind::probe) && !sxarm::sxGeometry(Kind::invalid));
+    // every attn_sxp_* name is a probe entry of kernels/gfx1151/attn_sx.hip, inside the WHIRL_ATTNSX_PROBES block (never in the
+    // product object), with attn_sx8's NCOLS2 = 8
+    const std::string sx = sourceText("/kernels/gfx1151/attn_sx.hip");
+    const std::size_t b0 = sx.find("#ifdef WHIRL_ATTNSX_PROBES"), b1 = sx.find("#endif // WHIRL_ATTNSX_PROBES");
+    check("sxarm: attn_sx.hip has one WHIRL_ATTNSX_PROBES block", b0 != std::string::npos && b1 != std::string::npos && b0 < b1 &&
+                                                                  sx.find("#ifdef WHIRL_ATTNSX_PROBES", b0 + 1) == std::string::npos);
+    for (const char* k : sxarm::kSxProbes) {
+        const std::size_t at = sx.find(std::string("WHIRL_ATTN_SXP_ENTRY(") + k + ",");
+        check(std::string("sxarm: ") + k + " is a probe entry inside the WHIRL_ATTNSX_PROBES block", at != std::string::npos && at > b0 && at < b1);
+    }
+    {
+        const std::size_t at = sx.find("WHIRL_ATTN_SXP_ENTRY(attn_sxp_nosel8,");
+        check("sxarm: attn_sxp_nosel8 is a probe entry inside the WHIRL_ATTNSX_PROBES block", at != std::string::npos && at > b0 && at < b1);
+    }
+    check("sxarm: the probe entries instantiate attn_sx_impl<256, 8, false, PRB> (attn_sx8's NCOLS2)",
+          sx.find("fattn_rdna35::attn_sx_impl<256, 8, false, PRB>", b0) < b1);
+    check("sxarm: attn_sx8 is a product entry outside the probe block", sx.find("WHIRL_ATTN_SX_ENTRY(attn_sx8, 8)") < b0);
+    // v0252-attnsx round 2: the product forms attn_sxn<NP> (A = attn_sx<NP>)
+    for (const char* p : {"attn_sxn2", "attn_sxn4", "attn_sxn8"}) {
+        const sxarm::Arm a = sxarm::armFromEnv(p);
+        check(std::string("sxarm: ") + p + " -> sx_same_bits (bitwise row vs attn_sx of its NP)", a.kind == Kind::sx_same_bits, sxarm::kindName(a.kind));
+        const std::size_t at = sx.find(std::string("WHIRL_ATTN_SXN_ENTRY(") + p + ", " + p[8] + ")");
+        check(std::string("sxarm: ") + p + " is a PRODUCT entry (outside the WHIRL_ATTNSX_PROBES block) with its NCOLS2", at != std::string::npos && at < b0);
+    }
+    // round 3: PRB 5 = the select moved to the LDS store (PRB 4, the select-free form, was not bit-identical for odd kv_end)
+    check("sxarm: the product entries instantiate attn_sx_impl<256, NC2, false, 5> (PRB 5 = select at the LDS store)",
+          sx.find("fattn_rdna35::attn_sx_impl<256, NC2, false, 5>") < b0 && sx.find("fattn_rdna35::attn_sx_impl<256, NC2, false, 4>") == std::string::npos);
+    for (const char* k : {"attn_sxp_ksel8", "attn_sxp_vsel8"}) {
+        const std::size_t at = sx.find(std::string("WHIRL_ATTN_SXP_ENTRY(") + k + ",");
+        check(std::string("sxarm: diagnosis probe ") + k + " inside the WHIRL_ATTNSX_PROBES block", at != std::string::npos && at > b0 && at < b1);
+    }
+    // round 8 (the attnsx7 BLOCKED cause, made structural): EVERY attn_sxp_* entry of the probe block is a bench arm (sx_same_bits or
+    // sx_probe), so a probe kernel can no longer be added to attn_sx.hip without being reachable from WHIRL_KT_BENCH_SX_B
+    {
+        const std::string tag = "WHIRL_ATTN_SXP_ENTRY(";
+        int n = 0;
+        for (std::size_t at = sx.find(tag, b0); at != std::string::npos && at < b1; at = sx.find(tag, at + 1)) {
+            const std::size_t s = at + tag.size(), e = sx.find(',', s);
+            const std::string name = sx.substr(s, e - s);
+            if (name.rfind("attn_sxp_", 0) != 0) continue;  // the macro's own #define line names a parameter, not an entry
+            ++n;
+            const Kind kd = sxarm::armFromEnv(name.c_str()).kind;
+            check("sxarm: probe-block entry " + name + " is a bench arm (sx_same_bits / sx_probe)", kd == Kind::sx_same_bits || kd == Kind::sx_probe,
+                  sxarm::kindName(kd));
+        }
+        check("sxarm: the probe block has the 6 attn_sxp_* entries (noload, norescale, skel, nosel, ksel, vsel)", n == 6, std::to_string(n));
+    }
+    check("sxarm: sxArmNp = the name's last digit", sxarm::sxArmNp("attn_sxn2") == 2 && sxarm::sxArmNp("attn_sxn4") == 4 && sxarm::sxArmNp("attn_sx8") == 8 &&
+                                                       sxarm::sxArmNp("attn_sxp_skel8") == 8 && sxarm::sxArmNp("attn_prefill_wmma") == 0 && sxarm::sxArmNp("") == 0);
+    // v0252-attnsx round 7: the server-shape switches of the attn_sx arms
+    check("sxarm: pages unset / '' / shuffled -> shuffled", sxarm::pagesFromEnv(nullptr) == sxarm::Pages::shuffled && sxarm::pagesFromEnv("") == sxarm::Pages::shuffled &&
+                                                              sxarm::pagesFromEnv("shuffled") == sxarm::Pages::shuffled);
+    check("sxarm: pages contig -> contig", sxarm::pagesFromEnv("contig") == sxarm::Pages::contig);
+    check("sxarm: pages other -> invalid", sxarm::pagesFromEnv("Contig") == sxarm::Pages::invalid && sxarm::pagesFromEnv("identity") == sxarm::Pages::invalid);
+    check("sxarm: arm A unset -> default (attn_sx<NP>)", std::string(sxarm::armAFromEnv(nullptr, 8)).empty() && std::string(sxarm::armAFromEnv("", 8)).empty());
+    check("sxarm: arm A attn_sxn8 / attn_sx8 at NP 8", std::string(sxarm::armAFromEnv("attn_sxn8", 8) ? sxarm::armAFromEnv("attn_sxn8", 8) : "") == "attn_sxn8" &&
+                                                         std::string(sxarm::armAFromEnv("attn_sx8", 8) ? sxarm::armAFromEnv("attn_sx8", 8) : "") == "attn_sx8");
+    check("sxarm: arm A of another NP, a probe or an unknown name -> invalid",
+          sxarm::armAFromEnv("attn_sxn2", 8) == nullptr && sxarm::armAFromEnv("attn_sxp_nosel8", 8) == nullptr && sxarm::armAFromEnv("attn_sxn9", 8) == nullptr &&
+              sxarm::armAFromEnv("attn_prefill_wmma", 8) == nullptr);
+    for (const char* p : {"attn_sxn", "attn_sxn6", "ATTN_SXN8"}) {
+        const sxarm::Arm a = sxarm::armFromEnv(p);
+        check(std::string("sxarm: '") + p + "' -> invalid", a.kind == Kind::invalid, sxarm::kindName(a.kind));
+    }
+    // v0252-attnsx round 8: the sustained mode
+    {
+        const sxarm::Sustain off = sxarm::sustainFromEnv(nullptr, nullptr), off2 = sxarm::sustainFromEnv("", "");
+        check("sxsus: unset -> off, valid", !off.on && off.valid && !off2.on && off2.valid);
+        const sxarm::Sustain g0 = sxarm::sustainFromEnv(nullptr, "15");
+        check("sxsus: a gap without a segment length -> invalid", !g0.on && !g0.valid);
+        const sxarm::Sustain a = sxarm::sustainFromEnv("110", nullptr);
+        check("sxsus: 110 -> on, 110 s, default gap 15 s", a.on && a.valid && a.seg_s == 110.0 && a.gap_s == 15.0);
+        const sxarm::Sustain b = sxarm::sustainFromEnv("15", "0");
+        check("sxsus: 15 / gap 0 -> on, gap 0 allowed", b.on && b.valid && b.seg_s == 15.0 && b.gap_s == 0.0);
+        const sxarm::Sustain c2 = sxarm::sustainFromEnv("2.5", "7.5");
+        check("sxsus: fractional seconds", c2.valid && c2.seg_s == 2.5 && c2.gap_s == 7.5);
+        bool bad = true;
+        for (const char* v : {"0", "-1", "601", "abc", "10s", " 10", "nan"}) bad = bad && !sxarm::sustainFromEnv(v, nullptr).valid;
+        check("sxsus: 0 / negative / > 600 / not a number -> invalid", bad);
+        bool badg = true;
+        for (const char* v : {"-1", "601", "x", "1 "}) badg = badg && !sxarm::sustainFromEnv("10", v).valid;
+        check("sxsus: bad gap -> invalid", badg);
+        check("sxsus: order A B B A (round 1), B A A B (round 2), A B B A (round 3)",
+              sxarm::sustainArm(0, 0) == 'A' && sxarm::sustainArm(0, 1) == 'B' && sxarm::sustainArm(0, 2) == 'B' && sxarm::sustainArm(0, 3) == 'A' &&
+                  sxarm::sustainArm(1, 0) == 'B' && sxarm::sustainArm(1, 1) == 'A' && sxarm::sustainArm(1, 2) == 'A' && sxarm::sustainArm(1, 3) == 'B' &&
+                  sxarm::sustainArm(2, 0) == 'A' && sxarm::sustainArm(2, 3) == 'A');
+        int na = 0, nb = 0;
+        for (int rd = 0; rd < 4; ++rd)
+            for (int k = 0; k < 4; ++k) (sxarm::sustainArm(rd, k) == 'A' ? na : nb)++;
+        check("sxsus: each arm runs half of the segments and first in half of the rounds", na == 8 && nb == 8 && sxarm::sustainArm(0, 0) != sxarm::sustainArm(1, 0));
+        check("sxcopy (round 9): unset / '' / 0 -> off, 1 -> on, other -> invalid",
+              sxarm::copyFromEnv(nullptr) == sxarm::Copy::off && sxarm::copyFromEnv("") == sxarm::Copy::off && sxarm::copyFromEnv("0") == sxarm::Copy::off &&
+                  sxarm::copyFromEnv("1") == sxarm::Copy::on && sxarm::copyFromEnv("yes") == sxarm::Copy::invalid &&
+                  sxarm::copyFromEnv("2") == sxarm::Copy::invalid && sxarm::copyFromEnv(" 1") == sxarm::Copy::invalid);
+        check("sxsus: clockMhz = cycles / ticks * 100 (2267 MHz example of 2026-11-07)", std::fabs(sxarm::clockMhz(113350, 5000) - 2267.0) < 1e-9 &&
+                                                                                           sxarm::clockMhz(1, 0) < 0);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string emit;
     for (int i = 1; i < argc; ++i)
@@ -1944,6 +2111,7 @@ int main(int argc, char** argv) {
         test_w4q_lut_word();  // v0252-w4a4p round 2
         test_w4q_m_order();
         test_w4q_m_fold();
+        test_sx_arm_env();
     } catch (const std::exception& e) {
         check(std::string("exception: ") + e.what(), false);
     }

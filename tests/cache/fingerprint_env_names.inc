@@ -20,8 +20,10 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_ATTN_KGVAR",  // src/common/numerics.cpp (feat026-attnkg97, v0252-c1port)
     "WHIRL_ATTN_KX",  // src/common/numerics.cpp
     "WHIRL_ATTN_LSPLIT",  // src/common/numerics.cpp (v0252-l2split: another split partition in balance / fast, other bits)
+    "WHIRL_ATTN_PFX",  // src/common/numerics.cpp (v0252-attnlat: another kernel, same bits as attn_prefill_wmma; hashed like ATTN_WS4R)
     "WHIRL_ATTN_SEG",  // src/common/numerics.cpp
     "WHIRL_ATTN_SX",  // src/common/numerics.cpp (v0252-strixc2: balance attn_sx off when "0")
+    "WHIRL_ATTN_SXN",  // src/common/numerics.cpp (v0252-attnsx: another kernel, same bits as attn_sx<NP>; hashed like ATTN_PFX)
     "WHIRL_ATTN_WIDE",  // src/common/numerics.cpp
     "WHIRL_ATTN_WS4",  // src/common/numerics.cpp
     "WHIRL_ATTN_WS4R",  // src/common/numerics.cpp (v0252-ws4r97b: other kernels, same bits; hashed like ATTN_KGVAR)
@@ -44,6 +46,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_DRAFT_WINDOW",  // src/common/numerics.cpp
     "WHIRL_DRAFT_WINDOW_MIN",  // src/common/numerics.cpp
     "WHIRL_E1",  // src/config/run_settings.h (v0252-e1p1b, E1 device inputs: hashed like WHIRL_SPEC_ACC - conservative; the reply does not depend on it)
+    "WHIRL_E1_GROW",  // src/config/run_settings.h (v0252-swe1 round 2: how the E1 lookahead's draft count grows - hashed like WHIRL_E1, conservative; greedy precise / balance replies do not depend on it, fast ones may)
     "WHIRL_FAST_KVQ8H",  // src/config/env_snapshot.cpp (v0252-8sq4 fallback: fast MoE KV format q8h instead of q4)
     "WHIRL_FDQ8S",  // src/config/env_snapshot.cpp (v0251-a3port: gemmfq slot; bitwise-equal, hashed like ACT_FUSE / GEMMH)
     "WHIRL_FDQ8S_MIN",  // src/config/env_snapshot.cpp (v0251-a3port: gemmfq row threshold)

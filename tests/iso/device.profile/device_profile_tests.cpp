@@ -36,10 +36,24 @@ void testProfiles() {
     // Context::argmaxMbMode), off for dense models and on gfx1151 (no twins in that object)
     CHECK(!a.argmax_mb_dense && a.argmax_mb_moe && !b.argmax_mb_dense && !b.argmax_mb_moe);
     CHECK(!a.attn_sx_balance && b.attn_sx_balance);  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
+    // v0252-swattn (PLAN V1-148): the dense model (Swift) takes attn_sx in balance by default on the 8060S too (screen swattn-sx
+    // KEEP, pp98304 +0.53 % +-0.38); the gfx1201 object has no attn_sx (WHIRL_ATTN_SX=0 = attn_prefill_wmma)
+    CHECK(!a.attn_sx_dense && b.attn_sx_dense);
+    // v0252-gdnrep round 2 (PLAN V1-136): the DeltaNet verify replays by default for DENSE models in FAST mode on the 8060S
+    // (screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05); the gfx1201 row is off because its shipping
+    // entries replay in every mode anyway (Caps::gdn_replay, not this field)
+    CHECK(!a.gdn_replay_dense_fast && b.gdn_replay_dense_fast);
     CHECK(!a.attn_i4qk_fast && b.attn_i4qk_fast);  // v0252-8sfp: the fast int4 Q.K^T prefill attention on the 8060S only
     // v0252-8sattn3 (PLAN V1-148): the fast int4 prefill attention with Q codes in LDS + K / V prefetch (same bits as the int4
     // kernel) on the 8060S by default since round 3; the gfx1201 object has no such kernel (WHIRL_ATTN_I4PF=0 = the old one)
     CHECK(!a.attn_i4_qlds_pf && b.attn_i4_qlds_pf);
+    // v0252-attnsx round 5: attn_sxn<NP> (attn_sx<NP> with the select at the LDS store, same bits) is the 8060S default;
+    // the gfx1201 object has no such kernel (WHIRL_ATTN_SXN=0 = attn_sx<NP>)
+    CHECK(!a.attn_sx_nosel && b.attn_sx_nosel);
+    // v0252-attnsx round 10: attn_sxn only for prefill chunks whose KV end (pos0 + n) is <= attn_sxn_kv_max: the 8060S row 40960
+    // (the end of the last GAIN depth bin, scratch/v0252_attnsx/depthbins9.tsv bin 32-40k), the gfx1201 row 0 (= never)
+    CHECK(a.attn_sxn_kv_max == 0 && b.attn_sxn_kv_max == 40960);
+    CHECK(!a.attn_pfx_f16r && !b.attn_pfx_f16r);  // v0252-attnlat: opt-in on both rows (WHIRL_ATTN_PFX=1)
     CHECK(a.gemm_tail && !b.gemm_tail);  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)
     // v0252-8smoe (A, PLAN V1-95): the 8060S fast moeskip MoE prefill combine = 5 (atomic scatter); the R9700 keeps its rule
     CHECK(a.moep_comb_fast_skip == 0 && b.moep_comb_fast_skip == 5);
@@ -111,9 +125,10 @@ void testProfiles() {
     // v0252-e1def (PLAN V1-93): the E1 one-cycle lookahead (WHIRL_E1=2) is the default of MoE models on the R9700 only
     // (dense models there and both model classes on the Radeon 8060S keep 0)
     CHECK(a.e1_dense == 0 && a.e1_moe == 2);
-    CHECK(b.e1_dense == 0 && b.e1_moe == 2);  // v0252-e1s8 round 3
+    CHECK(b.e1_dense == 2 && b.e1_moe == 2);  // v0252-e1s8 round 3; v0252-swe1 round 2 (swe1-bal KEEP): dense too
     CHECK(a.e1_ctx_max == 65536 && b.e1_ctx_max == 131329);  // v0252-e1s8 round 2 (B); v0252-e1grp: 8060S 131072 + 256 + 1
     CHECK(a.e1_moe_fast == 0 && a.e1_ctx_max_fast == 0 && b.e1_moe_fast == 2 && b.e1_ctx_max_fast == 131329);  // v0252-e1fast
+    CHECK(a.e1_dense_fast == 0 && a.e1_ctx_max_dense == 0 && b.e1_dense_fast == 0 && b.e1_ctx_max_dense == 33025);  // v0252-swe1 round 2
     // v0252-l2split (PLAN V1-88): the decode / verify split count by machine fill: R9700 64 blocks = 32 WGPs x 2 attn_ws4r
     // blocks (one machine wave); the 8060S 0 (its attn_ws4 path keeps the constant 64 splits)
     CHECK(a.attn_lsplit_blocks == 64);

@@ -240,6 +240,8 @@ public:
     //   attn_sx: v0252-strixc2 balance-only gfx1151 prefill attention attn_sx<NP> (strix-llama.cpp fattn-rdna35, not bitwise; device::Profile::attn_sx_balance + item h16; WHIRL_ATTN_SX=0 off)
     //   attn_i4qk: v0252-8sfp fast-only gfx1151 int4 Q.K^T prefill attention attn_prefill_wmma_i4 / _s_i4 on the KG-3 copy (iu4 WMMA, not bitwise; device::Profile::attn_i4qk_fast; WHIRL_ATTN_I4QK=0 off)
     //   attn_i4pf: v0252-8sattn3 its second form attn_prefill_wmma_i4p / _s_i4p (int4 Q codes in LDS + K / V prefetch, same bits; device::Profile::attn_i4_qlds_pf, opt-in; WHIRL_ATTN_I4PF)
+    //   attn_sxn: v0252-attnsx attn_sxn<NP> in place of attn_sx<NP> (the key < kv_end select at the LDS store, not at the K / V load; same bits; balance only, with attn_sx; device::Profile::attn_sx_nosel, on in the gfx1151 row since round 5; WHIRL_ATTN_SXN=0 = attn_sx<NP>)
+    //   attn_pfx: v0252-attnlat attn_pfx_f16r in place of attn_prefill_wmma (all 13 K / V loads of a key step in one clause, same bits; f16 cache in place and the one-range KG-3 copy; K / V array below 4 GiB, else attn_prefill_wmma kept and said once; device::Profile::attn_pfx_f16r, opt-in; WHIRL_ATTN_PFX)
     //   moep_dhs / moep_dna / moep_fq: v0252-8smoe2 gfx1151 MoE prefill, opt-in: C coalesced f16 down epilogue gemm_moepdhs (same bits), D the COMB 5 atomic down variant (kMoepDn index + 1, fast), E fused-dequant twins gemm_moepfq* (same bits); device::Profile moep_dhs / moep_dna / moep_fq, WHIRL_MOEP_DHS / _DNA / _FQ
     //   moep_guw: v0252-8smoe gfx1151 MoE prefill: the routing-aware wide gate + up tile (kMoepGu index + 1) a forward with >= its tile of tokens per expert runs (ops::moepGuFor; every variant the same bits; device::Profile::moep_guw in balance / fast; WHIRL_MOEP_GUW=0 off)
     //   h16_dq: KG-1: f16 outputs from quantized weights whatever the tuned choice (a fused quantized gemm_cN choice runs as dequant + gemm_chN, bitwise the same as gemm_cN), so whether a GEMM writes f16 never depends on autotune timings (dense non-MXFP4 models, R9700)
@@ -277,6 +279,7 @@ public:
     std::int32_t row0_lo = -1, row0_hi = -1;
     DevPtr gate = 0;
     bool gdn_replay = false;
+    bool gdn_replay_optin = false;  // v0252-gdnrep: WHIRL_GDN_REPLAY set explicitly (gfx1151 replays only then; gdnReplayUsable)
     std::vector<std::uint32_t> gdn_ord;
     std::uint32_t ctl_off = 0;
     DevPtr kvbase_buf = 0;
@@ -399,7 +402,12 @@ public:
     };
     bool selectTwinsOk() const;
     bool isSelect(const GdnSegs& segs) const;
-    GdnDecodeFns gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select) const;
+    // v0252-gdnrep: isReplayTwin = a replay segment table (pend != 0) on a code object whose shipping entries cannot replay
+    // (gfx1151): it launches the replay twins (rep = true below); replayCommitFns = the conv / step of commitSeq (the shipping
+    // entries on gfx1201, the twins on gfx1151)
+    bool isReplayTwin(const GdnSegs& segs) const;
+    GdnDecodeFns replayCommitFns() const;
+    GdnDecodeFns gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select, bool rep = false) const;
     void reset();
 
     // ---- single-sequence forward
