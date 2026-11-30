@@ -279,6 +279,7 @@ public:
     std::int32_t row0_lo = -1, row0_hi = -1;
     DevPtr gate = 0;
     bool gdn_replay = false;
+    bool gdn_replay_optin = false;  // v0252-gdnrep: WHIRL_GDN_REPLAY set explicitly (gfx1151 replays only then; gdnReplayUsable)
     std::vector<std::uint32_t> gdn_ord;
     std::uint32_t ctl_off = 0;
     DevPtr kvbase_buf = 0;
@@ -401,7 +402,12 @@ public:
     };
     bool selectTwinsOk() const;
     bool isSelect(const GdnSegs& segs) const;
-    GdnDecodeFns gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select) const;
+    // v0252-gdnrep: isReplayTwin = a replay segment table (pend != 0) on a code object whose shipping entries cannot replay
+    // (gfx1151): it launches the replay twins (rep = true below); replayCommitFns = the conv / step of commitSeq (the shipping
+    // entries on gfx1201, the twins on gfx1151)
+    bool isReplayTwin(const GdnSegs& segs) const;
+    GdnDecodeFns replayCommitFns() const;
+    GdnDecodeFns gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select, bool rep = false) const;
     void reset();
 
     // ---- single-sequence forward

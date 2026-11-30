@@ -504,6 +504,24 @@ bool Context::selectTwinsOk() const { return k.caps.gdn_select && k.gdn_conv_l2_
 
 bool Context::selectOk() const { return !gdn_replay && selectTwinsOk() && fusedDecode(); }
 
+// v0252-gdnrep (context.h): the gfx1151 replay twins (kernels/gfx1151/gdn_replay.hip) for replay tables when the shipping
+// entries cannot replay (and the object has the twins: Caps::gdn_replay_twins); the gfx1201 object and every table without
+// pend keep the shipping entries
+bool Context::isReplayTwin(const GdnSegs& segs) const {
+    if (!gdn_replay || k.caps.gdn_replay || !k.caps.gdn_replay_twins) return false;
+    for (const GdnSeg& g : segs.s)
+        if (g.pend != 0) return true;
+    return false;
+}
+
+Context::GdnDecodeFns Context::replayCommitFns() const {
+    GdnDecodeFns f;
+    const bool tw = !k.caps.gdn_replay && k.caps.gdn_replay_twins;
+    f.conv = tw ? k.gdn_conv_l2_rep : k.gdn_conv_l2;
+    f.step = tw ? k.gdn_step_norm_rep : k.gdn_step_norm;
+    return f;
+}
+
 void Context::rmsnormQ8(DevPtr xin, DevPtr w, DevPtr out, u32 n) {
     hip::launch(k.rmsnorm_q8, D(n), D(1024), 0, stream, xin, w, out, xq, xd, I(cfg.n_embd), cfg.eps);
     xq_src = out;

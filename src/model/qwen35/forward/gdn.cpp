@@ -103,8 +103,13 @@ bool Context::isSelect(const GdnSegs& segs) const {
     return false;
 }
 
-Context::GdnDecodeFns Context::gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select) const {
+Context::GdnDecodeFns Context::gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select, bool rep) const {
     GdnDecodeFns f;
+    if (rep) {  // v0252-gdnrep: the replay twins (isReplayTwin; never together with select)
+        f.conv = dp.gates == ops::GdnDecodeGates::abconv ? k.gdn_abconv_rep[ti(beta_ty)] : k.gdn_conv_l2_rep;
+        f.step = k.gdn_step_norm_rep;
+        return f;
+    }
     if (dp.gates == ops::GdnDecodeGates::abconv) f.conv = select ? k.gdn_abconv_sel[ti(beta_ty)] : dp.f;
     else f.conv = select ? k.gdn_conv_l2_sel : k.gdn_conv_l2;
     f.step = select ? k.gdn_step_norm_sel : k.gdn_step_norm;
@@ -231,7 +236,8 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
         const GdnSegs segs_c = bplan ? gdnSegsBatch(*bplan, i, true) : gdnSegsSingle(i, true, n);
         const ops::GdnDecodePlan dp = ops::chooseGdnDecode(g.beta.ty, n, small_max, nf().prec_dec, nf().dbg_flags, bap, k);
         // v0252-e1s8 round 2 (A): a select verify launches the select twins (verifyBatchEnqueue checked selectOk)
-        const GdnDecodeFns lf = gdnDecodeFns(dp, g.beta.ty, isSelect(segs_c));
+        // v0252-gdnrep: a replay table on gfx1151 launches the replay twins (isReplayTwin)
+        const GdnDecodeFns lf = gdnDecodeFns(dp, g.beta.ty, isSelect(segs_c), isReplayTwin(segs_c));
         if (lf.conv == nullptr || lf.step == nullptr) throw ModelError("BadBatch");
         if (dp.gates == ops::GdnDecodeGates::precise_ba || dp.gates == ops::GdnDecodeGates::precise_split) {
             // precise decode: [beta; alpha] on the f16 GEMM from h (f32, written by

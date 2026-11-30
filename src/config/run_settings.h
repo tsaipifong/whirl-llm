@@ -100,6 +100,9 @@ inline std::uint32_t ngramMax(std::uint32_t def, const Warn& warn) { return envU
 inline bool mtpFullHead() { return envGet("MTP_FULLHEAD").has_value(); }
 // WHIRL_GDN_REPLAY (default on), WHIRL_NGRAM (the caller's default: on), WHIRL_NGRAM_FORCE: set and not "0".
 inline bool gdnReplay() { return envFlag("GDN_REPLAY", true); }
+// v0252-gdnrep: WHIRL_GDN_REPLAY set and not "0" - the explicit request a code object with only the replay twins (gfx1151,
+// Caps::gdn_replay_twins) needs before it replays (its default stays snapshot mode; kernels::gdnReplayUsable).
+inline bool gdnReplayExplicit() { return envFlag("GDN_REPLAY", false); }
 inline bool ngram(bool def) { return envFlag("NGRAM", def); }
 inline bool ngramForce(bool def) { return envFlag("NGRAM_FORCE", def); }
 // WHIRL_NGRAM_SLOPE: std::strtof of the text (both former readers); `def` when unset.

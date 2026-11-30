@@ -45,3 +45,4 @@
 #include "moe_prefill_fx.hip"       // v0252-8sdet: COMB 6 order-independent fixed-point combine (gemm_moepdi_*, moe_fix_zero); opt-in (LAST: no existing kernel moves)
 #include "gdn_select.hip"           // v0252-e1s8: capability marker whirl_cap_gdn_select of the DeltaNet select mode (LAST: no existing kernel moves)
 #include "spec_accept_relax.hip"     // v0252-e1fast: spec_accept_relax_rows, the relaxacc accept decision on the device (LAST: no existing kernel moves)
+#include "gdn_replay.hip"            // v0252-gdnrep: DeltaNet replay-mode twins gdn_conv_l2_rep / gdn_abconv_rep_<T> / gdn_step_norm_rep, opt-in (LAST: no existing kernel moves)

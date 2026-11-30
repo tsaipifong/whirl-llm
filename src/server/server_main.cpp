@@ -876,6 +876,7 @@ private:
 void ServerRun::planSlots() {
     // slots: KV-cache regions, recurrent state, MTP hidden rows
     model.gdn_replay = settings::gdnReplay();
+    model.gdn_replay_optin = settings::gdnReplayExplicit();  // v0252-gdnrep: gfx1151 replays only on request
     // REVIEW-0221 C3: the pre-load estimate can be off (it lowered --parallel 16 -> 15 for a 16384-token request and the
     // real pool held 13312). With the weights and buffers loaded, measure the VRAM usable now (same rule as the pool
     // sizing below) and lower --parallel again, one slot at a time, until one request of min(ctx-per-slot, 16384)

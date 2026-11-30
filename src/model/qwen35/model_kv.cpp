@@ -111,8 +111,9 @@ void Model::setupSeqs(u32 n, u32 slot_ctx) {
         sq.kv_base = si * ((slot_ctx + kv_page - 1) / kv_page);
     }
     seqs = std::move(ss);
-    // replay needs the replay-mode fused segment kernels (gfx1201 code object)
-    if (gdn_replay && !(fusedDecode() && k.caps.gdn_replay)) gdn_replay = false;
+    // replay needs the replay-mode fused segment kernels: the gfx1201 code object's shipping entries, or (v0252-gdnrep) the
+    // gfx1151 replay twins when WHIRL_GDN_REPLAY was set explicitly (gdn_replay_optin; kernels::gdnReplayUsable)
+    if (gdn_replay && !(fusedDecode() && kernels::gdnReplayUsable(k, gdn_replay_optin))) gdn_replay = false;
     if (gdn_replay) {
         gdn_ord.assign(cfg.n_layer, 0);
         u32 n_gdn = 0;
