@@ -178,6 +178,25 @@ struct Profile {
     // attn_i4qk is on (numerics::Target::attn_i4pf_profile, flag attn_i4pf); WHIRL_ATTN_I4PF: "0" / "" off, other on;
     // round 3: on in the gfx1151 row (fast default), off in the gfx1201 row (no such kernel there)
     bool attn_i4_qlds_pf;
+    // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in ONE clause
+    // (attn_pfx_f16r: raw loads, 32-bit byte offsets from the uniform K / V base, the next page delta in an SGPR; bit-identical
+    // to attn_prefill_wmma; gfx1151 object only) in place of attn_prefill_wmma on the f16 cache and on the one-range KG-3
+    // copy (numerics::Target::attn_pfx_profile, flag attn_pfx); every mode (same bits). WHIRL_ATTN_PFX: "0" / "" off, other
+    // on. Opt-in candidate: off in both rows (kernel test 16/2 +5..+7 %, 24/4 open; no end-to-end screen yet)
+    bool attn_pfx_f16r;
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> in place of attn_sx<NP> (balance prefill attention with the key < kv_end select
+    // of the K / V loads moved to the LDS store: raw loads, the same LDS contents, same bits by construction; gfx1151 object
+    // only; numerics::Target::attn_sxn_profile, flag attn_sxn, wherever attn_sx is on). WHIRL_ATTN_SXN: "0" / "" off (attn_sx<NP>,
+    // the old kernel), other on. Round 5: ON in the gfx1151 row (kt 33 of 33 bitwise; kernel time 16/2 L 32768 -4.13 % [-5.91,
+    // -2.31]; Ornith balance pp 32768 +0.59 % [+0.22, +0.96] GAIN, 10 rounds, scratch/v0252_attnsx/out4/20261130-0327; speed_defaults
+    // row attn-sxn-balance), off in the gfx1201 row (no such kernel)
+    bool attn_sx_nosel;
+    // v0252-attnsx round 10 (PLAN V1-148): the per-chunk KV-length gate of attn_sxn: a balance prefill chunk takes attn_sxn<NP> only
+    // when attn_sx_nosel's flag (numerics attn_sxn, WHIRL_ATTN_SXN) is on AND its KV end pos0 + n <= attn_sxn_kv_max
+    // (ops::attnSxnAt; 0 = never). Measured, not hand-set: the end of the last depth bin where attn_sxn was a GAIN in the Ornith
+    // balance server prefill (scratch/v0252_attnsx/depthbins9.tsv from the pp 129024 rounds 1-4 logs: 16-24k +0.91 %, 24-32k +0.82 %,
+    // 32-40k +0.87 % GAIN; 40-80k OPEN; 80k+ LOSS -1.43 .. -3.16 %) -> 40960; speed_defaults row attn-sxn-balance
+    std::uint32_t attn_sxn_kv_max;
     std::size_t prefill_exec_moe;  // default forward rows of a MoE solo prefill (prefillExecDefault)
     bool prefill_fill_batch;       // forwards fill whole chunks up to the batch (prefillExecFor fill, SRV-PP)
     // v0252-n10: whirl-server writes the TAIL-CK checkpoint inside the solo prefill forward that contains the tail point
@@ -294,6 +313,9 @@ inline constexpr Profile k_profile_gfx1201{
     .attn_sx_balance = false,  // v0252-strixc2: no attn_sx in the gfx1201 code object
     .attn_i4qk_fast = false,   // v0252-8sfp: no attn_prefill_wmma_i4 in the gfx1201 code object (fp8 there, iu4 not used)
     .attn_i4_qlds_pf = false,  // v0252-8sattn3: no attn_prefill_wmma_i4p in the gfx1201 code object
+    .attn_pfx_f16r = false,    // v0252-attnlat: no attn_pfx_f16r in the gfx1201 code object
+    .attn_sx_nosel = false,    // v0252-attnsx: no attn_sxn in the gfx1201 code object
+    .attn_sxn_kv_max = 0,      // v0252-attnsx round 10: never (no attn_sxn in the gfx1201 code object)
     // v0252-ch4k (PLAN V1-75): MoE solo prefills run 4096-row forwards in the 8060S fill form (whole chunks up to the
     // batch 4096; no extra memory, the prefill buffers are sized for the batch). Timed e2e A/B on the R9700 (Ornith
     // MXFP4, 4 ABBA rounds, 4096-row forwards vs 2048, scratch/v0252_ch4k/gpu/20261111-0310/summary.md): precise pp 8k
@@ -413,6 +435,12 @@ inline constexpr Profile k_profile_gfx1151{
     // v0252-8sattn3: on (same bits; kt attn 14 _i4p rows exact, whirl bench Ornith fast hash equal). Kernel time V6/V1 -1.8..-7.8 % at L 2k-96k on both models (attnpv);
     // end to end open, no loss: Ornith fast pp 32k +0.21 % +- 1.24, 96k +0.76 % +- 1.13; Swift pp 8k -0.22 % +- 0.97, 32k +0.60 % +- 0.70. WHIRL_ATTN_I4PF=0 = old kernel
     .attn_i4_qlds_pf = true,
+    // v0252-attnlat: opt-in (WHIRL_ATTN_PFX=1) until an end-to-end screen decides (progress/attnpfx-sw.json)
+    .attn_pfx_f16r = false,
+    // v0252-attnsx round 5: the default (KEEP, out4/20261130-0327); WHIRL_ATTN_SXN=0 = attn_sx<NP>
+    .attn_sx_nosel = true,
+    // v0252-attnsx round 10: only chunks whose KV end is <= 40960 (depthbins9.tsv: the last GAIN bin ends at 40 Ki keys)
+    .attn_sxn_kv_max = 40960,
     .prefill_exec_moe = 4096,
     .prefill_fill_batch = true,
     .tail_ck_in_forward = true,  // v0252-tailck8s (PLAN V1-138, ADR-0022 supplement 4; was false = the 0.2.5.1 forward end)

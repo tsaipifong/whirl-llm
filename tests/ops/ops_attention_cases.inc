@@ -812,6 +812,144 @@ void testAttnI4pf() {
     }
 }
 
+// v0252-attnlat (PLAN V1-148): attn_pfx_f16r (attn_prefill_wmma with all 13 K / V loads of a key step in one clause; same
+// arguments, grid, block and bits; 32-bit byte offsets). (1) attnPfxPick: off without the flag or the kernel; on only for a
+// known K / V array below 4 GiB; else guarded. (2) chooseAttnPrefill with attn_pfx_on: the one-range KG-3 copy takes it in
+// place of attn_pwf (guard size dq_rows x row bytes) and the f16 cache read in place takes it in place of attn_prefill_wmma
+// (guard size AttnPrefillProblem::kv_bytes), every other step / grid / block / head range unchanged; ranged series (attn_pws),
+// int4 (attn_i4qk), attn_sx, attn_kx, attn_kg and q8 KV read in place never take it; the guard keeps attn_prefill_wmma and
+// sets pfx_guarded. (3) flag off, or no kernel in the object (gfx1201): exactly the plan without the flag, pfx_guarded false.
+// Fails to build before the change (no attnPfxPick / attn_pfx_on / AttnKernels::attn_pfx / kv_bytes / pfx_guarded).
+void testAttnPfx() {
+    static_assert(ops::attnPfxPick(false, true, 1u << 20) == ops::PfxPick::off);
+    static_assert(ops::attnPfxPick(true, false, 1u << 20) == ops::PfxPick::off);
+    static_assert(ops::attnPfxPick(true, true, 1u << 20) == ops::PfxPick::on);
+    static_assert(ops::attnPfxPick(true, true, ops::kAttnPfxMaxBytes - 1) == ops::PfxPick::on);
+    static_assert(ops::attnPfxPick(true, true, ops::kAttnPfxMaxBytes) == ops::PfxPick::guarded);
+    static_assert(ops::attnPfxPick(true, true, 0) == ops::PfxPick::guarded);
+    static_assert(ops::kAttnPfxMaxBytes == 4294967296ull);
+    auto same = [](const ops::AttnPrefillPlan& a, const ops::AttnPrefillPlan& b, const char* fa, const char* fb) {
+        bool ok = a.steps.size() == b.steps.size() && !a.steps.empty();
+        for (std::size_t i = 0; ok && i < a.steps.size(); ++i) {
+            const ops::AttnStep &x = a.steps[i], &y = b.steps[i];
+            ok = x.op == y.op && x.grid.x == y.grid.x && x.grid.y == y.grid.y && x.grid.z == y.grid.z && x.block.x == y.block.x && x.head0 == y.head0 &&
+                 x.from_copy == y.from_copy && x.ranged == y.ranged && x.r0 == y.r0 && x.r1 == y.r1;
+            if (ok && x.op == ops::AttnStep::Op::attn) ok = nameOf(x.f) == fa && nameOf(y.f) == fb;
+            if (ok && x.op != ops::AttnStep::Op::attn) ok = x.f == y.f;
+        }
+        return ok;
+    };
+    // (2) the KG-3 copy (Swift 24 / 4 heads, q8h keys dequantized into the scratch), the 8060S-like table
+    ops::AttnPrefillProblem p;
+    p.n = 512;
+    p.head_dim = 256;
+    p.n_head = 24;
+    p.n_head_kv = 4;
+    p.scale = 1.0f / 16.0f;
+    p.kv_q8 = true;
+    p.dq_rows = 8192;
+    p.dq_ptab = true;
+    p.dq_st_ml = true;
+    ops::AttnPrefillFlags pf;
+    pf.attn_pfx_on = true;
+    kn::KernelTable k = attnTable(true, true, true, false);
+    k.attn_pfx = tag("attn_pfx_f16r");
+    {
+        const auto a = ops::chooseAttnPrefill(p, {}, k), b = ops::chooseAttnPrefill(p, pf, k);
+        CHECK(same(a, b, "attn_pwf", "attn_pfx_f16r") && !a.pfx_guarded && !b.pfx_guarded);
+    }
+    p.pos0 = 129166 - 2048;  // the Swift 129k cell: n 2048 at L 129166, one range
+    p.n = 2048;
+    p.dq_rows = 131072;
+    CHECK(same(ops::chooseAttnPrefill(p, {}, k), ops::chooseAttnPrefill(p, pf, k), "attn_pwf", "attn_pfx_f16r"));
+    p.pos0 = 200000;  // head ranges (n 4096 x 204096 keys > 4096 x 128k: several launches), still one range
+    p.n = 4096;
+    p.dq_rows = 204800;
+    CHECK(same(ops::chooseAttnPrefill(p, {}, k), ops::chooseAttnPrefill(p, pf, k), "attn_pwf", "attn_pfx_f16r"));
+    CHECK(ops::chooseAttnPrefill(p, pf, k).steps.size() >= 3);  // dq + >= 2 head-range launches
+    p.pos0 = 32768;
+    // the guard on the copy: dq_rows x 4 x 256 x 2 bytes; 2097152 rows = exactly 4 GiB -> attn_pwf kept, said
+    p.dq_rows = 2097152;
+    {
+        const auto a = ops::chooseAttnPrefill(p, {}, k), b = ops::chooseAttnPrefill(p, pf, k);
+        CHECK(same(a, b, "attn_pwf", "attn_pwf") && b.pfx_guarded && !a.pfx_guarded);
+    }
+    p.dq_rows = 2097151;  // one row less: below 4 GiB
+    CHECK(same(ops::chooseAttnPrefill(p, {}, k), ops::chooseAttnPrefill(p, pf, k), "attn_pwf", "attn_pfx_f16r"));
+    // the ranged series (keys past the scratch): attn_pws, never the one-launch kernel
+    p.pos0 = 20000;
+    p.n = 512;
+    p.dq_rows = 8192;
+    {
+        const auto a = ops::chooseAttnPrefill(p, {}, k), b = ops::chooseAttnPrefill(p, pf, k);
+        CHECK(same(a, b, "attn_pws", "attn_pws") && !b.pfx_guarded);
+    }
+    p.pos0 = 0;
+    // int4 (fast) on the copy keeps the int4 kernels
+    {
+        kn::KernelTable ki = k;
+        ki.attn_pwf_i4 = tag("attn_pwf_i4");
+        ki.attn_pws_i4 = tag("attn_pws_i4");
+        ops::AttnPrefillFlags i4 = pf, i4o;
+        i4.attn_i4qk_on = true;
+        i4o.attn_i4qk_on = true;
+        CHECK(same(ops::chooseAttnPrefill(p, i4o, ki), ops::chooseAttnPrefill(p, i4, ki), "attn_pwf_i4", "attn_pwf_i4"));
+    }
+    // attn_sx (balance, where the plan turns it on) keeps attn_sx
+    {
+        kn::KernelTable ks = k;
+        ks.attn_sx2 = tag("attn_sx2");
+        ops::AttnPrefillFlags sx = pf, sxo;
+        sx.attn_sx_on = true;
+        sxo.attn_sx_on = true;
+        CHECK(same(ops::chooseAttnPrefill(p, sxo, ks), ops::chooseAttnPrefill(p, sx, ks), "attn_sx2", "attn_sx2"));
+    }
+    // (3) no kernel in the object: the plan without the flag
+    {
+        kn::KernelTable kz = k;
+        kz.attn_pfx = nullptr;
+        const auto b = ops::chooseAttnPrefill(p, pf, kz);
+        CHECK(same(ops::chooseAttnPrefill(p, {}, kz), b, "attn_pwf", "attn_pwf") && !b.pfx_guarded);
+    }
+    // (2) the f16 cache read in place (precise: f16 KV, no scratch), a table without attn_kx
+    p.kv_q8 = false;
+    p.dq_ptab = false;
+    p.dq_st_ml = false;
+    p.dq_rows = 0;
+    kn::KernelTable kc = k;
+    kc.attn_kx = nullptr;
+    p.kv_bytes = 512ull << 20;  // one K array of 512 MiB
+    {
+        const auto a = ops::chooseAttnPrefill(p, {}, kc), b = ops::chooseAttnPrefill(p, pf, kc);
+        CHECK(same(a, b, "attn_prefill_wmma", "attn_pfx_f16r") && !b.pfx_guarded);
+    }
+    for (const std::uint64_t bytes : {0ull, ops::kAttnPfxMaxBytes, ops::kAttnPfxMaxBytes * 3}) {  // unknown / 4 GiB / 12 GiB
+        p.kv_bytes = bytes;
+        const auto b = ops::chooseAttnPrefill(p, pf, kc);
+        CHECK(same(ops::chooseAttnPrefill(p, {}, kc), b, "attn_prefill_wmma", "attn_prefill_wmma") && b.pfx_guarded);
+    }
+    p.kv_bytes = 512ull << 20;
+    // attn_kx in the object (the f16 cache takes attn_kx): unchanged, nothing guarded
+    {
+        const auto b = ops::chooseAttnPrefill(p, pf, k);
+        CHECK(same(ops::chooseAttnPrefill(p, {}, k), b, "attn_kx", "attn_kx") && !b.pfx_guarded);
+    }
+    // attn_kg (the gfx1201 table, no attn_pfx there anyway): unchanged
+    {
+        kn::KernelTable kg = attnTable(false, false, false, true);
+        kg.attn_pfx = tag("attn_pfx_f16r");
+        const auto a = ops::chooseAttnPrefill(p, {}, kg), b = ops::chooseAttnPrefill(p, pf, kg);
+        CHECK(a.steps.size() == b.steps.size() && !b.pfx_guarded);
+        for (std::size_t i = 0; i < a.steps.size() && i < b.steps.size(); ++i) CHECK(a.steps[i].f == b.steps[i].f);
+    }
+    // q8 KV read in place (no scratch: the q8 attn_prefill_wmma variant of the table): never the f16 one-clause kernel
+    p.kv_q8 = true;
+    {
+        const auto b = ops::chooseAttnPrefill(p, pf, kc);
+        CHECK(same(ops::chooseAttnPrefill(p, {}, kc), b, "attn_prefill_wmma", "attn_prefill_wmma") && !b.pfx_guarded);
+    }
+}
+
 // v0252-strixc2 (PLAN V1-09): the balance gfx1151 prefill attention attn_sx<NP> (strix-llama.cpp fattn-rdna35, not bitwise).
 // (1) attnSxFor: NP = the first of 8 / 4 / 2 dividing the GQA ratio (fattn-rdna35.cu:863-870), only when it also divides
 // the heads of the launch, head_dim 256, and the code object has that NP's kernel; exhaustive (never another NP's kernel).
@@ -2440,4 +2578,182 @@ void testAttnDq4E1() {
     CHECK(one > 0 && two_same > 0 && two_diff > 0);
     std::printf("  testAttnDq4E1: %lld one-position intervals, %lld two-position (%lld agree, %lld at a breakpoint), %lld bad\n", one,
                 two_same + two_diff, two_same, two_diff, bad);
+}
+
+// v0252-attnsx (PLAN V1-148): attn_sxn<NP> (attn_sx<NP> without the key < kv_end select at the K / V load; same arguments,
+// grid, block and bits) in place of attn_sx<NP> when AttnPrefillFlags::attn_sxn_on rides on attn_sx_on. (1) attnSxFor: nosel
+// picks the same NP's attn_sxn, falls back to attn_sx<NP> without it, never another NP; (2) every plan with both flags is the
+// attn_sx plan with only the kernel names swapped (f16 cache in place, the one-range q8 copy, two head parts); attn_sxn_on alone
+// = the plan without flags. Fails to build before the change (no attn_sxn_on / attn_sxn2..8 / attnSxFor's nosel).
+void testAttnSxn() {
+    static const kn::KernelTable ks = [] {
+        kn::KernelTable k = attnTable(true, true, true, false);
+        k.attn_sx2 = tag("attn_sx2");
+        k.attn_sx4 = tag("attn_sx4");
+        k.attn_sx8 = tag("attn_sx8");
+        return k;
+    }();
+    static const kn::KernelTable kn2 = [] {
+        kn::KernelTable k = ks;
+        k.attn_sxn2 = tag("attn_sxn2");
+        k.attn_sxn4 = tag("attn_sxn4");
+        k.attn_sxn8 = tag("attn_sxn8");
+        return k;
+    }();
+    // (1) the selector
+    struct Pick {
+        std::uint32_t grp, hp, hd, np;
+    };
+    const Pick picks[] = {{6, 24, 256, 2}, {8, 16, 256, 8}, {4, 16, 256, 4}, {12, 24, 256, 4}, {8, 12, 256, 0}, {6, 24, 128, 0}, {3, 24, 256, 0}};
+    for (const Pick& c : picks) {
+        const ops::AttnSxPick a = ops::attnSxFor(kn2, c.grp, c.hp, c.hd), b = ops::attnSxFor(kn2, c.grp, c.hp, c.hd, true);
+        const ops::AttnSxPick z = ops::attnSxFor(ks, c.grp, c.hp, c.hd, true);  // no attn_sxn in the object: attn_sx<NP>
+        const std::string sx = c.np ? "attn_sx" + std::to_string(c.np) : "null", sxn = c.np ? "attn_sxn" + std::to_string(c.np) : "null";
+        CHECK(nameOf(a.f) == sx && a.np == c.np);
+        CHECK(nameOf(b.f) == sxn && b.np == c.np);
+        CHECK(nameOf(z.f) == sx && z.np == c.np);
+    }
+    {
+        kn::KernelTable k = kn2;  // only another NP's attn_sxn: never taken
+        k.attn_sxn8 = nullptr;
+        CHECK(nameOf(ops::attnSxFor(k, 8, 16, 256, true).f) == "attn_sx8");
+    }
+    // (2) the plans: identical steps, only attn_sx<NP> -> attn_sxn<NP>
+    auto swapped = [](const ops::AttnPrefillPlan& a, const ops::AttnPrefillPlan& b) {
+        bool eq = a.steps.size() == b.steps.size() && !a.steps.empty();
+        std::size_t n_sx = 0;
+        for (std::size_t i = 0; eq && i < a.steps.size(); ++i) {
+            const auto &x = a.steps[i], &y = b.steps[i];
+            eq = x.op == y.op && x.grid.x == y.grid.x && x.grid.y == y.grid.y && x.grid.z == y.grid.z && x.block.x == y.block.x && x.head0 == y.head0 &&
+                 x.from_copy == y.from_copy && x.ranged == y.ranged && x.r0 == y.r0 && x.r1 == y.r1 && x.nrows == y.nrows;
+            const std::string nx = nameOf(x.f), ny = nameOf(y.f);
+            if (eq && nx.rfind("attn_sx", 0) == 0) {
+                eq = ny == "attn_sxn" + nx.substr(7);
+                ++n_sx;
+            } else if (eq) {
+                eq = nx == ny;
+            }
+        }
+        return eq && n_sx > 0;
+    };
+    ops::AttnPrefillFlags off, sx, sxn, only;
+    sx.attn_sx_on = true;
+    sxn.attn_sx_on = true;
+    sxn.attn_sxn_on = true;
+    only.attn_sxn_on = true;
+    struct Shape {
+        std::uint32_t heads, kv;
+    };
+    for (const Shape sh : {Shape{16, 2}, Shape{24, 4}, Shape{4, 2}}) {
+        ops::AttnPrefillProblem p;
+        p.head_dim = 256;
+        p.n_head = sh.heads;
+        p.n_head_kv = sh.kv;
+        p.scale = 1.0f / 16.0f;
+        p.n = 512;
+        p.pos0 = 1536;
+        CHECK(swapped(ops::chooseAttnPrefill(p, sx, kn2), ops::chooseAttnPrefill(p, sxn, kn2)));  // f16 cache in place
+        CHECK(nameOf(ops::chooseAttnPrefill(p, only, kn2).steps.back().f) == nameOf(ops::chooseAttnPrefill(p, off, kn2).steps.back().f));
+        p.kv_q8 = true;  // one dequantized range
+        p.dq_rows = 8192;
+        p.dq_ptab = true;
+        p.dq_st_ml = true;
+        CHECK(swapped(ops::chooseAttnPrefill(p, sx, kn2), ops::chooseAttnPrefill(p, sxn, kn2)));
+        CHECK(ops::chooseAttnPrefill(p, only, kn2).steps.size() == ops::chooseAttnPrefill(p, off, kn2).steps.size() &&
+              nameOf(ops::chooseAttnPrefill(p, only, kn2).steps.back().f) == nameOf(ops::chooseAttnPrefill(p, off, kn2).steps.back().f));
+        // without attn_sxn in the object: exactly the attn_sx plan
+        const auto a = ops::chooseAttnPrefill(p, sx, ks), b = ops::chooseAttnPrefill(p, sxn, ks);
+        CHECK(a.steps.size() == b.steps.size() && nameOf(a.steps.back().f) == nameOf(b.steps.back().f));
+    }
+    // two head parts (Ornith 16 / 2, 4096 queries at 131072): both launches swapped, head0 0 / 8
+    ops::AttnPrefillProblem p;
+    p.head_dim = 256;
+    p.n_head = 16;
+    p.n_head_kv = 2;
+    p.scale = 1.0f / 16.0f;
+    p.n = 4096;
+    p.pos0 = 131072;
+    const auto a = ops::chooseAttnPrefill(p, sx, kn2), b = ops::chooseAttnPrefill(p, sxn, kn2);
+    CHECK(swapped(a, b) && b.steps.size() == 2 && nameOf(b.steps[0].f) == "attn_sxn8" && nameOf(b.steps[1].f) == "attn_sxn8" && b.steps[1].head0 == 8);
+}
+
+// v0252-attnsx round 10 (PLAN V1-148): the per-chunk KV-length gate of attn_sxn. A prefill chunk takes attn_sxn<NP> only when
+// attn_sxn_on AND its KV end (pos0 + n, the keys it attends to) <= attn_sxn_kv_max (device::Profile::attn_sxn_kv_max: 8060S
+// 40960, gfx1201 0 = never; ops default kAttnSxnKvAny = no limit, the plan before the gate). Above the cut, with the flag off
+// (WHIRL_ATTN_SXN=0 -> numerics flag attn_sxn off) or with kv_max 0: exactly the attn_sx<NP> plan. Fails to build before the
+// change (no AttnPrefillFlags::attn_sxn_kv_max / ops::attnSxnAt / kAttnSxnKvAny).
+void testAttnSxnGate() {
+    // (1) the rule
+    CHECK(ops::attnSxnAt(true, 40960, 40960) && ops::attnSxnAt(true, 1, 40960) && !ops::attnSxnAt(true, 40961, 40960));
+    CHECK(!ops::attnSxnAt(false, 1, 40960) && !ops::attnSxnAt(false, 1, ops::kAttnSxnKvAny));  // flag off: never
+    CHECK(!ops::attnSxnAt(true, 1, 0) && !ops::attnSxnAt(true, 4096, 0));                       // kv_max 0 (the gfx1201 row): never
+    CHECK(ops::attnSxnAt(true, 131328, ops::kAttnSxnKvAny) && ops::attnSxnAt(true, 0xffffffffull, ops::kAttnSxnKvAny));
+    CHECK(!ops::attnSxnAt(true, 0x100000000ull, ops::kAttnSxnKvAny));  // a 64-bit KV end past the u32 cap is not taken
+    CHECK(ops::AttnPrefillFlags{}.attn_sxn_kv_max == ops::kAttnSxnKvAny);
+    // (2) the plans at the chunk boundary (Ornith 16 / 2, 4096-row chunks, one dequantized range as the server's KG-3 path)
+    static const kn::KernelTable kt = [] {
+        kn::KernelTable k = attnTable(true, true, true, false);
+        k.attn_sx2 = tag("attn_sx2");
+        k.attn_sx4 = tag("attn_sx4");
+        k.attn_sx8 = tag("attn_sx8");
+        k.attn_sxn2 = tag("attn_sxn2");
+        k.attn_sxn4 = tag("attn_sxn4");
+        k.attn_sxn8 = tag("attn_sxn8");
+        return k;
+    }();
+    auto sxName = [](const ops::AttnPrefillPlan& pl) {
+        std::string r;
+        for (const auto& s : pl.steps)
+            if (const std::string n = nameOf(s.f); n.rfind("attn_sx", 0) == 0) r = n;
+        return r;
+    };
+    ops::AttnPrefillFlags gate, any, off;
+    gate.attn_sx_on = any.attn_sx_on = off.attn_sx_on = true;
+    gate.attn_sxn_on = any.attn_sxn_on = true;
+    gate.attn_sxn_kv_max = 40960;
+    for (const bool q8 : {false, true}) {
+        ops::AttnPrefillProblem p;
+        p.head_dim = 256;
+        p.n_head = 16;
+        p.n_head_kv = 2;
+        p.scale = 1.0f / 16.0f;
+        p.n = 4096;
+        if (q8) {
+            p.kv_q8 = true;
+            p.dq_rows = 139264;
+            p.dq_ptab = true;
+            p.dq_st_ml = true;
+        }
+        struct Cell {
+            std::uint32_t pos0;
+            const char* gated;
+        };
+        // KV end 4096 .. 40960 -> attn_sxn8; 45056 and deeper -> attn_sx8
+        for (const Cell c : {Cell{0, "attn_sxn8"}, Cell{32768, "attn_sxn8"}, Cell{36864, "attn_sxn8"}, Cell{40960, "attn_sx8"}, Cell{65536, "attn_sx8"},
+                             Cell{126976, "attn_sx8"}}) {
+            p.pos0 = c.pos0;
+            const auto g = ops::chooseAttnPrefill(p, gate, kt), a = ops::chooseAttnPrefill(p, any, kt), o = ops::chooseAttnPrefill(p, off, kt);
+            CHECK(sxName(g) == c.gated);
+            CHECK(sxName(a) == "attn_sxn8" && sxName(o) == "attn_sx8");
+            // same steps as the plan of the chosen kernel: the gate swaps the kernel only, nothing else
+            const auto& ref = std::string(c.gated) == "attn_sxn8" ? a : o;
+            bool same = g.steps.size() == ref.steps.size();
+            for (std::size_t i = 0; same && i < g.steps.size(); ++i)
+                same = g.steps[i].f == ref.steps[i].f && g.steps[i].grid.x == ref.steps[i].grid.x && g.steps[i].grid.y == ref.steps[i].grid.y &&
+                       g.steps[i].head0 == ref.steps[i].head0 && g.steps[i].r0 == ref.steps[i].r0 && g.steps[i].r1 == ref.steps[i].r1;
+            CHECK(same);
+        }
+        // a short last chunk: pos0 40000, n 960 -> KV end 40960 = the cut -> attn_sxn8; n 961 -> attn_sx8
+        p.pos0 = 40000;
+        p.n = 960;
+        CHECK(sxName(ops::chooseAttnPrefill(p, gate, kt)) == "attn_sxn8");
+        p.n = 961;
+        CHECK(sxName(ops::chooseAttnPrefill(p, gate, kt)) == "attn_sx8");
+        // kv_max 0 (the gfx1201 row): never attn_sxn, even with the flag on
+        ops::AttnPrefillFlags z = gate;
+        z.attn_sxn_kv_max = 0;
+        p.pos0 = 0;
+        p.n = 4096;
+        CHECK(sxName(ops::chooseAttnPrefill(p, z, kt)) == "attn_sx8");
+    }
 }
