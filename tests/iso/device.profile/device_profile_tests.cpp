@@ -39,6 +39,10 @@ void testProfiles() {
     // v0252-swattn (PLAN V1-148): the dense model (Swift) takes attn_sx in balance by default on the 8060S too (screen swattn-sx
     // KEEP, pp98304 +0.53 % +-0.38); the gfx1201 object has no attn_sx (WHIRL_ATTN_SX=0 = attn_prefill_wmma)
     CHECK(!a.attn_sx_dense && b.attn_sx_dense);
+    // v0252-gdnrep round 2 (PLAN V1-136): the DeltaNet verify replays by default for DENSE models in FAST mode on the 8060S
+    // (screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05); the gfx1201 row is off because its shipping
+    // entries replay in every mode anyway (Caps::gdn_replay, not this field)
+    CHECK(!a.gdn_replay_dense_fast && b.gdn_replay_dense_fast);
     CHECK(!a.attn_i4qk_fast && b.attn_i4qk_fast);  // v0252-8sfp: the fast int4 Q.K^T prefill attention on the 8060S only
     // v0252-8sattn3 (PLAN V1-148): the fast int4 prefill attention with Q codes in LDS + K / V prefetch (same bits as the int4
     // kernel) on the 8060S by default since round 3; the gfx1201 object has no such kernel (WHIRL_ATTN_I4PF=0 = the old one)

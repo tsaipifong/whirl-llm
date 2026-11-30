@@ -68,6 +68,12 @@ std::uint32_t e1CtxMaxFast(hip::Arch arch = device::k_default_arch);
 // v0252-swe1: the context limit of a DENSE model's default in every mode (device::Profile::e1_ctx_max_dense; whirl-server gives it
 // to e1DefaultCtxMax for a dense model). e1DefaultFast(false, arch) is device::Profile::e1_dense_fast.
 std::uint32_t e1CtxMaxDense(hip::Arch arch = device::k_default_arch);
+// v0252-gdnrep round 2 (PLAN V1-136): whether the DeltaNet verify replays when WHIRL_GDN_REPLAY is not set (whirl-server gives
+// it to settings::gdnReplayOptin): device::Profile::gdn_replay_dense_fast, for a dense model (moe false) in fast mode, and only
+// where no E1 lookahead runs (e1_set false = WHIRL_E1 not set, and e1DefaultFast of the class is 0), since E1 select needs
+// snapshot mode. Screen gdnrep-sf 20261130-2026 (Swift fast tg2048 +4.57 % +-3.05 KEEP); evidence: speed_defaults.tsv
+// gdn-replay-dense-fast-gfx1151.
+bool gdnReplayDefault(bool moe, bool fast, bool e1_set, hip::Arch arch = device::k_default_arch);
 
 // ---- draft-head vocabulary subset (T5-1b): WHIRL_DRAFT_VOCAB = 48k | 64k | <file> | off | N
 // File for a WHIRL_DRAFT_VOCAB value: "48k" / "64k" / ... -> <dir>/subset_48k.bin, anything else

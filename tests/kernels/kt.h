@@ -270,6 +270,12 @@ void testSpecAccRelax(Ctx& c);
 // v0252-e1p1b (test_e1_inputs.cpp): "e1in" = the E1 next-cycle inputs on the device - set_rows_dp, rmsnorm_q8_rows_dv, the
 // gfx1201 GDN replay count from a device word, spec_accept_rows' device position - each device-value launch == the by-value one
 void testE1Inputs(Ctx& c);
+// v0252-gdnrep (test_e1_inputs.cpp): "gdnrep" = the DeltaNet replay path == the snapshot path, bit for bit: a verify that
+// records its rows (pend) then the next verify replaying k kept rows == the snapshot-mode verify from snapshot k - 1 (out / xq /
+// xd / state, conv and delta rule, Swift 16/48 and Ornith 16/32 heads); the replay entries are the shipping ones on gfx1201 and
+// the twins gdn_conv_l2_rep / gdn_abconv_rep_<T> / gdn_step_norm_rep on gfx1151 (an object with the gfx1151 marker but no twins
+// FAILS)
+void testGdnReplay(Ctx& c);
 
 inline unsigned cdiv(std::uint64_t a, std::uint64_t b) { return static_cast<unsigned>((a + b - 1) / b); }
 

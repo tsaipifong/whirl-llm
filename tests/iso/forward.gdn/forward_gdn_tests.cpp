@@ -253,6 +253,72 @@ void testSelectOkNeedsTwins() {
     ISO_CHECK(!w.c->selectTwinsOk());
 }
 
+
+// v0252-gdnrep (PLAN V1-136): the gfx1151 replay twins (kernels/gfx1151/gdn_replay.hip). Replay is usable with the shipping
+// fused entries (gfx1201, Caps::gdn_replay: on by default) or with the twins (Caps::gdn_replay_twins + the three entries) only
+// when the run asked for it explicitly (WHIRL_GDN_REPLAY=1; the gfx1151 default stays snapshot mode). A replay segment table
+// (pend != 0) launches the twins when the shipping entries cannot replay; a table without pend (a plain decode step) and
+// every table of the gfx1201 object launch exactly the shipping kernels; commitSeq launches the twins on gfx1151.
+void testReplayTwins() {
+    using F = whirl::hip::Function;
+    const auto fn = [](std::uintptr_t i) { return reinterpret_cast<F>(i); };
+    const auto ti = [](whirl::gguf::GgmlType t) { return static_cast<std::size_t>(t); };
+    const whirl::gguf::GgmlType bt = whirl::gguf::GgmlType::mxfp4;
+    World w;
+    auto& k = w.c->k;
+    k.gdn_conv_l2 = fn(0x10);
+    k.gdn_step_norm = fn(0x20);
+    k.gdn_conv_l2_rep = fn(0x12);
+    k.gdn_step_norm_rep = fn(0x22);
+    k.gdn_abconv[ti(bt)] = fn(0x30);
+    k.gdn_abconv_rep[ti(bt)] = fn(0x32);
+    // the rule: gfx1151 (twins) needs the explicit switch; gfx1201 (shipping) does not
+    k.caps.gdn_replay = false;
+    k.caps.gdn_replay_twins = true;
+    ISO_CHECK(!whirl::kernels::gdnReplayUsable(k, false));  // default unchanged: snapshot mode on gfx1151
+    ISO_CHECK(whirl::kernels::gdnReplayUsable(k, true));    // WHIRL_GDN_REPLAY=1
+    k.gdn_step_norm_rep = nullptr;
+    ISO_CHECK(!whirl::kernels::gdnReplayUsable(k, true));  // a twin missing: no replay
+    k.gdn_step_norm_rep = fn(0x22);
+    k.caps.gdn_replay_twins = false;
+    ISO_CHECK(!whirl::kernels::gdnReplayUsable(k, true));  // entries without the marker: no replay
+    k.caps.gdn_replay = true;
+    ISO_CHECK(whirl::kernels::gdnReplayUsable(k, false) && whirl::kernels::gdnReplayUsable(k, true));  // gfx1201: as before
+    // the launches (gfx1151 object, replay on)
+    k.caps.gdn_replay = false;
+    k.caps.gdn_replay_twins = true;
+    w.c->gdn_replay = true;
+    w.c->gdn_ord = {0, 0};
+    w.c->seqs[0].pend = 0x80000;
+    const q::VSeg segs[1] = {{0, 0, 2, 0, {}}};
+    q::BatchPlan bp;
+    bp.segs = segs;
+    const whirl::kernels::GdnSegs rt = w.c->gdnSegsBatch(bp, 1, true);
+    ISO_CHECK(w.c->isReplayTwin(rt) && !w.c->isSelect(rt));
+    ISO_CHECK(!w.c->isReplayTwin(w.c->gdnSegsSingle(1, true, 1)));  // no pend: the shipping kernels
+    whirl::ops::GdnDecodePlan pb, pac;
+    pb.gates = whirl::ops::GdnDecodeGates::precise_ba;
+    pac.gates = whirl::ops::GdnDecodeGates::abconv;
+    pac.f = fn(0x30);
+    const auto f1 = w.c->gdnDecodeFns(pb, bt, false, true);
+    ISO_CHECK(f1.conv == fn(0x12) && f1.step == fn(0x22));
+    const auto f2 = w.c->gdnDecodeFns(pac, bt, false, true);
+    ISO_CHECK(f2.conv == fn(0x32) && f2.step == fn(0x22));
+    const auto f3 = w.c->gdnDecodeFns(pac, bt, false, false);
+    ISO_CHECK(f3.conv == fn(0x30) && f3.step == fn(0x20));
+    const auto fc = w.c->replayCommitFns();
+    ISO_CHECK(fc.conv == fn(0x12) && fc.step == fn(0x22));
+    // the gfx1201 object: its shipping entries replay (never the twins)
+    k.caps.gdn_replay = true;
+    ISO_CHECK(!w.c->isReplayTwin(rt));
+    const auto fg = w.c->replayCommitFns();
+    ISO_CHECK(fg.conv == fn(0x10) && fg.step == fn(0x20));
+    // snapshot mode: never the twins
+    k.caps.gdn_replay = false;
+    w.c->gdn_replay = false;
+    ISO_CHECK(!w.c->isReplayTwin(rt));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -263,6 +329,7 @@ int main(int argc, char** argv) {
                      {"segs_batch_select", testSegsBatchSelect},
                      {"settle_select", testSettleSelect},
                      {"decode_fns", testDecodeFns},
-                     {"select_ok_needs_twins", testSelectOkNeedsTwins}},
+                     {"select_ok_needs_twins", testSelectOkNeedsTwins},
+                     {"replay_twins", testReplayTwins}},  // v0252-gdnrep
                     argc, argv);
 }

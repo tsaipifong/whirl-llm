@@ -476,6 +476,25 @@ void testDflashRules() {
     std::printf("dflash rules: %zu cases == 729c080 makeEngine\n", n);
 }
 
+// v0252-gdnrep round 2 (PLAN V1-136): the DeltaNet replay default of a server that does not set WHIRL_GDN_REPLAY
+// (qwen35::gdnReplayDefault): on only where the profile row says so (device::Profile::gdn_replay_dense_fast: the 8060S),
+// for a DENSE model in FAST mode, and never where the E1 lookahead would run (E1 select needs snapshot mode): not when
+// WHIRL_E1 is set, not when the mode's E1 default for the class is on. MoE (Ornith) keeps snapshot mode + E1 select.
+void testGdnReplayDefault() {
+    const hip::Arch r97 = hip::Arch::gfx1201, s8 = hip::Arch::gfx1151;
+    ISO_CHECK(gdnReplayDefault(false, true, false, s8));    // Swift fast on the 8060S: replay
+    ISO_CHECK(!gdnReplayDefault(true, true, false, s8));    // Ornith fast: E1 (e1_moe_fast = 2) keeps snapshot mode
+    ISO_CHECK(!gdnReplayDefault(false, false, false, s8));  // Swift precise / balance: E1 (e1_dense = 2) keeps snapshot mode
+    ISO_CHECK(!gdnReplayDefault(false, true, true, s8));    // WHIRL_E1 set: the user's lookahead order keeps snapshot mode
+    ISO_CHECK(!gdnReplayDefault(false, true, false, r97));  // gfx1201: not this rule (its shipping entries replay anyway)
+    ISO_CHECK(!gdnReplayDefault(true, false, false, r97));
+    // structural: the rule is on only where the class's fast E1 default is off
+    for (const hip::Arch a : {r97, s8})
+        for (const bool moe : {false, true})
+            if (gdnReplayDefault(moe, true, false, a)) ISO_CHECK(e1DefaultFast(moe, a) == 0u && device::profile(a).gdn_replay_dense_fast && !moe);
+    ISO_CHECK(gdnReplayDefault(false, true, false) == gdnReplayDefault(false, true, false, device::k_default_arch));
+}
+
 }  // namespace
 
 // ---- leg 10: verbatim c1ca7ce src/server/server_main.cpp:1440 (reportPool: the n-gram drafts the startup line prints)
@@ -514,7 +533,7 @@ int main(int argc, char** argv) {
     return iso::run("spec.policy",
                     {{"draft_vocab", testDraftVocab}, {"exe_directory", testExeDirectory}, {"exe_directory_files", testExeDirectoryFiles},
                      {"exe_directory_plain_long", testExeDirectoryPlainLong},
-                     {"mtp_defaults", testMtpDefaults}, {"e1_default", testE1Default}, {"ngram", testNgram},
+                     {"mtp_defaults", testMtpDefaults}, {"e1_default", testE1Default}, {"gdn_replay_default", testGdnReplayDefault}, {"ngram", testNgram},
                      {"batch_drafts", testBatchDrafts}, {"draft_vocab_gate", testDraftVocabGate}, {"draft_vocab_moe_row", testDraftVocabMoeRow}, {"draft_vocab_subset", testDraftVocabSubset}, {"mtp_auto_mode", testMtpAutoMode},
                      {"dflash_rules", testDflashRules}, {"ngram_shown", testNgramShown}, {"mtp_drafts_given", testMtpDraftsGiven}},
                     argc, argv);

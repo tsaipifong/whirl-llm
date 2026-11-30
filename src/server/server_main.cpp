@@ -876,6 +876,10 @@ private:
 void ServerRun::planSlots() {
     // slots: KV-cache regions, recurrent state, MTP hidden rows
     model.gdn_replay = settings::gdnReplay();
+    // v0252-gdnrep round 2: a code object with the replay twins (gfx1151) replays when WHIRL_GDN_REPLAY says so, or - unset -
+    // where the device row defaults it (dense model, fast mode, no E1 lookahead: qwen35::gdnReplayDefault); "0" opts out
+    model.gdn_replay_optin = settings::gdnReplayOptin(
+        qwen35::gdnReplayDefault(model.cfg.moe, nreq.mode == numerics::Mode::fast, settings::e1().has_value(), model.arch));
     // REVIEW-0221 C3: the pre-load estimate can be off (it lowered --parallel 16 -> 15 for a 16384-token request and the
     // real pool held 13312). With the weights and buffers loaded, measure the VRAM usable now (same rule as the pool
     // sizing below) and lower --parallel again, one slot at a time, until one request of min(ctx-per-slot, 16384)

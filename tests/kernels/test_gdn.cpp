@@ -442,8 +442,10 @@ void testGdn(Ctx& c) {
             }
             c.rep.add(cmpTolRel("gdn_conv_l2 vs CPU (conv + SiLU + q/k l2norm)", oa, ref, 1e-5, 1e-6));
         }
-        // conv replay: record 6 rows (pend), then apply 4 kept rows
-        if (!c.k.caps.gdn_replay) {
+        // conv replay: record 6 rows (pend), then apply 4 kept rows (v0252-gdnrep: gfx1151 = the twin gdn_conv_l2_rep)
+        const hip::Function rconv = c.k.caps.gdn_replay ? c.k.gdn_conv_l2 : c.k.caps.gdn_replay_twins ? c.k.gdn_conv_l2_rep : nullptr;
+        const hip::Function rstep = c.k.caps.gdn_replay ? c.k.gdn_step_norm : c.k.caps.gdn_replay_twins ? c.k.gdn_step_norm_rep : nullptr;
+        if (!rconv) {
             c.rep.skip("gdn", "gdn_conv_l2 replay", "replay-mode fused DeltaNet kernels not in this code object");
         } else {
             Buf cs(cst0), pend(static_cast<std::size_t>(n) * kCh * 4), out(oa.size() * 4);
@@ -451,13 +453,13 @@ void testGdn(Ctx& c) {
             s.s[0].state = cs.p();
             s.s[0].nrows = n;
             s.s[0].pend = pend.p();
-            hip::launch(c.k.gdn_conv_l2, {kCh / 128, 1, 1}, {128, 1, 1}, 0, c.s, dxin.p(), dconvw.p(), out.p(), kCh, 2 * kNk,
+            hip::launch(rconv, {kCh / 128, 1, 1}, {128, 1, 1}, 0, c.s, dxin.p(), dconvw.p(), out.p(), kCh, 2 * kNk,
                         kEps, s);
             c.sync();
             const bool untouched = cs.down<float>(3 * kCh) == cst0;
             s.s[0].nrows = 0;
             s.s[0].npend = 4;
-            hip::launch(c.k.gdn_conv_l2, {kCh / 128, 1, 1}, {128, 1, 1}, 0, c.s, dxin.p(), dconvw.p(), out.p(), kCh, 2 * kNk,
+            hip::launch(rconv, {kCh / 128, 1, 1}, {128, 1, 1}, 0, c.s, dxin.p(), dconvw.p(), out.p(), kCh, 2 * kNk,
                         kEps, s);
             c.sync();
             Result r = cmpExact("gdn_conv_l2 replay of 4 kept rows == state after 4 rows", cs.down<float>(3 * kCh), cstates[3],
@@ -544,7 +546,7 @@ void testGdn(Ctx& c) {
             c.rep.add(tolRms("gdn_step_norm state vs CPU", st_a.down<float>(state0.size()), st, 1e-4));
         }
         // replay: record 6 rows, apply 4 kept rows
-        if (!c.k.caps.gdn_replay) {
+        if (!rstep) {
             c.rep.skip("gdn", "gdn_step_norm replay", "replay-mode fused DeltaNet kernels not in this code object");
         } else {
             const int PW = kDk + kDv + 2;
@@ -553,13 +555,13 @@ void testGdn(Ctx& c) {
             s.s[0].state = st.p();
             s.s[0].nrows = n;
             s.s[0].pend = pend.p();
-            step(c.k.gdn_step_norm, s, 1, y.p(), q.p(), d.p());
+            step(rstep, s, 1, y.p(), q.p(), d.p());
             c.sync();
             const bool untouched = st.down<float>(state0.size()) == state0;
             const bool same_out = y.down<float>(no) == ya;
             s.s[0].nrows = 0;
             s.s[0].npend = 4;
-            step(c.k.gdn_step_norm, s, 1, y.p(), q.p(), d.p());
+            step(rstep, s, 1, y.p(), q.p(), d.p());
             c.sync();
             Result r = cmpExact("gdn_step_norm replay of 4 kept rows == state after 4 rows", st.down<float>(state0.size()),
                                 sstates[3], Kind::invariant);
