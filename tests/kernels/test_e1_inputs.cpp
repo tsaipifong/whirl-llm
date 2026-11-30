@@ -189,8 +189,28 @@ constexpr int kCh = 2 * kNk * kDk + kNv * kDv;
 constexpr int kDInner = kNv * kDv;
 constexpr int kPW = kDk + kDv + 2;  // pend row width per head (delta rule)
 
+// v0252-gdnrep: the replay-mode entries of the code object - the shipping fused entries (gfx1201, Caps::gdn_replay) or the
+// gfx1151 replay twins (kernels/gfx1151/gdn_replay.hip, Caps::gdn_replay_twins); all null: no replay mode
+struct ReplayFns {
+    hip::Function conv = nullptr, ab = nullptr, abmx = nullptr, step = nullptr;
+    std::string sfx;  // "" (shipping) or "_rep" (twins): the kernel names in the row names
+};
+ReplayFns replayFns(Ctx& c) {
+    ReplayFns r;
+    if (c.k.caps.gdn_replay) {
+        r.conv = c.k.gdn_conv_l2, r.step = c.k.gdn_step_norm;
+        r.ab = c.fnOpt("gdn_abconv_q8_0"), r.abmx = c.fnOpt("gdn_abconv_mxfp4");
+    } else if (c.k.caps.gdn_replay_twins) {
+        r.conv = c.k.gdn_conv_l2_rep, r.step = c.k.gdn_step_norm_rep;
+        r.ab = c.fnOpt("gdn_abconv_rep_q8_0"), r.abmx = c.fnOpt("gdn_abconv_rep_mxfp4");
+        r.sfx = "_rep";
+    }
+    return r;
+}
+
 void testGdnReplayCount(Ctx& c) {
-    if (!c.k.caps.gdn_replay) {
+    const ReplayFns rf = replayFns(c);
+    if (!rf.conv || !rf.step) {
         c.rep.skip("e1in", "gdn replay count from a device word", "replay-mode fused DeltaNet kernels not in this code object");
         return;
     }
@@ -208,8 +228,8 @@ void testGdnReplayCount(Ctx& c) {
     const std::vector<float> z = c.randn(static_cast<std::size_t>(rec + n2) * kDInner);
     const std::vector<float> wn = c.randn(kDv, 0.5f);
     Buf dconvw(convw), dxin(xin), dq(qkv), dg(g), db(beta), dz(z), dwn(wn);
-    const hip::Function fab = c.fnOpt("gdn_abconv_q8_0");
-    const hip::Function fv0 = c.fnOpt("gdn_step_norm_v0");
+    const hip::Function fab = rf.ab;
+    const hip::Function fv0 = rf.sfx.empty() ? c.fnOpt("gdn_step_norm_v0") : nullptr;  // gfx1201 per-row version
     std::size_t launches = 0;
     for (const int cnt : {0, 1, 4, 6}) {
         for (const int nrows : {n2, 0}) {  // a verify (replay + new rows) and a commitSeq (replay only)
@@ -248,8 +268,8 @@ void testGdnReplayCount(Ctx& c) {
                 launches += 2;
             };
             for (const bool ab : {false, true}) {
-                const hip::Function f = ab ? fab : c.k.gdn_conv_l2;
-                const std::string kn = ab ? "gdn_abconv_q8_0 (conv blocks)" : "gdn_conv_l2";
+                const hip::Function f = ab ? fab : rf.conv;
+                const std::string kn = ab ? "gdn_abconv" + rf.sfx + "_q8_0 (conv blocks)" : "gdn_conv_l2" + rf.sfx;
                 if (!f) {
                     c.rep.skip("e1in", kn + " replay count", "kernel not present");
                     continue;
@@ -297,8 +317,8 @@ void testGdnReplayCount(Ctx& c) {
                 launches += 2;
             };
             for (const bool v0 : {false, true}) {
-                const hip::Function f = v0 ? fv0 : c.k.gdn_step_norm;
-                const std::string kn = v0 ? "gdn_step_norm_v0" : "gdn_step_norm";
+                const hip::Function f = v0 ? fv0 : rf.step;
+                const std::string kn = v0 ? "gdn_step_norm_v0" : "gdn_step_norm" + rf.sfx;
                 if (!f) {
                     c.rep.skip("e1in", kn + " replay count", "kernel not in this code object");
                     continue;
@@ -579,6 +599,179 @@ void testSpecAccDevPos(Ctx& c) {
 }
 
 }  // namespace
+
+// ---- v0252-gdnrep: the replay path == the snapshot path, bit for bit (both code objects; gfx1151 = the replay twins)
+// Verify 1 (rec rows from the state) then verify 2 (n2 new rows) after k of verify 1's rows were kept:
+//   snapshot path: verify 1 with snapshots (shipping entry), verify 2 from snapshot k - 1 (shipping entry, in place);
+//   replay path:   verify 1 records pend (state untouched, same out), verify 2 replays the k kept rows first.
+// out / xq / xd of both verifies must be equal bit for bit, and the states (conv, abconv conv blocks, delta rule): a replay
+// verify leaves the state after its k replayed rows (its own rows go to pend, no write-back) == snapshot k - 1 as it was
+// BEFORE the snapshot path's in-place verify 2; committing verify 2's n2 recorded rows (nrows 0, npend n2: the commitSeq
+// form) == the snapshot path's state after verify 2. (Gate run 2026-11-30 20:18 compared the first with the second: 32
+// false FAIL rows, every out / xq / xd row equal.)
+void testGdnReplay(Ctx& c) {
+    c.rep.family = "gdnrep";
+    const ReplayFns rf = replayFns(c);
+    if (!rf.conv || !rf.step) {
+        // the gfx1151 object (marker whirl_cap_gdn_select) must carry the replay twins since v0252-gdnrep
+        if (c.k.caps.gdn_select) {
+            c.rep.add(branchHits("gfx1151 object has the DeltaNet replay twins (gdn_conv_l2_rep / gdn_step_norm_rep)", 1, false));
+            return;
+        }
+        c.rep.skip("gdnrep", "gdn replay == snapshot", "replay-mode fused DeltaNet kernels not in this code object");
+        return;
+    }
+    if (!rf.sfx.empty()) c.rep.add(branchHits("gfx1151 replay twins loaded (marker whirl_cap_gdn_replay_twins)", 1, true));
+    const float eps = 1e-6f, scale = 1.0f / std::sqrt(128.0f);
+    const int rec = 4, n2 = 4, tot = rec + n2;  // Swift MTP verify = 3 drafts + 1 row
+    std::size_t launches = 0;
+    struct Shape {
+        const char* name;
+        int nk, nv;
+    };
+    for (const Shape sh : {Shape{"swift 16/48", 16, 48}, Shape{"ornith 16/32", 16, 32}}) {
+        const int nk = sh.nk, nv = sh.nv;
+        const int ch = 2 * nk * kDk + nv * kDv, d_inner = nv * kDv, pw = kDk + kDv + 2;
+        const std::vector<float> convw = c.randn(static_cast<std::size_t>(ch) * 4, 0.5f);
+        const std::vector<float> xin = c.randn(static_cast<std::size_t>(tot) * ch, 0.5f);
+        const std::vector<float> cst0 = c.randn(3 * static_cast<std::size_t>(ch));
+        const std::vector<float> st0 = c.randn(static_cast<std::size_t>(nv) * kDk * kDv, 0.1f);
+        const std::vector<float> qkv = c.randn(static_cast<std::size_t>(tot) * ch, 0.1f);
+        std::vector<float> g = c.randn(static_cast<std::size_t>(tot) * nv, 0.1f);
+        for (float& v : g) v = -std::fabs(v);
+        const std::vector<float> beta = c.randu(static_cast<std::size_t>(tot) * nv, 0.f, 1.f);
+        const std::vector<float> z = c.randn(static_cast<std::size_t>(tot) * d_inner);
+        const std::vector<float> wn = c.randn(kDv, 0.5f);
+        Buf dconvw(convw), dxin(xin), dq(qkv), dg(g), db(beta), dz(z), dwn(wn);
+        for (int k = 1; k <= rec; ++k) {
+            const std::string tag = std::string(" (") + sh.name + ", kept " + std::to_string(k) + " of " + std::to_string(rec) + ")";
+            // ---- conv (+ abconv conv blocks); state 3 * ch
+            struct ConvPair {
+                std::string name;
+                hip::Function ship, rep;
+                bool ab;
+            };
+            const ConvPair pairs[] = {{"gdn_conv_l2" + rf.sfx, c.k.gdn_conv_l2, rf.conv, false},
+                                      {"gdn_abconv" + rf.sfx + "_q8_0 (conv blocks)", c.fnOpt("gdn_abconv_q8_0"), rf.ab, true},
+                                      {"gdn_abconv" + rf.sfx + "_mxfp4 (conv blocks)", c.fnOpt("gdn_abconv_mxfp4"), rf.abmx, true}};
+            for (const ConvPair& cp : pairs) {
+                if (!cp.ship || !cp.rep) {
+                    c.rep.skip("gdnrep", cp.name + " replay == snapshot", "kernel not present");
+                    continue;
+                }
+                const std::size_t sn = 3 * static_cast<std::size_t>(ch), no = static_cast<std::size_t>(tot) * ch;
+                auto go = [&](hip::Function f, const wk::GdnSegs& sgs, int r0, DevPtr out) {
+                    const DevPtr x = dxin.p() + static_cast<std::uint64_t>(r0) * ch * 4, o = out + static_cast<std::uint64_t>(r0) * ch * 4;
+                    if (cp.ab)
+                        hip::launch(f, {static_cast<unsigned>(ch / 128), 1, 1}, {256, 1, 1}, 0, c.s, DevPtr{0}, DevPtr{0}, std::uint64_t{0}, DevPtr{0},
+                                    DevPtr{0}, DevPtr{0}, DevPtr{0}, DevPtr{0}, DevPtr{0}, 0, 4, 0, x, dconvw.p(), o, ch, 2 * nk, eps, sgs);
+                    else
+                        hip::launch(f, {static_cast<unsigned>(ch / 128), 1, 1}, {128, 1, 1}, 0, c.s, x, dconvw.p(), o, ch, 2 * nk, eps, sgs);
+                };
+                // snapshot path
+                Buf st_s(cst0), o_s(no * 4);
+                o_s.zero();
+                std::vector<Buf> sp;
+                for (int r = 0; r < rec; ++r) sp.emplace_back(sn * 4);
+                wk::GdnSegs sa;
+                sa.s[0].state = st_s.p();
+                sa.s[0].nrows = rec;
+                for (int r = 0; r < rec; ++r) sp[static_cast<std::size_t>(r)].zero(), sa.s[0].snap[r] = sp[static_cast<std::size_t>(r)].p();
+                go(cp.ship, sa, 0, o_s.p());
+                wk::GdnSegs sb;
+                sb.s[0].state = sp[static_cast<std::size_t>(k - 1)].p();
+                sb.s[0].nrows = n2;
+                c.sync();
+                const std::vector<float> want_k = sp[static_cast<std::size_t>(k - 1)].down<float>(sn);  // the state after the k kept rows
+                go(cp.ship, sb, rec, o_s.p());  // in place: sp[k - 1] becomes the state after verify 2
+                // replay path
+                Buf st_r(cst0), o_r(no * 4), pd(static_cast<std::size_t>(16) * ch * 4);
+                o_r.zero(), pd.zero();
+                wk::GdnSegs ra;
+                ra.s[0].state = st_r.p();
+                ra.s[0].nrows = rec;
+                ra.s[0].pend = pd.p();
+                go(cp.rep, ra, 0, o_r.p());
+                c.sync();
+                const std::vector<float> st_mid = st_r.down<float>(sn);
+                ra.s[0].nrows = n2;
+                ra.s[0].npend = k;
+                go(cp.rep, ra, rec, o_r.p());
+                c.sync();
+                // a replay verify writes the state after its kept rows only (its own rows go to pend): == snapshot k - 1
+                const std::vector<float> st_v2 = st_r.down<float>(sn);
+                // commitSeq form: apply verify 2's n2 recorded rows -> == the snapshot path's state after verify 2
+                ra.s[0].nrows = 0;
+                ra.s[0].npend = n2;
+                go(cp.rep, ra, rec, o_r.p());
+                c.sync();
+                launches += 5;
+                c.rep.add(cmpExact(cp.name + " replay: recording verify leaves the state" + tag, st_mid, cst0, Kind::invariant));
+                c.rep.add(cmpExact(cp.name + " replay == snapshot: out" + tag, o_r.down<float>(no), o_s.down<float>(no), Kind::invariant));
+                c.rep.add(cmpExact(cp.name + " replay == snapshot: state after the kept rows" + tag, st_v2, want_k, Kind::invariant));
+                c.rep.add(cmpExact(cp.name + " replay == snapshot: state after committing verify 2" + tag, st_r.down<float>(sn),
+                                   sp[static_cast<std::size_t>(k - 1)].down<float>(sn), Kind::invariant));
+            }
+            // ---- delta rule + gated norm + q8; state nv * 128 * 128
+            {
+                const std::size_t sn = static_cast<std::size_t>(nv) * kDk * kDv, no = static_cast<std::size_t>(tot) * d_inner;
+                auto go = [&](hip::Function f, const wk::GdnSegs& sgs, int r0, Buf& y, Buf& q, Buf& d) {
+                    const std::uint64_t r = static_cast<std::uint64_t>(r0);
+                    hip::launch(f, {static_cast<unsigned>(nv), 1, 1}, {512, 1, 1}, 0, c.s, dq.p() + r * ch * 4, dg.p() + r * nv * 4, db.p() + r * nv * 4,
+                                dz.p() + r * d_inner * 4, dwn.p(), y.p() + r * d_inner * 4, q.p() + r * d_inner, d.p() + r * (d_inner / 32) * 4, nk, scale,
+                                eps, nv, ch, sgs);
+                };
+                Buf st_s(st0), y_s(no * 4), q_s(no), d_s(no / 32 * 4);
+                y_s.zero(), q_s.zero(), d_s.zero();
+                std::vector<Buf> sp;
+                for (int r = 0; r < rec; ++r) sp.emplace_back(sn * 4);
+                wk::GdnSegs sa;
+                sa.s[0].state = st_s.p();
+                sa.s[0].nrows = rec;
+                for (int r = 0; r < rec; ++r) sp[static_cast<std::size_t>(r)].zero(), sa.s[0].snap[r] = sp[static_cast<std::size_t>(r)].p();
+                go(c.k.gdn_step_norm, sa, 0, y_s, q_s, d_s);
+                wk::GdnSegs sb;
+                sb.s[0].state = sp[static_cast<std::size_t>(k - 1)].p();
+                sb.s[0].nrows = n2;
+                c.sync();
+                const std::vector<float> want_k = sp[static_cast<std::size_t>(k - 1)].down<float>(sn);  // the state after the k kept rows
+                go(c.k.gdn_step_norm, sb, rec, y_s, q_s, d_s);  // in place: sp[k - 1] becomes the state after verify 2
+                Buf st_r(st0), y_r(no * 4), q_r(no), d_r(no / 32 * 4), pd(static_cast<std::size_t>(16) * nv * pw * 4);
+                y_r.zero(), q_r.zero(), d_r.zero(), pd.zero();
+                wk::GdnSegs ra;
+                ra.s[0].state = st_r.p();
+                ra.s[0].nrows = rec;
+                ra.s[0].pend = pd.p();
+                go(rf.step, ra, 0, y_r, q_r, d_r);
+                c.sync();
+                const std::vector<float> st_mid = st_r.down<float>(sn);
+                ra.s[0].nrows = n2;
+                ra.s[0].npend = k;
+                go(rf.step, ra, rec, y_r, q_r, d_r);
+                c.sync();
+                const std::vector<float> st_v2 = st_r.down<float>(sn);
+                const std::vector<float> y_v2 = y_r.down<float>(no);
+                const std::vector<std::int8_t> q_v2 = q_r.down<std::int8_t>(no);
+                const std::vector<float> d_v2 = d_r.down<float>(no / 32);
+                // commitSeq form (nrows 0: writes no output row)
+                ra.s[0].nrows = 0;
+                ra.s[0].npend = n2;
+                go(rf.step, ra, rec, y_r, q_r, d_r);
+                c.sync();
+                launches += 5;
+                const std::string kn = "gdn_step_norm" + rf.sfx;
+                c.rep.add(cmpExact(kn + " replay: recording verify leaves the state" + tag, st_mid, st0, Kind::invariant));
+                c.rep.add(cmpExact(kn + " replay == snapshot: out" + tag, y_v2, y_s.down<float>(no), Kind::invariant));
+                c.rep.add(cmpExact(kn + " replay == snapshot: xq" + tag, q_v2, q_s.down<std::int8_t>(no), Kind::invariant));
+                c.rep.add(cmpExact(kn + " replay == snapshot: xd" + tag, d_v2, d_s.down<float>(no / 32), Kind::invariant));
+                c.rep.add(cmpExact(kn + " replay == snapshot: state after the kept rows" + tag, st_v2, want_k, Kind::invariant));
+                c.rep.add(cmpExact(kn + " replay == snapshot: state after committing verify 2" + tag, st_r.down<float>(sn),
+                                   sp[static_cast<std::size_t>(k - 1)].down<float>(sn), Kind::invariant));
+            }
+        }
+    }
+    c.rep.add(branchHits("gdn replay == snapshot launches run " + std::to_string(launches), launches, launches > 0));
+}
 
 void testE1Inputs(Ctx& c) {
     testSetRowsDp(c);

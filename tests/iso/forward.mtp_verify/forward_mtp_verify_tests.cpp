@@ -120,6 +120,24 @@ void testCommitSeq() {
     c->commitSeq(1);
     ISO_CHECK(fake::recordedLaunches().empty());  // nothing pending: no launch
     fake::recordLaunches(false);
+    // v0252-gdnrep: a gfx1151 object (no replay in the shipping entries, the replay twins present) commits with the twins
+    c->k.caps.gdn_replay_twins = true;
+    c->k.gdn_conv_l2_rep = fn(0x12);
+    c->k.gdn_step_norm_rep = fn(0x22);
+    c->seqs[1].npend = 2;
+    fake::recordLaunches(true);
+    c->commitSeq(1);
+    const auto lt = fake::recordedLaunches();
+    fake::recordLaunches(false);
+    ISO_CHECK(lt.size() == 2 && lt[0].f == fn(0x12) && lt[1].f == fn(0x22));
+    // the gfx1201 object (its shipping entries replay): the shipping kernels, as before
+    c->k.caps.gdn_replay = true;
+    c->seqs[1].npend = 2;
+    fake::recordLaunches(true);
+    c->commitSeq(1);
+    const auto lg = fake::recordedLaunches();
+    fake::recordLaunches(false);
+    ISO_CHECK(lg.size() == 2 && lg[0].f == fn(0x10) && lg[1].f == fn(0x20));
 }
 
 void testDraftHeadProblem() {
