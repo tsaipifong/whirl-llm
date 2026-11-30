@@ -103,6 +103,9 @@ inline bool gdnReplay() { return envFlag("GDN_REPLAY", true); }
 // v0252-gdnrep: WHIRL_GDN_REPLAY set and not "0" - the explicit request a code object with only the replay twins (gfx1151,
 // Caps::gdn_replay_twins) needs before it replays (its default stays snapshot mode; kernels::gdnReplayUsable).
 inline bool gdnReplayExplicit() { return envFlag("GDN_REPLAY", false); }
+// v0252-gdnrep round 2: the replay request of a code object with the twins - WHIRL_GDN_REPLAY set: not "0" = on, "0" = off (the
+// opt-out); unset = `def` (whirl-server: qwen35::gdnReplayDefault of the model class / mode / E1 setting)
+inline bool gdnReplayOptin(bool def) { return envFlag("GDN_REPLAY", def); }
 inline bool ngram(bool def) { return envFlag("NGRAM", def); }
 inline bool ngramForce(bool def) { return envFlag("NGRAM_FORCE", def); }
 // WHIRL_NGRAM_SLOPE: std::strtof of the text (both former readers); `def` when unset.

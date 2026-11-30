@@ -722,4 +722,10 @@ std::uint32_t e1DefaultFast(bool moe, hip::Arch arch) {
 std::uint32_t e1CtxMaxFast(hip::Arch arch) { return device::profile(arch).e1_ctx_max_fast; }
 std::uint32_t e1CtxMaxDense(hip::Arch arch) { return device::profile(arch).e1_ctx_max_dense; }  // v0252-swe1
 
+// v0252-gdnrep round 2 (policy.h)
+bool gdnReplayDefault(bool moe, bool fast, bool e1_set, hip::Arch arch) {
+    if (moe || !fast || e1_set) return false;
+    return device::profile(arch).gdn_replay_dense_fast && e1DefaultFast(false, arch) == 0;
+}
+
 }  // namespace whirl::qwen35
