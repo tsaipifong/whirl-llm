@@ -1439,12 +1439,32 @@ void benchFdq(Env& e) {
             std::vector<std::uint16_t> xh(x.size());
             for (std::size_t i = 0; i < x.size(); ++i) xh[i] = f2h(x[i]);
             Buf x16(xh), y(static_cast<std::size_t>(n) * nrows * 4);
+            // v0252-gemm8s3 round 3: --fdq-cond (only with --fdq-stride) = one cell per condition (kt_fdq_stride.h kConds);
+            // without it one unnamed base cell, exactly as before. Rotated X / Y copies only when a condition asks for them.
+            const std::vector<std::string> conds =
+                e.o.fdq_cond.empty() || e.o.fdq_stride.empty() ? std::vector<std::string>{""} : e.o.fdq_cond;
+            std::vector<Buf> xr, yr;
+            for (const std::string& cn : conds) {
+                const kt::fdqstride::Cond* cd = cn.empty() ? &kt::fdqstride::kConds[0] : kt::fdqstride::findCond(cn);
+                if (cd && cd->rot_x && xr.empty())
+                    for (int i = 0; i < kt::fdqstride::rotCopies(xh.size() * 2); ++i) xr.emplace_back(xh);
+                if (cd && cd->rot_y && yr.empty())
+                    for (int i = 0; i < kt::fdqstride::rotCopies(static_cast<std::size_t>(n) * nrows * 4); ++i) {
+                        yr.emplace_back(static_cast<std::size_t>(n) * nrows * 4);
+                        yr.back().zero();
+                    }
+            }
+            for (const std::string& cn : conds)
             for (const FqB& sb : slots) {
+                const kt::fdqstride::Cond* cd = cn.empty() ? &kt::fdqstride::kConds[0] : kt::fdqstride::findCond(cn);
+                if (!cd) continue;  // the parser refused unknown names
+                const int acc = cd->acc ? 1 : 0;
+                const bool rot_x = cd->rot_x, rot_y = cd->rot_y, pre = cd->pre;
                 const wk::GemmCfg g = sb.g;
                 const hip::Function fb = c.fnOpt(std::string("gemmfq_") + sb.name + "_mxfp4");
                 Cell k;
                 // the cell names the B slot too: the A row of each slot's cell is its own pair measurement
-                k.ci = e.info("fdq", a_name, fw.label + "." + shortName(fw.tensor) + ".n" + std::to_string(n) + "." + sb.name,
+                k.ci = e.info("fdq", a_name, fw.label + "." + shortName(fw.tensor) + ".n" + std::to_string(n) + "." + sb.name + (cn.empty() ? "" : ".c" + cn),
                               shapeStr(nrows, ncols));
                 k.ci.settings = e.settings(static_cast<std::uint64_t>(wc.n()) * m.data.size(), wc.n());
                 k.ci.flops = 2.0 * n * nrows * ncols;
@@ -1454,20 +1474,32 @@ void benchFdq(Env& e) {
                     k.ablation = true;
                     k.b_rule = kAblationRule;
                 }
+                if (cd != &kt::fdqstride::kConds[0]) k.ablation = true;  // condition cells: shipped kernel, timed only (y accumulates)
                 k.fa = ga;
-                k.call = [&c, &wc, &x16, &y, w16, dq, ac, groups, rb, ncols, nrows, n](hip::Function f, std::uint64_t r) {
+                auto launch_dq = [&c, &wc, w16, dq, groups, rb, ncols, nrows](std::uint64_t r) {
                     hip::launch(dq, {static_cast<unsigned>(std::min<std::uint64_t>((groups + 255) / 256, 65535)), 1, 1}, {256, 1, 1}, 0, c.s, wc.at(r),
                                 rb, w16->p(), ncols, nrows);
+                };
+                auto pair = [&c, &x16, &y, w16, ac, ncols, nrows, n, launch_dq](hip::Function f, std::uint64_t r) {
+                    launch_dq(r);
                     hip::launch(f, {cdiv(n, ac.bn), cdiv(nrows, ac.bm), 1}, {static_cast<unsigned>(ac.nth), 1, 1}, 0, c.s, w16->p(),
                                 static_cast<std::uint64_t>(ncols) * 2, x16.p(), y.p(), ncols, nrows, n, 0);
                 };
-                k.call_b = [&c, &wc, &x16, &y, fb, g, rb, ncols, nrows, n](std::uint64_t r) {
-                    hip::launch(fb, {cdiv(n, g.bn), cdiv(nrows, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, wc.at(r), rb, x16.p(), y.p(),
-                                ncols, nrows, n, 0);
+                // A: the shipped pair; for the pre condition the producer alone (T(GEMM after the producer) = T_B - T_A)
+                if (pre)
+                    k.call = [launch_dq](hip::Function, std::uint64_t r) { launch_dq(r); };
+                else
+                    k.call = pair;
+                k.call_b = [&c, &wc, &x16, &y, &xr, &yr, fb, g, rb, ncols, nrows, n, acc, rot_x, rot_y, pre, launch_dq](std::uint64_t r) {
+                    if (pre) launch_dq(r);
+                    const DevPtr xp = rot_x ? xr[static_cast<std::size_t>(r % xr.size())].p() : x16.p();
+                    const DevPtr yp = rot_y ? yr[static_cast<std::size_t>(r % yr.size())].p() : y.p();
+                    hip::launch(fb, {cdiv(n, g.bn), cdiv(nrows, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, wc.at(r), rb, xp, yp,
+                                ncols, nrows, n, acc);
                 };
-                k.run = [&c, &k, &y, n, nrows, cr, ct](hip::Function f) {
+                k.run = [&c, &y, n, nrows, cr, ct, pair](hip::Function f) {
                     y.fill(0xff);
-                    k.call(f, 0);
+                    pair(f, 0);
                     c.sync();
                     const auto all = y.down<float>(static_cast<std::size_t>(n) * nrows);
                     std::vector<float> got;

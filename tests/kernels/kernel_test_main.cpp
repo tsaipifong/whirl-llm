@@ -59,7 +59,9 @@ int usage() {
         "          fdq: in-object A/B (ABBA) of the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair vs gemmfq_<v>_mxfp4\n"
         "          [--fdq-n ROWS,...] (default 1024,1280,2048,4096) [--fdq-v c2,t2] (gfx1151 code object)\n"
         "          [--fdq-stride k6144,k6144w,k6400,k5120,ssm_out,attn_output,ffn_gate]: only these weight rows, in this order\n"
-        "          (kt_fdq_stride.h: the K 6144 activation / weight stride test; ssm_out / attn_output / ffn_gate need --mx)\n"
+        "          (kt_fdq_stride.h: the K 6144 activation / weight stride test; ssm_out / attn_output / ffn_gate / ffn_down need --mx)\n"
+        "          [--fdq-cond base,acc,accyc,xc,pre]: with --fdq-stride, one cell per row and condition (accumulate 1, cold Y / X,\n"
+        "          a DRAM-streaming producer before the launch); non-base cells are timed only\n"
         "          [--bench-nt 5,6]: ggemv widths, a subset of the gemvk table (--list-bench-nt prints it and exits 0)\n"
         "          [--bench-v 7]: ggemv: only these gemvk variants (1..9) next to the production kernel\n"
         "  --device  index, gfx arch, name substring, r9700 or 8060s (default: WHIRL_DEVICE, else the\n"
@@ -129,6 +131,12 @@ int main(int argc, char** argv) {
             } else if (a == "--fdq-stride") {  // v0252-gemm8s3: the K 6144 stride rows (kt_fdq_stride.h), in the order given
                 std::string err;
                 if (!kt::fdqstride::parse(next(), bo.fdq_stride, err)) {
+                    std::printf("whirl-kernel-test: %s\n", err.c_str());
+                    return usage();
+                }
+            } else if (a == "--fdq-cond") {  // v0252-gemm8s3 round 3: forward-like launch conditions (kt_fdq_stride.h kConds)
+                std::string err;
+                if (!kt::fdqstride::parseCond(next(), bo.fdq_cond, err)) {
                     std::printf("whirl-kernel-test: %s\n", err.c_str());
                     return usage();
                 }

@@ -224,6 +224,8 @@ struct BenchOpts {
     std::vector<std::string> fdq_v;
     // v0252-gemm8s3: --fdq-stride ROW,... = run only these kt_fdq_stride.h rows, in this order (K 6144 stride test)
     std::vector<std::string> fdq_stride;
+    // v0252-gemm8s3 round 3: --fdq-cond COND,... = forward-like launch conditions per --fdq-stride row (kt_fdq_stride.h kConds)
+    std::vector<std::string> fdq_cond;
     std::string tool_ver, code_hash, code_hash_b, gpu_arch, gpu_pci;
 };
 extern const char* const kBenchFamilies[17];  // v0252-8sdet: + moepc; v0252-8sq5: + dq4s; v0252-8sws: + ws4s; v0252-gemmlat: + moepgu, moepdhs
