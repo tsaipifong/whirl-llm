@@ -91,6 +91,7 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.attn_i4qk_profile = c.prof.attn_i4qk_fast;  // v0252-8sfp (tune.cpp numericsTarget)
     t.attn_i4pf_profile = c.prof.attn_i4_qlds_pf;  // v0252-8sattn3 (tune.cpp numericsTarget)
     t.attn_pfx_profile = c.prof.attn_pfx_f16r;  // v0252-attnlat (tune.cpp numericsTarget)
+    t.attn_sxn_profile = c.prof.attn_sx_nosel;  // v0252-attnsx (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -1575,17 +1576,23 @@ static void testAttnSxFlag() {
                 const nu::Plan d = pl(t, mode, {});
                 NCHECK(d.flags.attn_sx == want, "attn_sx default {} {} {}: {} (want {})", c.name, model, mode, d.flags.attn_sx, want);
                 on_cells += d.flags.attn_sx;
-                // "0": off, nothing else moves
+                // "0": off, nothing else moves - except attn_sxn, which rides on attn_sx (v0252-attnsx round 5: the gfx1151 row's
+                // attn_sx_nosel is on, numerics.cpp sets attn_sxn only where attn_sx is on; round 10 fix: this test still assumed the
+                // round-4 opt-in row, so attn_sx moved alone)
                 const nu::Plan z = pl(t, mode, {{"ATTN_SX", "0"}});
                 nu::Plan a = d;
                 a.flags.attn_sx = false;
-                NCHECK(!z.flags.attn_sx && a.bitsKey() == z.bitsKey() && nu::logLine(z) == nu::logLine(d) && z.overrides == d.overrides &&
+                a.flags.attn_sxn = false;
+                NCHECK(!z.flags.attn_sx && !z.flags.attn_sxn && a.bitsKey() == z.bitsKey() && nu::logLine(z) == nu::logLine(d) && z.overrides == d.overrides &&
                            z.lossy_override == d.lossy_override && z.ignored.empty(),
                        "attn_sx {} {} {}: WHIRL_ATTN_SX=0 turns only the attn_sx flag off", c.name, model, mode);
                 // "1": on wherever it may run (also for the dense model), nothing else moves; both arms differ in bitsKey there
                 {
                     const nu::Plan f = pl(t, mode, {{"ATTN_SX", "1"}});
                     a.flags.attn_sx = can;
+                    a.flags.attn_sxn = can && t.attn_sxn_profile;  // attn_sxn follows attn_sx where the row has it (round 5)
+                    NCHECK(f.flags.attn_sxn == (can && t.attn_sxn_profile), "attn_sx {} {} {}: WHIRL_ATTN_SX=1 -> attn_sxn {} (want {}: the row's default)",
+                           c.name, model, mode, f.flags.attn_sxn, can && t.attn_sxn_profile);
                     NCHECK(f.flags.attn_sx == can && a.bitsKey() == f.bitsKey() && nu::logLine(f) == nu::logLine(d) && f.overrides == d.overrides &&
                                f.lossy_override == d.lossy_override,
                            "attn_sx {} {} {}: WHIRL_ATTN_SX=1 forces only the attn_sx flag on where it may run ({}, want {})", c.name, model, mode,
@@ -1996,11 +2003,11 @@ static void testAttnI4qkFlag() {
 // the flag; "1" (any value but "0" / "") turns it on in every cell and moves nothing but this flag, with no ignored note; "0" /
 // "" keep it off; a profile row forced on turns it on everywhere, "0" still turns it off. Fails to build before the change (no
 // Flags::attn_pfx, EnvValues::attn_pfx, Target::attn_pfx_profile, device::Profile::attn_pfx_f16r).
-// v0252-attnsx (PLAN V1-148): WHIRL_ATTN_SXN / device::Profile::attn_sx_nosel. Both rows off; default off everywhere;
-// "0" / "" = the default plan (bitsKey, log line, overrides; a "" outside balance is noted once like every set value);
-// "1" / "x" turn it on exactly where attn_sx is on (balance, the plan's own attn_sx) and move only that flag; outside balance
-// one ignored note and nothing else; a profile row forced on -> on where attn_sx is, "0" still off. Fails to build before the
-// change (no Flags::attn_sxn, EnvValues::attn_sxn, Target::attn_sxn_profile, device::Profile::attn_sx_nosel).
+// v0252-attnsx (PLAN V1-148): WHIRL_ATTN_SXN / device::Profile::attn_sx_nosel. Round 5 (KEEP, out4\20261130-0327): the
+// gfx1151 row is ON, the gfx1201 row off. Default = on exactly where attn_sx is on (balance on the 8060S row: the MoE default,
+// and a dense model with WHIRL_ATTN_SX=1); "0" / "" = attn_sx<NP> (the old kernel) and move only this flag (a "" outside balance
+// is noted once like every set value); "1" / "x" = the default plan; outside balance one ignored note and nothing else; with the
+// row off (the plan before the flip) "1" turns it on where attn_sx is. Fails before the flip (the 8060S row off).
 static void testAttnSxnFlag() {
     auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
         nu::Request r = nu::parseMode(mode, "t");
@@ -2008,41 +2015,52 @@ static void testAttnSxnFlag() {
         for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
         return nu::plan(r, t);
     };
-    for (const CardFake& c : k_cards) NCHECK(!c.prof.attn_sx_nosel, "attn_sxn: device row {} is on (want opt-in: off on every card)", c.name);
-    std::size_t cells_sx = 0, on_env = 0;
+    for (const CardFake& c : k_cards)
+        NCHECK(c.prof.attn_sx_nosel == (std::string_view(c.name) == "8060s"), "attn_sxn: device row {} = {} (want on for the 8060S only)", c.name,
+               c.prof.attn_sx_nosel);
+    std::size_t cells_sx = 0, on_default = 0, on_env0 = 0;
     for (const char* mode : {"precise", "balance", "fast"})
         for (const CardFake& c : k_cards)
-            for (const char* model : {"swift", "moe"}) {
-                const nu::Target t = target(c, model, false);
-                const nu::Plan d = pl(t, mode, {});
-                const bool sx = d.flags.attn_sx;
-                const bool bal = std::string_view(mode) == "balance";
-                cells_sx += sx;
-                NCHECK(!d.flags.attn_sxn, "attn_sxn default {} {} {}: on (want off: opt-in)", c.name, model, mode);
-                for (const char* v : {"0", ""}) {
-                    const nu::Plan z = pl(t, mode, {{"ATTN_SXN", v}});
-                    const std::size_t notes = std::string_view(v) == "0" || bal ? 0 : 1;
-                    NCHECK(!z.flags.attn_sxn && z.bitsKey() == d.bitsKey() && nu::logLine(z) == nu::logLine(d) && z.overrides == d.overrides &&
-                               z.ignored.size() == notes,
-                           "attn_sxn {} {} {}: WHIRL_ATTN_SXN='{}' = the default plan", c.name, model, mode, v);
+            for (const char* model : {"swift", "moe"})
+                for (const bool force_sx : {false, true}) {  // WHIRL_ATTN_SX=1: the opt-in path for a dense model
+                    std::vector<std::pair<const char*, const char*>> base;
+                    if (force_sx) base.push_back({"ATTN_SX", "1"});
+                    const nu::Target t = target(c, model, false);
+                    nu::Target t0 = t;  // the row off = the plan before the flip
+                    t0.attn_sxn_profile = false;
+                    const nu::Plan d = pl(t, mode, base), d0 = pl(t0, mode, base);
+                    const bool sx = d.flags.attn_sx;
+                    const bool want = sx && c.prof.attn_sx_nosel;
+                    const bool bal = std::string_view(mode) == "balance";
+                    cells_sx += sx;
+                    on_default += d.flags.attn_sxn;
+                    NCHECK(d.flags.attn_sxn == want, "attn_sxn default {} {} {} sx={}: {} (want {})", c.name, model, mode, force_sx, d.flags.attn_sxn, want);
+                    NCHECK(!d0.flags.attn_sxn, "attn_sxn row-off {} {} {}: on", c.name, model, mode);
+                    nu::Plan da = d;
+                    da.flags.attn_sxn = false;
+                    NCHECK(da.bitsKey() == d0.bitsKey() && nu::logLine(d) == nu::logLine(d0) && d.overrides == d0.overrides && d.lossy_override == d0.lossy_override,
+                           "attn_sxn default {} {} {}: only the attn_sxn flag moves", c.name, model, mode);
+                    for (const char* v : {"0", ""}) {  // the opt-out: attn_sx<NP>
+                        auto vals = base;
+                        vals.push_back({"ATTN_SXN", v});
+                        const nu::Plan z = pl(t, mode, vals);
+                        const std::size_t notes = std::string_view(v) == "0" || bal ? 0 : 1;
+                        on_env0 += z.flags.attn_sxn;
+                        NCHECK(!z.flags.attn_sxn && z.bitsKey() == d0.bitsKey() && nu::logLine(z) == nu::logLine(d0) && z.ignored.size() == d0.ignored.size() + notes,
+                               "attn_sxn {} {} {}: WHIRL_ATTN_SXN='{}' = the old kernel's plan", c.name, model, mode, v);
+                        NCHECK((d.bitsKey() != z.bitsKey()) == want, "attn_sxn {} {} {}: default / ='{}' differ exactly where it runs", c.name, model, mode, v);
+                    }
+                    for (const char* v : {"1", "x"}) {  // explicit on = the default; with the row off: on where attn_sx is
+                        auto vals = base;
+                        vals.push_back({"ATTN_SXN", v});
+                        const nu::Plan o = pl(t, mode, vals), o0 = pl(t0, mode, vals);
+                        NCHECK(o.flags.attn_sxn == want && o.bitsKey() == d.bitsKey() && o.ignored.size() == d.ignored.size() + (bal ? 0u : 1u),
+                               "attn_sxn {} {} {}: WHIRL_ATTN_SXN='{}' = the default plan", c.name, model, mode, v);
+                        NCHECK(o0.flags.attn_sxn == sx, "attn_sxn row-off {} {} {}: WHIRL_ATTN_SXN='{}' -> {} (want {})", c.name, model, mode, v, o0.flags.attn_sxn, sx);
+                    }
                 }
-                for (const char* v : {"1", "x"}) {
-                    const nu::Plan o = pl(t, mode, {{"ATTN_SXN", v}});
-                    NCHECK(o.flags.attn_sxn == sx, "attn_sxn {} {} {}: WHIRL_ATTN_SXN='{}' -> {} (want {}: where attn_sx is on)", c.name, model, mode, v,
-                           o.flags.attn_sxn, sx);
-                    if (std::string_view(v) == "1") on_env += o.flags.attn_sxn;
-                    nu::Plan oa = o;
-                    oa.flags.attn_sxn = false;
-                    NCHECK(oa.bitsKey() == d.bitsKey() && o.overrides == d.overrides && o.lossy_override == d.lossy_override && o.ignored.size() == (bal ? 0u : 1u),
-                           "attn_sxn {} {} {}: WHIRL_ATTN_SXN='{}' moves only the attn_sxn flag", c.name, model, mode, v);
-                    NCHECK((o.bitsKey() != d.bitsKey()) == sx, "attn_sxn {} {} {}: the arms default / ='{}' differ exactly where it runs", c.name, model, mode, v);
-                }
-                nu::Target tp = t;
-                tp.attn_sxn_profile = true;
-                NCHECK(pl(tp, mode, {}).flags.attn_sxn == sx && !pl(tp, mode, {{"ATTN_SXN", "0"}}).flags.attn_sxn,
-                       "attn_sxn {} {} {}: profile row on -> on where attn_sx is, WHIRL_ATTN_SXN=0 -> off", c.name, model, mode);
-            }
-    NCHECK(cells_sx > 0 && on_env == cells_sx, "attn_sxn: WHIRL_ATTN_SXN=1 on in {} of the {} attn_sx cells", on_env, cells_sx);
+    NCHECK(cells_sx > 0 && on_default == cells_sx && on_env0 == 0, "attn_sxn: default on in {} of the {} attn_sx cells (opt-out on {})", on_default,
+           cells_sx, on_env0);
 }
 
 static void testAttnPfxFlag() {

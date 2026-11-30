@@ -2676,3 +2676,84 @@ void testAttnSxn() {
     const auto a = ops::chooseAttnPrefill(p, sx, kn2), b = ops::chooseAttnPrefill(p, sxn, kn2);
     CHECK(swapped(a, b) && b.steps.size() == 2 && nameOf(b.steps[0].f) == "attn_sxn8" && nameOf(b.steps[1].f) == "attn_sxn8" && b.steps[1].head0 == 8);
 }
+
+// v0252-attnsx round 10 (PLAN V1-148): the per-chunk KV-length gate of attn_sxn. A prefill chunk takes attn_sxn<NP> only when
+// attn_sxn_on AND its KV end (pos0 + n, the keys it attends to) <= attn_sxn_kv_max (device::Profile::attn_sxn_kv_max: 8060S
+// 40960, gfx1201 0 = never; ops default kAttnSxnKvAny = no limit, the plan before the gate). Above the cut, with the flag off
+// (WHIRL_ATTN_SXN=0 -> numerics flag attn_sxn off) or with kv_max 0: exactly the attn_sx<NP> plan. Fails to build before the
+// change (no AttnPrefillFlags::attn_sxn_kv_max / ops::attnSxnAt / kAttnSxnKvAny).
+void testAttnSxnGate() {
+    // (1) the rule
+    CHECK(ops::attnSxnAt(true, 40960, 40960) && ops::attnSxnAt(true, 1, 40960) && !ops::attnSxnAt(true, 40961, 40960));
+    CHECK(!ops::attnSxnAt(false, 1, 40960) && !ops::attnSxnAt(false, 1, ops::kAttnSxnKvAny));  // flag off: never
+    CHECK(!ops::attnSxnAt(true, 1, 0) && !ops::attnSxnAt(true, 4096, 0));                       // kv_max 0 (the gfx1201 row): never
+    CHECK(ops::attnSxnAt(true, 131328, ops::kAttnSxnKvAny) && ops::attnSxnAt(true, 0xffffffffull, ops::kAttnSxnKvAny));
+    CHECK(!ops::attnSxnAt(true, 0x100000000ull, ops::kAttnSxnKvAny));  // a 64-bit KV end past the u32 cap is not taken
+    CHECK(ops::AttnPrefillFlags{}.attn_sxn_kv_max == ops::kAttnSxnKvAny);
+    // (2) the plans at the chunk boundary (Ornith 16 / 2, 4096-row chunks, one dequantized range as the server's KG-3 path)
+    static const kn::KernelTable kt = [] {
+        kn::KernelTable k = attnTable(true, true, true, false);
+        k.attn_sx2 = tag("attn_sx2");
+        k.attn_sx4 = tag("attn_sx4");
+        k.attn_sx8 = tag("attn_sx8");
+        k.attn_sxn2 = tag("attn_sxn2");
+        k.attn_sxn4 = tag("attn_sxn4");
+        k.attn_sxn8 = tag("attn_sxn8");
+        return k;
+    }();
+    auto sxName = [](const ops::AttnPrefillPlan& pl) {
+        std::string r;
+        for (const auto& s : pl.steps)
+            if (const std::string n = nameOf(s.f); n.rfind("attn_sx", 0) == 0) r = n;
+        return r;
+    };
+    ops::AttnPrefillFlags gate, any, off;
+    gate.attn_sx_on = any.attn_sx_on = off.attn_sx_on = true;
+    gate.attn_sxn_on = any.attn_sxn_on = true;
+    gate.attn_sxn_kv_max = 40960;
+    for (const bool q8 : {false, true}) {
+        ops::AttnPrefillProblem p;
+        p.head_dim = 256;
+        p.n_head = 16;
+        p.n_head_kv = 2;
+        p.scale = 1.0f / 16.0f;
+        p.n = 4096;
+        if (q8) {
+            p.kv_q8 = true;
+            p.dq_rows = 139264;
+            p.dq_ptab = true;
+            p.dq_st_ml = true;
+        }
+        struct Cell {
+            std::uint32_t pos0;
+            const char* gated;
+        };
+        // KV end 4096 .. 40960 -> attn_sxn8; 45056 and deeper -> attn_sx8
+        for (const Cell c : {Cell{0, "attn_sxn8"}, Cell{32768, "attn_sxn8"}, Cell{36864, "attn_sxn8"}, Cell{40960, "attn_sx8"}, Cell{65536, "attn_sx8"},
+                             Cell{126976, "attn_sx8"}}) {
+            p.pos0 = c.pos0;
+            const auto g = ops::chooseAttnPrefill(p, gate, kt), a = ops::chooseAttnPrefill(p, any, kt), o = ops::chooseAttnPrefill(p, off, kt);
+            CHECK(sxName(g) == c.gated);
+            CHECK(sxName(a) == "attn_sxn8" && sxName(o) == "attn_sx8");
+            // same steps as the plan of the chosen kernel: the gate swaps the kernel only, nothing else
+            const auto& ref = std::string(c.gated) == "attn_sxn8" ? a : o;
+            bool same = g.steps.size() == ref.steps.size();
+            for (std::size_t i = 0; same && i < g.steps.size(); ++i)
+                same = g.steps[i].f == ref.steps[i].f && g.steps[i].grid.x == ref.steps[i].grid.x && g.steps[i].grid.y == ref.steps[i].grid.y &&
+                       g.steps[i].head0 == ref.steps[i].head0 && g.steps[i].r0 == ref.steps[i].r0 && g.steps[i].r1 == ref.steps[i].r1;
+            CHECK(same);
+        }
+        // a short last chunk: pos0 40000, n 960 -> KV end 40960 = the cut -> attn_sxn8; n 961 -> attn_sx8
+        p.pos0 = 40000;
+        p.n = 960;
+        CHECK(sxName(ops::chooseAttnPrefill(p, gate, kt)) == "attn_sxn8");
+        p.n = 961;
+        CHECK(sxName(ops::chooseAttnPrefill(p, gate, kt)) == "attn_sx8");
+        // kv_max 0 (the gfx1201 row): never attn_sxn, even with the flag on
+        ops::AttnPrefillFlags z = gate;
+        z.attn_sxn_kv_max = 0;
+        p.pos0 = 0;
+        p.n = 4096;
+        CHECK(sxName(ops::chooseAttnPrefill(p, z, kt)) == "attn_sx8");
+    }
+}
