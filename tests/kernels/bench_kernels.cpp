@@ -1459,7 +1459,7 @@ void benchFdq(Env& e) {
                 const kt::fdqstride::Cond* cd = cn.empty() ? &kt::fdqstride::kConds[0] : kt::fdqstride::findCond(cn);
                 if (!cd) continue;  // the parser refused unknown names
                 const int acc = cd->acc ? 1 : 0;
-                const bool rot_x = cd->rot_x, rot_y = cd->rot_y, pre = cd->pre;
+                const bool rot_x = cd->rot_x, rot_y = cd->rot_y;
                 const wk::GemmCfg g = sb.g;
                 const hip::Function fb = c.fnOpt(std::string("gemmfq_") + sb.name + "_mxfp4");
                 Cell k;
@@ -1486,12 +1486,43 @@ void benchFdq(Env& e) {
                                 static_cast<std::uint64_t>(ncols) * 2, x16.p(), y.p(), ncols, nrows, n, 0);
                 };
                 // A: the shipped pair; for the pre condition the producer alone (T(GEMM after the producer) = T_B - T_A)
-                if (pre)
-                    k.call = [launch_dq](hip::Function, std::uint64_t r) { launch_dq(r); };
+                // round 4: the producer variants and the clock probe come from the --ab object (scratch kt_pre.hip, measurement only)
+                const kt::fdqstride::PreKind pk = cd->pre_kind;
+                const bool clk = cd->clk;
+                const hip::Function fprd = e.have_b ? e.xmod.getFunctionOpt("ktpre_read") : nullptr;
+                const hip::Function fpwr = e.have_b ? e.xmod.getFunctionOpt("ktpre_write") : nullptr;
+                const hip::Function fclk = e.have_b ? e.xmod.getFunctionOpt("probe_clock") : nullptr;
+                const bool need_rd = pk == kt::fdqstride::PreKind::read;
+                const bool need_wr = pk == kt::fdqstride::PreKind::write || pk == kt::fdqstride::PreKind::write_small;
+                if ((need_rd && !fprd) || (need_wr && !fpwr) || (clk && !fclk)) {
+                    Result r;
+                    r.name = "bench fdq --fdq-cond " + cn + ": ktpre_read / ktpre_write / probe_clock not in the --ab object (scratch kt_pre.hip)";
+                    r.pass = false;
+                    c.rep.add(r);
+                    std::printf("   fdq: %s (FAIL)\n", r.name.c_str());
+                    continue;
+                }
+                const std::uint64_t s16 = static_cast<std::uint64_t>(nrows) * ncols * 2 / 16;  // S = the dequant's w16 bytes
+                // the write window as a mask (kt_pre.hip): all ones = a plain stream of S; prews = the 2 MiB window (2^17 x 16 B)
+                const std::uint64_t mask16 = pk == kt::fdqstride::PreKind::write_small ? kt::fdqstride::kWriteSmallBytes / 16 - 1 : ~std::uint64_t(0);
+                auto sink = std::make_shared<Buf>(std::size_t(4096));
+                auto ring = std::make_shared<Buf>(std::size_t(1024) * 24);
+                ring->zero();
+                auto launch_pre = [&c, w16, sink, ring, fprd, fpwr, fclk, pk, clk, s16, mask16, launch_dq](std::uint64_t r) {
+                    using PK = kt::fdqstride::PreKind;
+                    if (pk == PK::dq) launch_dq(r);
+                    if (pk == PK::read) hip::launch(fprd, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, sink->p());
+                    if (pk == PK::write || pk == PK::write_small)
+                        hip::launch(fpwr, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, mask16, 0x3c003c00u);
+                    if (clk) hip::launch(fclk, {1, 1, 1}, {32, 1, 1}, 0, c.s, ring->p() + (r % 1024) * 24, 5000);
+                };
+                const bool pre_any = kt::fdqstride::aIsProducer(*cd);
+                if (pre_any)
+                    k.call = [launch_pre](hip::Function, std::uint64_t r) { launch_pre(r); };
                 else
                     k.call = pair;
-                k.call_b = [&c, &wc, &x16, &y, &xr, &yr, fb, g, rb, ncols, nrows, n, acc, rot_x, rot_y, pre, launch_dq](std::uint64_t r) {
-                    if (pre) launch_dq(r);
+                k.call_b = [&c, &wc, &x16, &y, &xr, &yr, fb, g, rb, ncols, nrows, n, acc, rot_x, rot_y, pre_any, launch_pre](std::uint64_t r) {
+                    if (pre_any) launch_pre(r);
                     const DevPtr xp = rot_x ? xr[static_cast<std::size_t>(r % xr.size())].p() : x16.p();
                     const DevPtr yp = rot_y ? yr[static_cast<std::size_t>(r % yr.size())].p() : y.p();
                     hip::launch(fb, {cdiv(n, g.bn), cdiv(nrows, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, wc.at(r), rb, xp, yp,
@@ -1537,6 +1568,17 @@ void benchFdq(Env& e) {
                     return {cnt, bad};
                 };
                 runCell(e, k);
+                if (clk) {  // round 4: the probe's shader MHz over every launch of the cell (A and B both ran it)
+                    c.sync();
+                    const std::vector<std::uint64_t> rv = ring->down<std::uint64_t>(std::size_t(1024) * 3);
+                    std::vector<double> mhz;
+                    for (std::size_t i = 0; i < 1024; ++i)
+                        if (rv[i * 3 + 1] > 0) mhz.push_back(static_cast<double>(rv[i * 3]) / static_cast<double>(rv[i * 3 + 1]) * 100.0);
+                    std::sort(mhz.begin(), mhz.end());
+                    const auto q = [&mhz](double p) { return mhz.empty() ? 0.0 : mhz[static_cast<std::size_t>(p * (mhz.size() - 1))]; };
+                    std::printf("   fdqclock %s mhz_med %.1f p10 %.1f p90 %.1f n %zu (slots of the last 1024 launches)\n", k.ci.cell.c_str(), q(0.5),
+                                q(0.1), q(0.9), mhz.size());
+                }
             }
         }
     }
