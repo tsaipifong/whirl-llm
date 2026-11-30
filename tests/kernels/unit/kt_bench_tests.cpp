@@ -6,6 +6,7 @@
 // `db_record.py jsonl FILE --dry-run`). Exit 0 = all pass.
 
 #include "../kt_bench.h"
+#include "../kt_fdq_stride.h"  // v0252-gemm8s3: the K 6144 stride rows of bench fdq
 #include "../kt_dq4s.h"  // v0252-8sq5: the dq4s split-count bench table
 #include "../kt_ws4s.h"  // v0252-8sws: the ws4s split-count bench table
 #include "../../../kernels/gfx1151/attn_ws4_index.h"  // ws4::block_range / block_range_ns (host-includable)
@@ -908,6 +909,66 @@ static void test_moep_kt_only_entries() {
 #endif
 }
 
+// v0252-gemm8s3 round 2 (PLAN V1-53): the K 6144 stride rows of bench fdq (kt_fdq_stride.h) exist with their shapes and strides,
+// the option parser takes them in order, and benchFdq / kernel_test_main wire --fdq-stride to the table
+static void test_fdq_stride_rows() {
+    namespace fs = kt::fdqstride;
+    struct Want {
+        const char* name;
+        bool synth;
+        int n, k, rb;
+        long long xs;
+    };
+    const Want want[] = {{"k6144", true, 5120, 6144, 3264, 12288}, {"k6144w", true, 5120, 6144, 3400, 12288},
+                         {"k6400", true, 5120, 6400, 3400, 12800}, {"k5120", true, 5120, 5120, 2720, 10240},
+                         {"ssm_out", false, 5120, 6144, 3264, 12288}, {"attn_output", false, 5120, 6144, 3264, 12288},
+                         {"ffn_gate", false, 17408, 5120, 2720, 10240}};
+    check("fdq stride: 7 rows", std::size(fs::kRows) == std::size(want), std::to_string(std::size(fs::kRows)));
+    for (const Want& w : want) {
+        const fs::Row* r = fs::find(w.name);
+        const bool ok = r && (r->tensor == nullptr) == w.synth && r->nrows == w.n && r->ncols == w.k && r->w_row_bytes == w.rb &&
+                        fs::actStrideBytes(*r) == w.xs && r->w_row_bytes >= r->ncols / 256 * 136 && r->ncols % 256 == 0;
+        check(std::string("fdq stride row ") + w.name + ": " + std::to_string(w.n) + " x " + std::to_string(w.k) + ", W row " +
+                  std::to_string(w.rb) + " B, X row " + std::to_string(w.xs) + " B",
+              ok);
+    }
+    const fs::Row *a = fs::find("k6144"), *b = fs::find("k6144w"), *c = fs::find("k6400");
+    check("fdq stride: k6144 X stride is a multiple of 4096, k6400's is not; k6144w = k6144's X stride with k6400's W stride",
+          a && b && c && fs::actStrideBytes(*a) % 4096 == 0 && fs::actStrideBytes(*c) % 4096 != 0 &&
+              fs::actStrideBytes(*b) == fs::actStrideBytes(*a) && b->w_row_bytes == c->w_row_bytes && fs::kBlocks(*a) == 96 && fs::kBlocks(*c) == 100);
+    check("fdq stride: real tensors are Swift blk.0.ssm_out / blk.3.attn_output / blk.0.ffn_gate",
+          fs::find("ssm_out") && std::strcmp(fs::find("ssm_out")->tensor, "blk.0.ssm_out.weight") == 0 && fs::find("attn_output") &&
+              std::strcmp(fs::find("attn_output")->tensor, "blk.3.attn_output.weight") == 0 && fs::find("ffn_gate") &&
+              std::strcmp(fs::find("ffn_gate")->tensor, "blk.0.ffn_gate.weight") == 0);
+    std::vector<std::string> v;
+    std::string err;
+    check("fdq stride parse: order kept", fs::parse("k6400,k6144,ssm_out", v, err) && v == std::vector<std::string>{"k6400", "k6144", "ssm_out"}, err);
+    check("fdq stride parse: unknown row refused", !fs::parse("k6144,k9999", v, err) && err.find("k9999") != std::string::npos, err);
+    check("fdq stride parse: repeated row refused", !fs::parse("k6144,k6144", v, err) && err.find("twice") != std::string::npos, err);
+    check("fdq stride parse: empty list refused", !fs::parse(",", v, err));
+    const std::vector<std::uint8_t> src = {1, 2, 3, 4, 5, 6};
+    check("fdq stride padRows: 2 rows of 3 B into 5 B rows, tails zero",
+          fs::padRows(src, 2, 3, 5) == std::vector<std::uint8_t>{1, 2, 3, 0, 0, 4, 5, 6, 0, 0});
+#ifdef WHIRL_KT_SRC_DIR
+    auto slurp = [](const std::string& rel) {
+        std::ifstream in(std::string(WHIRL_KT_SRC_DIR) + rel, std::ios::binary);
+        std::stringstream s;
+        s << in.rdbuf();
+        return s.str();
+    };
+    const std::string bk = slurp("/tests/kernels/bench_kernels.cpp"), km = slurp("/tests/kernels/kernel_test_main.cpp"),
+                      bh = slurp("/tests/kernels/kt_bench.h");
+    check("kt_bench.h: BenchOpts has fdq_stride", bh.find("std::vector<std::string> fdq_stride;") != std::string::npos);
+    check("kernel_test_main.cpp: --fdq-stride parsed by kt::fdqstride::parse",
+          km.find("\"--fdq-stride\"") != std::string::npos && km.find("kt::fdqstride::parse(") != std::string::npos);
+    check("bench_kernels.cpp: benchFdq builds its weights from kt::fdqstride::kRows when --fdq-stride is given",
+          bk.find("e.o.fdq_stride") != std::string::npos && bk.find("fdqstride::find(") != std::string::npos &&
+              bk.find("fdqstride::padRows(") != std::string::npos);
+#else
+    check("fdq stride wiring (WHIRL_KT_SRC_DIR not set: not checked)", false);
+#endif
+}
+
 // v0252-gemmlat round 10: the real-routing loader of the expert-GEMM benches (layer-major [L][n][K] int32, WHIRL_DUMP_MOE)
 static void test_moe_route_file() {
     const int n = 3, K = 2, L = 2, R = 8;
@@ -1477,6 +1538,7 @@ int main(int argc, char** argv) {
         test_ablation_rows();
         test_fq_kt_only_entries();
         test_moep_kt_only_entries();
+        test_fdq_stride_rows();
         test_moe_route_file();
         test_jsonl_file(emit);
         test_dq4s_mirror_is_ops_rule();
