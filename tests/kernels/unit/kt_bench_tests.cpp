@@ -930,8 +930,15 @@ static void test_fdq_stride_rows() {
     {
         std::vector<std::string> cv;
         std::string ce;
-        check("fdq cond: 10 conditions base acc accyc xc pre prerd prewr prews accclk preclk",
-              std::size(fs::kConds) == 10 && fs::findCond("base") && fs::findCond("acc") && fs::findCond("accyc") && fs::findCond("xc") &&
+        // round 5: prewrnt = prewr with non-temporal stores; prex / prexnt = write the GEMM's own input X (n x K x 2 B, the forward's
+        // pattern: gated_norm_x16 / f32_to_f16 write what ssm_out / attn_out read) with normal / non-temporal stores
+        const fs::Cond *wn = fs::findCond("prewrnt"), *px = fs::findCond("prex"), *pxn = fs::findCond("prexnt");
+        check("fdq cond round 5: prewrnt write_nt, prex fill_x, prexnt fill_x_nt; accumulate 1; A = the producer",
+              std::size(fs::kConds) == 13 && wn && px && pxn && wn->pre_kind == fs::PreKind::write_nt && px->pre_kind == fs::PreKind::fill_x &&
+                  pxn->pre_kind == fs::PreKind::fill_x_nt && wn->acc && px->acc && pxn->acc && fs::aIsProducer(*wn) && fs::aIsProducer(*px) &&
+                  fs::aIsProducer(*pxn) && !wn->clk && !px->clk && !pxn->clk);
+        check("fdq cond: the round-4 conditions base acc accyc xc pre prerd prewr prews accclk preclk",
+              std::size(fs::kConds) >= 10 &&fs::findCond("base") && fs::findCond("acc") && fs::findCond("accyc") && fs::findCond("xc") &&
                   fs::findCond("pre") && fs::findCond("prerd") && fs::findCond("prewr") && fs::findCond("prews") && fs::findCond("accclk") &&
                   fs::findCond("preclk"));
         // round 4: the producer variants differ in ONE property each (all accumulate 1, the A side = the producer alone):
@@ -1003,6 +1010,9 @@ static void test_fdq_stride_rows() {
     check("bench_kernels.cpp: benchFdq takes the round-4 producers and the clock probe from the --ab object and prints fdqclock lines",
           bk.find("\"ktpre_read\"") != std::string::npos && bk.find("\"ktpre_write\"") != std::string::npos &&
               bk.find("\"probe_clock\"") != std::string::npos && bk.find("fdqclock ") != std::string::npos);
+    check("bench_kernels.cpp: round 5 producers ktpre_write_nt / ktpre_fill / ktpre_fill_nt from the --ab object, prex writes x16",
+          bk.find("\"ktpre_write_nt\"") != std::string::npos && bk.find("\"ktpre_fill\"") != std::string::npos &&
+              bk.find("\"ktpre_fill_nt\"") != std::string::npos && bk.find("x16.p(), x16n16") != std::string::npos);
     check("bench_kernels.cpp: benchFdq builds its weights from kt::fdqstride::kRows when --fdq-stride is given",
           bk.find("e.o.fdq_stride") != std::string::npos && bk.find("fdqstride::find(") != std::string::npos &&
               bk.find("fdqstride::padRows(") != std::string::npos);

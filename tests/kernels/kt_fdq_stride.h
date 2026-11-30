@@ -68,7 +68,10 @@ inline constexpr Row kRows[] = {
 //   accclk  acc with the shader-clock probe (one wave, ~50 us) right before the GEMM; A = the probe alone
 //   preclk  pre with the probe between the dequant and the GEMM; A = dequant + probe. The probe's MHz are printed as
 //           "fdqclock <cell> ..." lines after the cell.
-enum class PreKind { none, dq, read, write, write_small };
+// Round 5: prewrnt = prewr with non-temporal stores (ktpre_write_nt; gfx1151: global_store_b128 ... glc slc dlc);
+//   prex / prexnt = write the GEMM's OWN input X (n x K x 2 B, f16 1.0 everywhere) with normal / non-temporal stores
+//   (ktpre_fill / ktpre_fill_nt) - the forward's pattern (gated_norm_x16 / f32_to_f16 write what ssm_out / attn_out read).
+enum class PreKind { none, dq, read, write, write_small, write_nt, fill_x, fill_x_nt };
 struct Cond {
     const char* name;
     bool acc, rot_y, rot_x, pre;
@@ -85,7 +88,10 @@ inline constexpr Cond kConds[] = {{"base", false, false, false, false, PreKind::
                                   {"prewr", true, false, false, true, PreKind::write, false},
                                   {"prews", true, false, false, true, PreKind::write_small, false},
                                   {"accclk", true, false, false, false, PreKind::none, true},
-                                  {"preclk", true, false, false, true, PreKind::dq, true}};
+                                  {"preclk", true, false, false, true, PreKind::dq, true},
+                                  {"prewrnt", true, false, false, true, PreKind::write_nt, false},
+                                  {"prex", true, false, false, true, PreKind::fill_x, false},
+                                  {"prexnt", true, false, false, true, PreKind::fill_x_nt, false}};
 // the cell's A side is the producer (and / or the probe) alone, so T(GEMM) = T_B - T_A
 inline bool aIsProducer(const Cond& c) { return c.pre_kind != PreKind::none || c.clk; }
 inline const Cond* findCond(const std::string& name) {
@@ -106,7 +112,7 @@ inline bool parseCond(const std::string& csv, std::vector<std::string>& out, std
     while (std::getline(ss, f, ',')) {
         if (f.empty()) continue;
         if (!findCond(f)) {
-            err = "--fdq-cond: unknown condition '" + f + "' (conditions: base acc accyc xc pre prerd prewr prews accclk preclk)";
+            err = "--fdq-cond: unknown condition '" + f + "' (conditions: base acc accyc xc pre prerd prewr prews accclk preclk prewrnt prex prexnt)";
             return false;
         }
         for (const std::string& o : out)
