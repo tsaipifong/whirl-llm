@@ -523,6 +523,7 @@ static void testFingerprintCoversBitsKey() {
         t.fast_kv_q8h = s8060;
         t.strix_profile = t.k_gdn_sx = s8060;
         t.attn_sx_profile = s8060;  // v0252-strixc2 (device::Profile::attn_sx_balance)
+        t.attn_sx_dense_profile = s8060;  // v0252-swattn (device::Profile::attn_sx_dense: the gfx1151 row on, gfx1201 off)
         t.attn_i4qk_profile = s8060;  // v0252-8sfp (device::Profile::attn_i4qk_fast)
         t.attn_i4pf_profile = s8060;  // v0252-8sattn3 (device::Profile::attn_i4_qlds_pf: the gfx1151 row on, gfx1201 off)
         t.attn_sxn_profile = s8060;  // v0252-attnsx round 5 (device::Profile::attn_sx_nosel: the gfx1151 row on, gfx1201 off)

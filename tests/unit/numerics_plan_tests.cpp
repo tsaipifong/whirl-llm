@@ -88,6 +88,7 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.k_moe_skip = true;
     t.moeskip_default = t.gfx1151 ? nu::moeskip_fast_default_8060s : nu::moeskip_fast_default_r9700;
     t.attn_sx_profile = c.prof.attn_sx_balance;  // v0252-strixc2 (tune.cpp numericsTarget)
+    t.attn_sx_dense_profile = c.prof.attn_sx_dense;  // v0252-swattn (tune.cpp numericsTarget)
     t.attn_i4qk_profile = c.prof.attn_i4qk_fast;  // v0252-8sfp (tune.cpp numericsTarget)
     t.attn_i4pf_profile = c.prof.attn_i4_qlds_pf;  // v0252-8sattn3 (tune.cpp numericsTarget)
     t.attn_pfx_profile = c.prof.attn_pfx_f16r;  // v0252-attnlat (tune.cpp numericsTarget)
@@ -1562,8 +1563,8 @@ static void testAttnSxFlag() {
         for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
         return nu::plan(r, t);
     };
-    // v0252-b5 round 3, item (h): the DEFAULT is the MoE class only (Ornith screen KEEP: +1.60 % +-0.63 / +1.37 % +-1.25; Swift's
-    // screen is still OPEN, +1.16 % +-2.02, so a dense model stays on the old kernel by default). WHIRL_ATTN_SX=0 forces the old
+    // v0252-b5 round 3, item (h): the DEFAULT was the MoE class only; v0252-swattn (PLAN V1-148): the dense model too where the
+    // row says so (device::Profile::attn_sx_dense: the 8060S; Swift screen swattn-sx KEEP pp98304 +0.53 % +-0.38). WHIRL_ATTN_SX=0 forces the old
     // kernel, =1 forces attn_sx on wherever it may run (8060S balance with the item h16 and MXFP4 tensors: Swift too - the
     // arm of the next Swift screen on this exe); any other value keeps the default. 12 cells: 3 modes x 2 cards x 2 models.
     std::size_t on_cells = 0, forced_cells = 0;
@@ -1572,7 +1573,7 @@ static void testAttnSxFlag() {
             for (const char* model : {"swift", "moe"}) {
                 const nu::Target t = target(c, model, false);
                 const bool can = std::string_view(mode) == "balance" && c.prof.attn_sx_balance;  // where the kernel may run at all
-                const bool want = can && std::string_view(model) == "moe";
+                const bool want = can && (std::string_view(model) == "moe" || c.prof.attn_sx_dense);
                 const nu::Plan d = pl(t, mode, {});
                 NCHECK(d.flags.attn_sx == want, "attn_sx default {} {} {}: {} (want {})", c.name, model, mode, d.flags.attn_sx, want);
                 on_cells += d.flags.attn_sx;
@@ -1613,7 +1614,8 @@ static void testAttnSxFlag() {
                            c.name, model, mode, v, notes, want_notes);
                 }
             }
-    NCHECK(on_cells == 1, "attn_sx: on by default in exactly 1 cell (8060S balance, the MoE model), got {}", on_cells);
+    // v0252-swattn: 2 cells since the dense default (8060S balance, both models)
+    NCHECK(on_cells == 2, "attn_sx: on by default in exactly 2 cells (8060S balance, both models), got {}", on_cells);
     NCHECK(forced_cells == 2, "attn_sx: WHIRL_ATTN_SX=1 turns it on in exactly 2 cells (8060S balance, both models), got {}", forced_cells);
     // a custom balance list without h16: off (also with WHIRL_ATTN_SX=1); with h16: the default of the model class, on with =1 (8060S)
     for (const char* model : {"swift", "moe"}) {
@@ -1621,7 +1623,8 @@ static void testAttnSxFlag() {
         const nu::Target t = target(card("8060s"), model, false);
         const nu::Plan no = pl(t, "balance:fp8,kvq8", {});
         const nu::Plan yes = pl(t, "balance:h16", {});
-        NCHECK(!no.flags.attn_sx && yes.flags.attn_sx == moe, "attn_sx {}: custom balance without h16 -> off ({}), with h16 -> the class default ({})", model,
+        // v0252-swattn: the class default is moe || the row's attn_sx_dense (on for the 8060S: both models)
+        NCHECK(!no.flags.attn_sx && yes.flags.attn_sx == (moe || card("8060s").prof.attn_sx_dense), "attn_sx {}: custom balance without h16 -> off ({}), with h16 -> the class default ({})", model,
                no.flags.attn_sx, yes.flags.attn_sx);
         NCHECK(!pl(t, "balance:fp8,kvq8", {{"ATTN_SX", "1"}}).flags.attn_sx && pl(t, "balance:h16", {{"ATTN_SX", "1"}}).flags.attn_sx,
                "attn_sx {}: WHIRL_ATTN_SX=1 needs the item h16", model);
