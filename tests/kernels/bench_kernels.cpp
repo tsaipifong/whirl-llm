@@ -53,6 +53,7 @@
 #include "argmax_key.h"  // AM_WS_BYTES (family argmax, v0252-f1arg)
 #include "cpu_ref.h"
 #include "kt_bench.h"
+#include "kt_fdq_stride.h"  // v0252-gemm8s3: --fdq-stride rows (K 6144 stride test)
 #include "kt_dq4s.h"  // v0252-8sq5: family dq4s cell table, geometric-mean judge line
 #include "kt_ws4s.h"  // v0252-8sws: family ws4s cell table (attn_ws4 / attn_ws4g split count)
 #include "kt_ggemv_widths.h"
@@ -1365,7 +1366,38 @@ void benchFdq(Env& e) {
         int a_cfg;  // gemm_c<i>_f16 of the shipped pair
     };
     std::vector<FqW> ws;
-    {
+    // v0252-gemm8s3 round 2: --fdq-stride = ONLY the kt_fdq_stride.h rows, in the order given (the K 6144 stride test); a Swift
+    // row without --mx or with another shape fails (never a silent skip); synthetic rows are kt randomMat MXFP4, k6144w's rows
+    // padded to its w_row_bytes (zeros the kernel never reads). Every row uses the c2 pair as A (the Swift tuned config).
+    for (const std::string& rn : e.o.fdq_stride) {
+        const kt::fdqstride::Row* sr = kt::fdqstride::find(rn);
+        if (!sr) continue;  // the parser already refused unknown names
+        HostMat m;
+        std::string label = "synth", tensor = sr->name;
+        if (sr->tensor) {
+            const whirl::gguf::File* f = c.open(c.models.mx);
+            if (f && f->tensor(sr->tensor)) m = loadMat(*f, sr->tensor);
+            label = "swift";
+            tensor = sr->tensor;
+        } else {
+            m = randomMat(c, QType::mxfp4, sr->nrows, sr->ncols);
+        }
+        if (m.type != QType::mxfp4 || m.nrows != sr->nrows || m.ncols != sr->ncols) {
+            Result r;
+            r.name = "bench fdq --fdq-stride " + rn + ": " + (sr->tensor ? std::string(sr->tensor) + " not in --mx or not MXFP4 " : "") +
+                     shapeStr(sr->nrows, sr->ncols) + " (got " + shapeStr(m.nrows, m.ncols) + ")";
+            r.pass = false;
+            c.rep.add(r);
+            std::printf("   fdq: %s (FAIL)\n", r.name.c_str());
+            continue;
+        }
+        if (static_cast<int>(m.row_bytes) != sr->w_row_bytes) {
+            m.data = kt::fdqstride::padRows(m.data, m.nrows, m.row_bytes, static_cast<std::size_t>(sr->w_row_bytes));
+            m.row_bytes = static_cast<std::size_t>(sr->w_row_bytes);
+        }
+        ws.push_back({label, tensor, m, 2});
+    }
+    if (e.o.fdq_stride.empty()) {
         const Weights w = denseWeights(c, {"blk.0.ffn_gate.weight", "blk.0.ffn_down.weight"});
         for (const auto& [tn, m] : w.mats)
             if (m.type == QType::mxfp4) ws.push_back({w.label, tn, m, 2});

@@ -222,6 +222,8 @@ struct BenchOpts {
     // default c2,t2 = kernels::kGemmFqNames); A = the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair, B = the slot
     std::vector<int> fdq_n;
     std::vector<std::string> fdq_v;
+    // v0252-gemm8s3: --fdq-stride ROW,... = run only these kt_fdq_stride.h rows, in this order (K 6144 stride test)
+    std::vector<std::string> fdq_stride;
     std::string tool_ver, code_hash, code_hash_b, gpu_arch, gpu_pci;
 };
 extern const char* const kBenchFamilies[17];  // v0252-8sdet: + moepc; v0252-8sq5: + dq4s; v0252-8sws: + ws4s; v0252-gemmlat: + moepgu, moepdhs
