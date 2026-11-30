@@ -1515,15 +1515,19 @@ void benchFdq(Env& e) {
                 auto ring = std::make_shared<Buf>(std::size_t(1024) * 24);
                 ring->zero();
                 const std::uint64_t x16n16 = static_cast<std::uint64_t>(n) * ncols * 2 / 16;  // X = the GEMM's f16 input, n x K x 2 B
-                auto launch_pre = [&c, &x16, w16, sink, ring, fprd, fpwr, fpwn, ffx, ffxn, fclk, pk, clk, s16, mask16, x16n16, launch_dq](std::uint64_t r) {
+                // round 5 fix (gemm8s3-nt BLOCKED 13:11): prex / prexnt write the cell's OWN copy of X (xw) and that cell's GEMM reads it;
+                // the shared x16 stays the host X (the A pair's input and the CPU check's), so no later cell sees the 1.0 fill
+                const bool fill_x_now = pk == kt::fdqstride::PreKind::fill_x || pk == kt::fdqstride::PreKind::fill_x_nt;
+                std::shared_ptr<Buf> xw = fill_x_now ? std::make_shared<Buf>(xh) : nullptr;
+                auto launch_pre = [&c, xw, w16, sink, ring, fprd, fpwr, fpwn, ffx, ffxn, fclk, pk, clk, s16, mask16, x16n16, launch_dq](std::uint64_t r) {
                     using PK = kt::fdqstride::PreKind;
                     if (pk == PK::dq) launch_dq(r);
                     if (pk == PK::read) hip::launch(fprd, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, sink->p());
                     if (pk == PK::write || pk == PK::write_small)
                         hip::launch(fpwr, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, mask16, 0x3c003c00u);
                     if (pk == PK::write_nt) hip::launch(fpwn, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, ~std::uint64_t(0), 0x3c003c00u);
-                    if (pk == PK::fill_x) hip::launch(ffx, {1024, 1, 1}, {256, 1, 1}, 0, c.s, x16.p(), x16n16, 0x3c003c00u);
-                    if (pk == PK::fill_x_nt) hip::launch(ffxn, {1024, 1, 1}, {256, 1, 1}, 0, c.s, x16.p(), x16n16, 0x3c003c00u);
+                    if (pk == PK::fill_x) hip::launch(ffx, {1024, 1, 1}, {256, 1, 1}, 0, c.s, xw->p(), x16n16, 0x3c003c00u);
+                    if (pk == PK::fill_x_nt) hip::launch(ffxn, {1024, 1, 1}, {256, 1, 1}, 0, c.s, xw->p(), x16n16, 0x3c003c00u);
                     if (clk) hip::launch(fclk, {1, 1, 1}, {32, 1, 1}, 0, c.s, ring->p() + (r % 1024) * 24, 5000);
                 };
                 const bool pre_any = kt::fdqstride::aIsProducer(*cd);
@@ -1531,9 +1535,9 @@ void benchFdq(Env& e) {
                     k.call = [launch_pre](hip::Function, std::uint64_t r) { launch_pre(r); };
                 else
                     k.call = pair;
-                k.call_b = [&c, &wc, &x16, &y, &xr, &yr, fb, g, rb, ncols, nrows, n, acc, rot_x, rot_y, pre_any, launch_pre](std::uint64_t r) {
+                k.call_b = [&c, &wc, &x16, &y, &xr, &yr, xw, fill_x_now, fb, g, rb, ncols, nrows, n, acc, rot_x, rot_y, pre_any, launch_pre](std::uint64_t r) {
                     if (pre_any) launch_pre(r);
-                    const DevPtr xp = rot_x ? xr[static_cast<std::size_t>(r % xr.size())].p() : x16.p();
+                    const DevPtr xp = fill_x_now ? xw->p() : rot_x ? xr[static_cast<std::size_t>(r % xr.size())].p() : x16.p();
                     const DevPtr yp = rot_y ? yr[static_cast<std::size_t>(r % yr.size())].p() : y.p();
                     hip::launch(fb, {cdiv(n, g.bn), cdiv(nrows, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, wc.at(r), rb, xp, yp,
                                 ncols, nrows, n, acc);

@@ -1010,9 +1010,15 @@ static void test_fdq_stride_rows() {
     check("bench_kernels.cpp: benchFdq takes the round-4 producers and the clock probe from the --ab object and prints fdqclock lines",
           bk.find("\"ktpre_read\"") != std::string::npos && bk.find("\"ktpre_write\"") != std::string::npos &&
               bk.find("\"probe_clock\"") != std::string::npos && bk.find("fdqclock ") != std::string::npos);
-    check("bench_kernels.cpp: round 5 producers ktpre_write_nt / ktpre_fill / ktpre_fill_nt from the --ab object, prex writes x16",
+    check("bench_kernels.cpp: round 5 producers ktpre_write_nt / ktpre_fill / ktpre_fill_nt from the --ab object",
           bk.find("\"ktpre_write_nt\"") != std::string::npos && bk.find("\"ktpre_fill\"") != std::string::npos &&
-              bk.find("\"ktpre_fill_nt\"") != std::string::npos && bk.find("x16.p(), x16n16") != std::string::npos);
+              bk.find("\"ktpre_fill_nt\"") != std::string::npos);
+    // round 5 fix (q7 gemm8s3-nt BLOCKED 2026-11-30 13:11, out61130-1308): prex / prexnt filled the SHARED x16 with 1.0, so every
+    // later cell of the row failed its A check against the host X (15 of 18 tol rows). The fill must go to the cell's own X copy
+    // (xw), which the GEMM of that cell reads; x16 (the A pair's and every other cell's input) is never written by a producer.
+    check("bench_kernels.cpp: prex / prexnt fill their own X copy xw (the GEMM of the cell reads xw), never the shared x16",
+          bk.find("xw->p(), x16n16") != std::string::npos && bk.find("x16.p(), x16n16") == std::string::npos &&
+              bk.find("fill_x_now ? xw->p() :") != std::string::npos);
     check("bench_kernels.cpp: benchFdq builds its weights from kt::fdqstride::kRows when --fdq-stride is given",
           bk.find("e.o.fdq_stride") != std::string::npos && bk.find("fdqstride::find(") != std::string::npos &&
               bk.find("fdqstride::padRows(") != std::string::npos);
