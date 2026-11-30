@@ -545,11 +545,13 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // (device::Profile::attn_sx_balance, like gdn_strix); ops::chooseAttnPrefill still needs the kernel and the shape.
     // Like h16 itself on this GPU ("MXFP4 models only"), only for models with MXFP4 tensors (the product models).
     // WHIRL_ATTN_SX=0 turns it off (A/B arm); other values change nothing (loadOverrides notes them in precise / fast).
-    // v0252-b5 round 3, item (h): the DEFAULT is the MoE class only (Ornith screen KEEP: balance long prefill +1.60 % +-0.63 /
-    // +1.37 % +-1.25; Swift's is still OPEN, +1.16 % +-2.02: a dense model stays on the old kernel until its screen decides).
+    // v0252-b5 round 3, item (h): the DEFAULT was the MoE class only (Ornith screen KEEP: balance long prefill +1.60 % +-0.63 /
+    // +1.37 % +-1.25). v0252-swattn (PLAN V1-148): dense models too where the row says so (device::Profile::attn_sx_dense, the
+    // 8060S; Swift screen swattn-sx KEEP: balance server pp98304 +0.53 % +-0.38; the per-chunk gate then gives attn_sxn2 up to
+    // attn_sxn_kv_max keys and attn_sx2 deeper).
     // WHIRL_ATTN_SX=1 forces it on wherever it may run (a dense model too: the arm of that screen), =0 forces the old kernel.
     const bool sx_can = r.mode == Mode::balance && t.attn_sx_profile && t.has_mxfp4 && r.has(Item::h16);
-    const bool sx_default = t.moe;
+    const bool sx_default = t.moe || t.attn_sx_dense_profile;
     const bool sx_on = e.attn_sx && *e.attn_sx == "1" ? true : sx_default;
     F.attn_sx = sx_can && sx_on && !(e.attn_sx && *e.attn_sx == "0");
     // v0252-8sfp (PLAN V1-144): the FAST gfx1151 prefill attention with int4 Q.K^T (attn_prefill_wmma_i4 / _s_i4 on
