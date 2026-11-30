@@ -1494,9 +1494,15 @@ void benchFdq(Env& e) {
                 const hip::Function fclk = e.have_b ? e.xmod.getFunctionOpt("probe_clock") : nullptr;
                 const bool need_rd = pk == kt::fdqstride::PreKind::read;
                 const bool need_wr = pk == kt::fdqstride::PreKind::write || pk == kt::fdqstride::PreKind::write_small;
-                if ((need_rd && !fprd) || (need_wr && !fpwr) || (clk && !fclk)) {
+                // round 5: non-temporal twins and the fill of the GEMM's own input X (the forward's producer -> GEMM pattern)
+                const hip::Function fpwn = e.have_b ? e.xmod.getFunctionOpt("ktpre_write_nt") : nullptr;
+                const hip::Function ffx = e.have_b ? e.xmod.getFunctionOpt("ktpre_fill") : nullptr;
+                const hip::Function ffxn = e.have_b ? e.xmod.getFunctionOpt("ktpre_fill_nt") : nullptr;
+                const bool need_wn = pk == kt::fdqstride::PreKind::write_nt, need_fx = pk == kt::fdqstride::PreKind::fill_x,
+                           need_fxn = pk == kt::fdqstride::PreKind::fill_x_nt;
+                if ((need_rd && !fprd) || (need_wr && !fpwr) || (clk && !fclk) || (need_wn && !fpwn) || (need_fx && !ffx) || (need_fxn && !ffxn)) {
                     Result r;
-                    r.name = "bench fdq --fdq-cond " + cn + ": ktpre_read / ktpre_write / probe_clock not in the --ab object (scratch kt_pre.hip)";
+                    r.name = "bench fdq --fdq-cond " + cn + ": ktpre_read / ktpre_write / ktpre_write_nt / ktpre_fill / ktpre_fill_nt / probe_clock not in the --ab object (scratch kt_pre.hip)";
                     r.pass = false;
                     c.rep.add(r);
                     std::printf("   fdq: %s (FAIL)\n", r.name.c_str());
@@ -1508,12 +1514,16 @@ void benchFdq(Env& e) {
                 auto sink = std::make_shared<Buf>(std::size_t(4096));
                 auto ring = std::make_shared<Buf>(std::size_t(1024) * 24);
                 ring->zero();
-                auto launch_pre = [&c, w16, sink, ring, fprd, fpwr, fclk, pk, clk, s16, mask16, launch_dq](std::uint64_t r) {
+                const std::uint64_t x16n16 = static_cast<std::uint64_t>(n) * ncols * 2 / 16;  // X = the GEMM's f16 input, n x K x 2 B
+                auto launch_pre = [&c, &x16, w16, sink, ring, fprd, fpwr, fpwn, ffx, ffxn, fclk, pk, clk, s16, mask16, x16n16, launch_dq](std::uint64_t r) {
                     using PK = kt::fdqstride::PreKind;
                     if (pk == PK::dq) launch_dq(r);
                     if (pk == PK::read) hip::launch(fprd, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, sink->p());
                     if (pk == PK::write || pk == PK::write_small)
                         hip::launch(fpwr, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, mask16, 0x3c003c00u);
+                    if (pk == PK::write_nt) hip::launch(fpwn, {1024, 1, 1}, {256, 1, 1}, 0, c.s, w16->p(), s16, ~std::uint64_t(0), 0x3c003c00u);
+                    if (pk == PK::fill_x) hip::launch(ffx, {1024, 1, 1}, {256, 1, 1}, 0, c.s, x16.p(), x16n16, 0x3c003c00u);
+                    if (pk == PK::fill_x_nt) hip::launch(ffxn, {1024, 1, 1}, {256, 1, 1}, 0, c.s, x16.p(), x16n16, 0x3c003c00u);
                     if (clk) hip::launch(fclk, {1, 1, 1}, {32, 1, 1}, 0, c.s, ring->p() + (r % 1024) * 24, 5000);
                 };
                 const bool pre_any = kt::fdqstride::aIsProducer(*cd);
