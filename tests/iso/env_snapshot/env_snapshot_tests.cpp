@@ -91,6 +91,14 @@ void testFlagAndForwardEnv() {
     ISO_CHECK(gemmTailEnv(EnvSnapshot::fromValues({{"GEMM_TAIL", std::string("1")}})) == 1);
     ISO_CHECK(gemmTailEnv(EnvSnapshot::fromValues({{"GEMM_TAIL", std::string("on")}})) == 1);
     ISO_CHECK(EnvSnapshot::fromValues({{"GEMM_TAIL", std::string("0")}}).get("GEMM_TAIL") == std::string("0"));
+    // v0252-gemm8s3 (PLAN V1-53): WHIRL_GDN_SX_NT=1 (opt-in, default off) = gdn_sx_scan's output with non-temporal stores
+    // (gfx1151 kernel gdn_sx_scan_nt; same bits): only "1" turns it on
+    using whirl::config::gdnSxNtEnv;
+    ISO_CHECK(!gdnSxNtEnv(EnvSnapshot::fromValues({})));
+    ISO_CHECK(!gdnSxNtEnv(EnvSnapshot::fromValues({{"GDN_SX_NT", std::string("")}})));
+    ISO_CHECK(!gdnSxNtEnv(EnvSnapshot::fromValues({{"GDN_SX_NT", std::string("0")}})));
+    ISO_CHECK(gdnSxNtEnv(EnvSnapshot::fromValues({{"GDN_SX_NT", std::string("1")}})));
+    ISO_CHECK(!gdnSxNtEnv(EnvSnapshot::fromValues({{"GDN_SX_NT", std::string("on")}})));
 }
 
 // arch025-N6 (lane 1 leg 11): whirl::envGet / envFlag are config.settings' functions (one definition), and they read

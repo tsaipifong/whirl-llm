@@ -2591,7 +2591,8 @@ void testEnvSnapshot() {
                                      "DQ4_SPLITS",  // v0252-8sq5: numerics loadFlags, not in the exec dump (unit testDq4SplitsFlag)
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
-                                     "GEMM_TAIL"};  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
+                                     "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
+                                     "GDN_SX_NT"};  // v0252-gemm8s3: Model::load -> config::gdnSxNtEnv (iso env_snapshot; kt gdn: gdn_sx_scan_nt bitwise)
     for (const auto& e : names) {
         const bool in_table = std::find(covered.begin(), covered.end(), e.name) != covered.end();
         const bool in_empty = std::find(empty_names.begin(), empty_names.end(), e.name) != empty_names.end();
@@ -3336,6 +3337,7 @@ void testPlanVsLoadOrTune() {
         // only sees the KV format the load fixed (like CODE_OBJECT decides which kernels exist)
         {"FAST_KVQ8H", "loader.cpp Model::load -> numerics::fastKvQ8hMoe -> KvCaps::fast_q8h_moe: fast MoE KV format q8h instead of q4 at load (v0252-8sq4), no numerics flag"},
         {"GEMM_TAIL", "loader.cpp Model::load -> config::gemmTailEnv -> Context::gemm_tail: the f16 GEMM token-tail split (ops::planGemmF16), class f16_gemm = same bits, no numerics flag (v0252-pp2k2)"},
+        {"GDN_SX_NT", "loader.cpp Model::load -> config::gdnSxNtEnv -> Context::gdn_sx_nt: gdn_sx_scan_nt (the GDN-8S scan with non-temporal output stores, gfx1151), same bits, no numerics flag (v0252-gemm8s3)"},
     };
     for (const auto& e : EnvSnapshot::names()) {
         nu::EnvValues v;

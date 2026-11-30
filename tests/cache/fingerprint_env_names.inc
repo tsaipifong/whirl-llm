@@ -58,6 +58,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GDN_REPLAY",  // src/cli/cmd_golden.cpp
     "WHIRL_GDN_SEQ",  // src/common/numerics.cpp
     "WHIRL_GDN_STRIX",  // src/common/numerics.cpp
+    "WHIRL_GDN_SX_NT",  // src/config/env_snapshot.cpp (v0252-gemm8s3: other kernel, same bits; hashed like GEMM_TAIL)
     "WHIRL_GDN_STRIX_MIN",  // src/common/numerics.cpp
     "WHIRL_GDN_V0",  // src/common/numerics.cpp
     "WHIRL_GDN_WMMA",  // src/common/numerics.cpp

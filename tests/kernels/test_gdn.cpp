@@ -350,6 +350,24 @@ void testGdn(Ctx& c) {
                     c.rep.add(cmpExact("gdn_sx_scan run-to-run final state (bitwise)", s, s1));
                 }
             }
+            // v0252-gemm8s3 (PLAN V1-53): gdn_sx_scan_nt (WHIRL_GDN_SX_NT=1) = the same kernel with non-temporal output stores:
+            // out and final state must be bit-identical to gdn_sx_scan's (only the stores' cache policy differs). gfx1151 only;
+            // an object that has gdn_sx_scan but not gdn_sx_scan_nt fails (the switch would silently do nothing).
+            if (!c.k.gdn_sx_scan_nt) {
+                Result r;
+                r.name = "gdn_sx_scan_nt present next to gdn_sx_scan (WHIRL_GDN_SX_NT)";
+                r.pass = false;
+                c.rep.add(r);
+            } else {
+                Buf dst(state0), dout(out.size() * 4);
+                hip::launch(c.k.gdn_sx_prep, {kNk, static_cast<unsigned>(n32), 1}, {256, 1, 1}, 0, c.s, dq.p(), dg.p(), db.p(), T.p(), P.p(),
+                            Gb.p(), Qh.p(), Kh.p(), Vh.p(), kNv, kNk, n, n32, kCh, kScale);
+                hip::launch(c.k.gdn_sx_scan_nt, {kNv, 1, 1}, {256, 1, 1}, 0, c.s, Qh.p(), Kh.p(), Vh.p(), dst.p(), dout.p(), dst.p(), T.p(), P.p(),
+                            Gb.p(), kNv, kNk, n, n32, kScale, DevPtr{0}, DevPtr{0}, DevPtr{0}, DevPtr{0}, 0.0f, false);
+                c.sync();
+                c.rep.add(cmpExact("gdn_sx_scan_nt out == gdn_sx_scan out (bitwise, WHIRL_GDN_SX_NT)", dout.down<float>(out.size()), o1));
+                c.rep.add(cmpExact("gdn_sx_scan_nt final state == gdn_sx_scan (bitwise, WHIRL_GDN_SX_NT)", dst.down<float>(st.size()), s1));
+            }
         }
     }
 
