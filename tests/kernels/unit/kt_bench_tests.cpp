@@ -922,8 +922,25 @@ static void test_fdq_stride_rows() {
     const Want want[] = {{"k6144", true, 5120, 6144, 3264, 12288}, {"k6144w", true, 5120, 6144, 3400, 12288},
                          {"k6400", true, 5120, 6400, 3400, 12800}, {"k5120", true, 5120, 5120, 2720, 10240},
                          {"ssm_out", false, 5120, 6144, 3264, 12288}, {"attn_output", false, 5120, 6144, 3264, 12288},
-                         {"ffn_gate", false, 17408, 5120, 2720, 10240}};
-    check("fdq stride: 7 rows", std::size(fs::kRows) == std::size(want), std::to_string(std::size(fs::kRows)));
+                         {"ffn_gate", false, 17408, 5120, 2720, 10240}, {"ffn_down", false, 5120, 17408, 9248, 34816}};
+    check("fdq stride: 8 rows", std::size(fs::kRows) == std::size(want), std::to_string(std::size(fs::kRows)));
+    // round 3: forward-like conditions of a row (kt_fdq_stride.h kConds): base = the bench as before; acc = accumulate 1 (the
+    // forward's residual add of ssm_out / attn_output / ffn_down); accyc = acc with Y rotated over copies (cold residual);
+    // xc = accumulate 0 with X rotated (cold input); pre = a DRAM-streaming producer (the A pair's dequant) right before an acc launch
+    {
+        std::vector<std::string> cv;
+        std::string ce;
+        check("fdq cond: 5 conditions base acc accyc xc pre", std::size(fs::kConds) == 5 && fs::findCond("base") && fs::findCond("acc") &&
+                                                                  fs::findCond("accyc") && fs::findCond("xc") && fs::findCond("pre"));
+        const fs::Cond *cb = fs::findCond("base"), *ca = fs::findCond("acc"), *cy = fs::findCond("accyc"), *cx = fs::findCond("xc"),
+                       *cp = fs::findCond("pre");
+        check("fdq cond flags: base 0/0/0/0, acc 1/0/0/0, accyc 1/Y/0/0, xc 0/0/X/0, pre 1/0/0/pre",
+              cb && ca && cy && cx && cp && !cb->acc && !cb->rot_y && !cb->rot_x && !cb->pre && ca->acc && !ca->rot_y && !ca->rot_x && !ca->pre &&
+                  cy->acc && cy->rot_y && !cy->rot_x && !cx->acc && cx->rot_x && !cx->rot_y && cp->acc && cp->pre && !cp->rot_x && !cp->rot_y);
+        check("fdq cond parse: order kept", fs::parseCond("acc,base,pre", cv, ce) && cv == std::vector<std::string>{"acc", "base", "pre"}, ce);
+        check("fdq cond parse: unknown refused", !fs::parseCond("base,hot", cv, ce) && ce.find("hot") != std::string::npos, ce);
+        check("fdq cond rotation copies: >= 512 MiB in total, >= 2", fs::rotCopies(42u << 20) == 13 && fs::rotCopies(1u << 30) == 2);
+    }
     for (const Want& w : want) {
         const fs::Row* r = fs::find(w.name);
         const bool ok = r && (r->tensor == nullptr) == w.synth && r->nrows == w.n && r->ncols == w.k && r->w_row_bytes == w.rb &&
@@ -961,6 +978,12 @@ static void test_fdq_stride_rows() {
     check("kt_bench.h: BenchOpts has fdq_stride", bh.find("std::vector<std::string> fdq_stride;") != std::string::npos);
     check("kernel_test_main.cpp: --fdq-stride parsed by kt::fdqstride::parse",
           km.find("\"--fdq-stride\"") != std::string::npos && km.find("kt::fdqstride::parse(") != std::string::npos);
+    check("kernel_test_main.cpp / kt_bench.h: --fdq-cond parsed by kt::fdqstride::parseCond into BenchOpts.fdq_cond",
+          km.find("\"--fdq-cond\"") != std::string::npos && km.find("kt::fdqstride::parseCond(") != std::string::npos &&
+              bh.find("std::vector<std::string> fdq_cond;") != std::string::npos);
+    check("bench_kernels.cpp: benchFdq launches B with the condition's accumulate flag and rotated X / Y copies",
+          bk.find("fdqstride::findCond(") != std::string::npos && bk.find("cd->acc ? 1 : 0") != std::string::npos &&
+              bk.find("fdqstride::rotCopies(") != std::string::npos);
     check("bench_kernels.cpp: benchFdq builds its weights from kt::fdqstride::kRows when --fdq-stride is given",
           bk.find("e.o.fdq_stride") != std::string::npos && bk.find("fdqstride::find(") != std::string::npos &&
               bk.find("fdqstride::padRows(") != std::string::npos);

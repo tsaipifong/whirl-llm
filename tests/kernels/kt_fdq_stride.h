@@ -45,7 +45,63 @@ inline constexpr Row kRows[] = {
     {"ssm_out", "blk.0.ssm_out.weight", 5120, 6144, 6144 / kMxSuperCols * kMxSuperBytes},
     {"attn_output", "blk.3.attn_output.weight", 5120, 6144, 6144 / kMxSuperCols * kMxSuperBytes},
     {"ffn_gate", "blk.0.ffn_gate.weight", 17408, 5120, 5120 / kMxSuperCols * kMxSuperBytes},
+    // round 3: the other N 5120 GEMM of the forward (after silu_mul, accumulate 1 like ssm_out / attn_output, 272 K blocks)
+    {"ffn_down", "blk.0.ffn_down.weight", 5120, 17408, 17408 / kMxSuperCols * kMxSuperBytes},
 };
+
+// round 3 (--fdq-cond): forward-like launch conditions of a row. The forward launches ssm_out (gdn.cpp:367), attn_output
+// (attn.cpp:162) and ffn_down (ffn.cpp:57) with accumulate 1 into the f32 residual x (read-modify-write of N x n x 4 B in the
+// epilogue), the kt rows with accumulate 0. Each condition is one more cell of the row (name suffix ".c<cond>"):
+//   base   accumulate 0, one X and one Y (the bench as before; full-output bitwise row)
+//   acc    accumulate 1, one Y (residual hot as far as the bench leaves it)
+//   accyc  accumulate 1, Y rotated over rotCopies copies (cold residual, as after the GDN / attention kernels)
+//   xc     accumulate 0, X rotated over rotCopies copies (cold input)
+//   pre    accumulate 1 after the A pair's dequant_f16 (a DRAM-streaming producer, like gated_norm / f32_to_f16 / silu_mul);
+//          the A side of this cell is that dequant alone, so T(GEMM after producer) = T_B - T_A
+// Non-base cells are timed only (the shipped kernel; outputs not compared: accumulating launches change y every launch).
+struct Cond {
+    const char* name;
+    bool acc, rot_y, rot_x, pre;
+};
+inline constexpr Cond kConds[] = {{"base", false, false, false, false},
+                                  {"acc", true, false, false, false},
+                                  {"accyc", true, true, false, false},
+                                  {"xc", false, false, true, false},
+                                  {"pre", true, false, false, true}};
+inline const Cond* findCond(const std::string& name) {
+    for (const Cond& c : kConds)
+        if (name == c.name) return &c;
+    return nullptr;
+}
+// copies of a rotated buffer: at least 512 MiB in total (16 x the 8060S's 32 MiB MALL), at least 2
+inline int rotCopies(std::size_t bytes) {
+    const std::size_t want = std::size_t(512) << 20;
+    const std::size_t n = bytes ? (want + bytes - 1) / bytes : 2;
+    return n < 2 ? 2 : static_cast<int>(n);
+}
+inline bool parseCond(const std::string& csv, std::vector<std::string>& out, std::string& err) {
+    out.clear();
+    std::stringstream ss(csv);
+    std::string f;
+    while (std::getline(ss, f, ',')) {
+        if (f.empty()) continue;
+        if (!findCond(f)) {
+            err = "--fdq-cond: unknown condition '" + f + "' (conditions: base acc accyc xc pre)";
+            return false;
+        }
+        for (const std::string& o : out)
+            if (o == f) {
+                err = "--fdq-cond: condition '" + f + "' given twice";
+                return false;
+            }
+        out.push_back(f);
+    }
+    if (out.empty()) {
+        err = "--fdq-cond: empty list";
+        return false;
+    }
+    return true;
+}
 
 inline const Row* find(const std::string& name) {
     for (const Row& r : kRows)
@@ -63,7 +119,7 @@ inline bool parse(const std::string& csv, std::vector<std::string>& out, std::st
     while (std::getline(ss, f, ',')) {
         if (f.empty()) continue;
         if (!find(f)) {
-            err = "--fdq-stride: unknown row '" + f + "' (rows: k6144 k6144w k6400 k5120 ssm_out attn_output ffn_gate)";
+            err = "--fdq-stride: unknown row '" + f + "' (rows: k6144 k6144w k6400 k5120 ssm_out attn_output ffn_gate ffn_down)";
             return false;
         }
         for (const std::string& o : out)
