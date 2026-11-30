@@ -59,15 +59,35 @@ inline constexpr Row kRows[] = {
 //   pre    accumulate 1 after the A pair's dequant_f16 (a DRAM-streaming producer, like gated_norm / f32_to_f16 / silu_mul);
 //          the A side of this cell is that dequant alone, so T(GEMM after producer) = T_B - T_A
 // Non-base cells are timed only (the shipped kernel; outputs not compared: accumulating launches change y every launch).
+// Round 4: producer variants that differ in ONE property each, all accumulate 1, the A side = the producer alone. S = the
+// dequant's write size N x K x 2 B (the buffer is the A pair's w16 scratch). The kernels ktpre_read / ktpre_write / probe_clock
+// are measurement-only, in scratch\v0252_gemm8s3\kt_pre.hip, loaded through --ab (never in a product object):
+//   prerd   reads S bytes, writes nothing (a word only on an impossible value)
+//   prewr   writes S bytes, reads nothing
+//   prews   writes S bytes into a kWriteSmallBytes window (L2-sized: the same stores without a DRAM-sized dirty footprint)
+//   accclk  acc with the shader-clock probe (one wave, ~50 us) right before the GEMM; A = the probe alone
+//   preclk  pre with the probe between the dequant and the GEMM; A = dequant + probe. The probe's MHz are printed as
+//           "fdqclock <cell> ..." lines after the cell.
+enum class PreKind { none, dq, read, write, write_small };
 struct Cond {
     const char* name;
     bool acc, rot_y, rot_x, pre;
+    PreKind pre_kind;
+    bool clk;
 };
-inline constexpr Cond kConds[] = {{"base", false, false, false, false},
-                                  {"acc", true, false, false, false},
-                                  {"accyc", true, true, false, false},
-                                  {"xc", false, false, true, false},
-                                  {"pre", true, false, false, true}};
+inline constexpr std::size_t kWriteSmallBytes = std::size_t(2) << 20;
+inline constexpr Cond kConds[] = {{"base", false, false, false, false, PreKind::none, false},
+                                  {"acc", true, false, false, false, PreKind::none, false},
+                                  {"accyc", true, true, false, false, PreKind::none, false},
+                                  {"xc", false, false, true, false, PreKind::none, false},
+                                  {"pre", true, false, false, true, PreKind::dq, false},
+                                  {"prerd", true, false, false, true, PreKind::read, false},
+                                  {"prewr", true, false, false, true, PreKind::write, false},
+                                  {"prews", true, false, false, true, PreKind::write_small, false},
+                                  {"accclk", true, false, false, false, PreKind::none, true},
+                                  {"preclk", true, false, false, true, PreKind::dq, true}};
+// the cell's A side is the producer (and / or the probe) alone, so T(GEMM) = T_B - T_A
+inline bool aIsProducer(const Cond& c) { return c.pre_kind != PreKind::none || c.clk; }
 inline const Cond* findCond(const std::string& name) {
     for (const Cond& c : kConds)
         if (name == c.name) return &c;
@@ -86,7 +106,7 @@ inline bool parseCond(const std::string& csv, std::vector<std::string>& out, std
     while (std::getline(ss, f, ',')) {
         if (f.empty()) continue;
         if (!findCond(f)) {
-            err = "--fdq-cond: unknown condition '" + f + "' (conditions: base acc accyc xc pre)";
+            err = "--fdq-cond: unknown condition '" + f + "' (conditions: base acc accyc xc pre prerd prewr prews accclk preclk)";
             return false;
         }
         for (const std::string& o : out)

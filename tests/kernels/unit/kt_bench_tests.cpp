@@ -930,8 +930,24 @@ static void test_fdq_stride_rows() {
     {
         std::vector<std::string> cv;
         std::string ce;
-        check("fdq cond: 5 conditions base acc accyc xc pre", std::size(fs::kConds) == 5 && fs::findCond("base") && fs::findCond("acc") &&
-                                                                  fs::findCond("accyc") && fs::findCond("xc") && fs::findCond("pre"));
+        check("fdq cond: 10 conditions base acc accyc xc pre prerd prewr prews accclk preclk",
+              std::size(fs::kConds) == 10 && fs::findCond("base") && fs::findCond("acc") && fs::findCond("accyc") && fs::findCond("xc") &&
+                  fs::findCond("pre") && fs::findCond("prerd") && fs::findCond("prewr") && fs::findCond("prews") && fs::findCond("accclk") &&
+                  fs::findCond("preclk"));
+        // round 4: the producer variants differ in ONE property each (all accumulate 1, the A side = the producer alone):
+        //   pre = dequant (reads W, writes S = N x K x 2 B), prerd = reads S, writes nothing, prewr = writes S, reads nothing,
+        //   prews = writes S into a 2 MiB window (L2-sized: no DRAM-sized dirty footprint); accclk / preclk = acc / pre with the
+        //   shader-clock probe between the producer and the GEMM (A = producer + probe)
+        const fs::Cond *p0 = fs::findCond("pre"), *pr = fs::findCond("prerd"), *pw = fs::findCond("prewr"), *ps = fs::findCond("prews"),
+                       *k0 = fs::findCond("accclk"), *k1 = fs::findCond("preclk");
+        check("fdq cond producers: pre dq, prerd read, prewr write, prews write-small, accclk none + clock, preclk dq + clock; all accumulate 1",
+              p0 && pr && pw && ps && k0 && k1 && p0->pre_kind == fs::PreKind::dq && pr->pre_kind == fs::PreKind::read &&
+                  pw->pre_kind == fs::PreKind::write && ps->pre_kind == fs::PreKind::write_small && k0->pre_kind == fs::PreKind::none &&
+                  k1->pre_kind == fs::PreKind::dq && k0->clk && k1->clk && !p0->clk && !pr->clk && p0->acc && pr->acc && pw->acc && ps->acc &&
+                  k0->acc && k1->acc && fs::kWriteSmallBytes == (std::size_t(2) << 20));
+        check("fdq cond: the A side times the producer alone exactly when a producer or a probe runs before the GEMM",
+              fs::aIsProducer(*p0) && fs::aIsProducer(*pr) && fs::aIsProducer(*k0) && !fs::aIsProducer(*fs::findCond("acc")) &&
+                  !fs::aIsProducer(*fs::findCond("base")));
         const fs::Cond *cb = fs::findCond("base"), *ca = fs::findCond("acc"), *cy = fs::findCond("accyc"), *cx = fs::findCond("xc"),
                        *cp = fs::findCond("pre");
         check("fdq cond flags: base 0/0/0/0, acc 1/0/0/0, accyc 1/Y/0/0, xc 0/0/X/0, pre 1/0/0/pre",
@@ -984,6 +1000,9 @@ static void test_fdq_stride_rows() {
     check("bench_kernels.cpp: benchFdq launches B with the condition's accumulate flag and rotated X / Y copies",
           bk.find("fdqstride::findCond(") != std::string::npos && bk.find("cd->acc ? 1 : 0") != std::string::npos &&
               bk.find("fdqstride::rotCopies(") != std::string::npos);
+    check("bench_kernels.cpp: benchFdq takes the round-4 producers and the clock probe from the --ab object and prints fdqclock lines",
+          bk.find("\"ktpre_read\"") != std::string::npos && bk.find("\"ktpre_write\"") != std::string::npos &&
+              bk.find("\"probe_clock\"") != std::string::npos && bk.find("fdqclock ") != std::string::npos);
     check("bench_kernels.cpp: benchFdq builds its weights from kt::fdqstride::kRows when --fdq-stride is given",
           bk.find("e.o.fdq_stride") != std::string::npos && bk.find("fdqstride::find(") != std::string::npos &&
               bk.find("fdqstride::padRows(") != std::string::npos);
