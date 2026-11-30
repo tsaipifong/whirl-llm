@@ -270,6 +270,8 @@ struct Target {
     bool moeskip_default = false;
     // v0252-strixc2 (PLAN V1-09): device::Profile::attn_sx_balance (the gfx1151 row): balance prefill attention attn_sx
     bool attn_sx_profile = false;
+    // v0252-swattn (PLAN V1-148): device::Profile::attn_sx_dense (the gfx1151 row): attn_sx by default for dense models too
+    bool attn_sx_dense_profile = false;
     // v0252-8sfp (PLAN V1-144): device::Profile::attn_i4qk_fast (the gfx1151 row): fast prefill attention int4 Q.K^T
     bool attn_i4qk_profile = false;
     // v0252-8sattn3 (PLAN V1-148): device::Profile::attn_i4_qlds_pf (opt-in on both rows): the int4 Q-in-LDS + prefetch form

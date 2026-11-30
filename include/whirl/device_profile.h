@@ -169,6 +169,9 @@ struct Profile {
     // v0252-strixc2 (PLAN V1-09): balance-mode prefill attention attn_sx<NP> (strix-llama.cpp fattn-rdna35, gfx1151 code
     // object only; not bitwise, so the numerics plan takes it in balance only: numerics::Target::attn_sx_profile)
     bool attn_sx_balance;
+    // v0252-swattn (PLAN V1-148): attn_sx_balance for DENSE models too by default (numerics.cpp sx_default; the MoE class
+    // always had it). Screen swattn-sx (Swift balance server pp98304 +0.53 % +-0.38 KEEP). WHIRL_ATTN_SX=0 turns it off
+    bool attn_sx_dense;
     // v0252-8sfp (PLAN V1-144): fast-mode prefill attention with int4 Q.K^T (attn_prefill_wmma_i4 / _s_i4: gfx1151 iu4 WMMA,
     // 2x its f16 rate; the gfx1201 object has no such kernel); not bitwise, so the numerics plan takes it in fast only
     // (numerics::Target::attn_i4qk_profile); WHIRL_ATTN_I4QK=0 turns it off
@@ -311,6 +314,7 @@ inline constexpr Profile k_profile_gfx1201{
     .argmax_mb_dense = false,  // gfx1201 dense: off (Swift balance -0.03 %)
     .argmax_mb_moe = true,  // gfx1201 MoE: on in fast (PLAN V1-117)
     .attn_sx_balance = false,  // v0252-strixc2: no attn_sx in the gfx1201 code object
+    .attn_sx_dense = false,    // v0252-swattn: no attn_sx in the gfx1201 code object
     .attn_i4qk_fast = false,   // v0252-8sfp: no attn_prefill_wmma_i4 in the gfx1201 code object (fp8 there, iu4 not used)
     .attn_i4_qlds_pf = false,  // v0252-8sattn3: no attn_prefill_wmma_i4p in the gfx1201 code object
     .attn_pfx_f16r = false,    // v0252-attnlat: no attn_pfx_f16r in the gfx1201 code object
@@ -430,6 +434,7 @@ inline constexpr Profile k_profile_gfx1151{
     .argmax_mb_dense = false,  // gfx1151 dense: no twins
     .argmax_mb_moe = false,  // gfx1151 MoE: no twins
     .attn_sx_balance = true,  // v0252-strixc2: balance prefill attention (acceptance: progress/v0252-strixc2.HANDOFF.md)
+    .attn_sx_dense = true,    // v0252-swattn: dense models too (swattn-sx KEEP; evidence: speed_defaults attn-sx-dense-balance)
     // v0252-8sfp: on (fast only); screen progress/8sfp-screen.json decides it (8060S Swift fast pp 8k / 32k)
     .attn_i4qk_fast = true,
     // v0252-8sattn3: on (same bits; kt attn 14 _i4p rows exact, whirl bench Ornith fast hash equal). Kernel time V6/V1 -1.8..-7.8 % at L 2k-96k on both models (attnpv);
