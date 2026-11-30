@@ -570,7 +570,7 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // kernel (gfx1151 object only) and a K / V buffer below 4 GiB (32-bit byte offsets; ops::attnPfxPick).
     F.attn_pfx = e.attn_pfx ? !e.attn_pfx->empty() && *e.attn_pfx != "0" : t.attn_pfx_profile;
     // v0252-attnsx (PLAN V1-148): attn_sxn<NP> (attn_sx<NP> without the key < kv_end select at the K / V load; same bits) only
-    // where attn_sx is on (balance, gfx1151 row). The card's row (device::Profile::attn_sx_nosel, opt-in: off on both rows),
+    // where attn_sx is on (balance, gfx1151 row). The card's row (device::Profile::attn_sx_nosel: on in the gfx1151 row since round 5),
     // then WHIRL_ATTN_SXN ("0" / "" off, any other value on). ops::attnSxFor still needs the attn_sxn kernel of that NP.
     if (F.attn_sx) F.attn_sxn = e.attn_sxn ? !e.attn_sxn->empty() && *e.attn_sxn != "0" : t.attn_sxn_profile;
 }

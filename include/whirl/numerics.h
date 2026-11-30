@@ -276,7 +276,7 @@ struct Target {
     bool attn_i4pf_profile = false;
     // v0252-attnlat (PLAN V1-148): device::Profile::attn_pfx_f16r (opt-in, off on both rows): the one-clause f16 prefill attention
     bool attn_pfx_profile = false;
-    // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (opt-in, off on both rows): attn_sxn<NP> for attn_sx<NP>
+    // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (on in the gfx1151 row, round 5): attn_sxn<NP> for attn_sx<NP>
     bool attn_sxn_profile = false;
     // v0252-8smoe (A, PLAN V1-95): device::Profile::moep_comb_fast_skip - the MoE prefill combine of a fast plan that runs
     // moeskip (MXFP4 routed experts, no WHIRL_MOEP_COMB); 0 = the family's non-f16 combine (moepCombMoeSkip)

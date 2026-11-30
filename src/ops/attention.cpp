@@ -446,7 +446,9 @@ AttnPrefillPlan chooseAttnPrefill(const AttnPrefillProblem& p, const AttnPrefill
     const bool pow2 = std::frexp(p.scale, &sexp) == 0.5f;
     // v0252-strixc2: the balance attn_sx<NP> for this shape (nullptr unless the plan's attn_sx flag is on and the code
     // object has the kernel); grid ceil(n / (64 / NP)) query tiles x (hp / NP) head groups, block 256
-    const AttnSxPick sx = f.attn_sx_on ? attnSxFor(k, grp, hp, p.head_dim, f.attn_sxn_on) : AttnSxPick{};
+    // v0252-attnsx round 10: attn_sxn<NP> only for a chunk whose KV end (pos0 + n) is <= attn_sxn_kv_max (attnSxnAt; same bits)
+    const AttnSxPick sx =
+        f.attn_sx_on ? attnSxFor(k, grp, hp, p.head_dim, attnSxnAt(f.attn_sxn_on, static_cast<u64>(p.pos0) + n, f.attn_sxn_kv_max)) : AttnSxPick{};
     const Dim3 sxGrid = sx.f != nullptr ? D((n + kAttnSxCols / sx.np - 1) / (kAttnSxCols / sx.np) * (hp / sx.np)) : D(0);
     if (f.attn_kg_on && p.head_dim == 256 && pow2) {
         for (const auto& [fn, c] : {std::pair{k.attn_kg6, 6u}, std::pair{k.attn_kg4, 4u}, std::pair{k.attn_kg2, 2u}})

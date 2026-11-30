@@ -193,10 +193,18 @@ struct AttnPrefillFlags {
     // ranged attn_pws). Numerics flag attn_pfx (WHIRL_ATTN_PFX, opt-in). Needs the kernel and attnPfxPick's 4 GiB guard.
     bool attn_pfx_on = false;
     // v0252-attnsx (PLAN V1-148): with attn_sx_on, attn_sxn<NP> (attn_sx<NP> without the key < kv_end select at the K / V
-    // load; same arguments, grid, block and bits) in place of attn_sx<NP>; numerics flag attn_sxn (WHIRL_ATTN_SXN, opt-in).
+    // load; same arguments, grid, block and bits) in place of attn_sx<NP>; numerics flag attn_sxn (8060S default; WHIRL_ATTN_SXN=0 = attn_sx<NP>).
     // No kernel of that NP -> attn_sx<NP> (attnSxFor).
     bool attn_sxn_on = false;
+    // v0252-attnsx round 10: the per-chunk KV-length gate of attn_sxn - a chunk takes attn_sxn<NP> only when attn_sxn_on AND its KV
+    // end (pos0 + n) <= attn_sxn_kv_max (attnSxnAt). The forward fills it from device::Profile::attn_sxn_kv_max (8060S 40960,
+    // gfx1201 0 = never); the default kAttnSxnKvAny = no limit (the rule before the gate).
+    std::uint32_t attn_sxn_kv_max = 0xffffffffu;
 };
+inline constexpr std::uint32_t kAttnSxnKvAny = 0xffffffffu;
+// v0252-attnsx round 10: attn_sxn<NP> for a chunk whose keys are 0 .. kv_end - 1: the flag (numerics attn_sxn: device::Profile::
+// attn_sx_nosel, WHIRL_ATTN_SXN) AND kv_end <= kv_max (device::Profile::attn_sxn_kv_max). kv_max 0 = never. Same bits either way.
+constexpr bool attnSxnAt(bool attn_sxn_on, std::uint64_t kv_end, std::uint32_t kv_max) { return attn_sxn_on && kv_end <= kv_max; }
 // v0252-attnlat: attn_pfx_f16r forms 32-bit byte offsets from the K / V base, so a launch over a K / V array of kAttnPfxMaxBytes
 // or more (or of unknown size, 0) keeps attn_prefill_wmma ("guarded": the plan says so once, the caller logs it)
 inline constexpr std::uint64_t kAttnPfxMaxBytes = 1ull << 32;
