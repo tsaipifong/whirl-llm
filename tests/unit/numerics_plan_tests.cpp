@@ -91,6 +91,7 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.attn_sx_dense_profile = c.prof.attn_sx_dense;  // v0252-swattn (tune.cpp numericsTarget)
     t.attn_i4qk_profile = c.prof.attn_i4qk_fast;  // v0252-8sfp (tune.cpp numericsTarget)
     t.attn_i4pf_profile = c.prof.attn_i4_qlds_pf;  // v0252-8sattn3 (tune.cpp numericsTarget)
+    t.w4a4_dense_fast_profile = c.prof.w4a4_dense_fast;  // v0252-w4a4def (tune.cpp numericsTarget)
     t.attn_pfx_profile = c.prof.attn_pfx_f16r;  // v0252-attnlat (tune.cpp numericsTarget)
     t.attn_sxn_profile = c.prof.attn_sx_nosel;  // v0252-attnsx (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
@@ -2030,7 +2031,8 @@ static void testW4a4SimFlag() {
     for (const char* mode : {"precise", "balance", "fast"})
         for (const CardFake& c : k_cards)
             for (const char* model : {"swift", "moe"}) {
-                const nu::Target t = target(c, model, false);
+                nu::Target t = target(c, model, false);
+                t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
                 const nu::Plan d = pl(t, mode, {});
                 NCHECK(d.flags.w4a4_sim == 0u, "w4a4_sim {} {} {}: off by default ({})", c.name, model, mode, d.flags.w4a4_sim);
                 const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
@@ -2084,7 +2086,8 @@ static void testW4a4Flag() {
     for (const char* mode : {"precise", "balance", "fast"})
         for (const CardFake& c : k_cards)
             for (const char* model : {"swift", "moe"}) {
-                const nu::Target t = target(c, model, false);
+                nu::Target t = target(c, model, false);
+                t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
                 const nu::Plan d = pl(t, mode, {});
                 const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
                 const nu::Plan o = pl(t, mode, {{"W4A4", "1"}});
@@ -2151,7 +2154,8 @@ static void testW4a4Variants() {
     for (const CardFake& c : k_cards)
         for (const char* model : {"swift", "moe"})
             for (const char* mode : {"precise", "balance", "fast"}) {
-                const nu::Target t = target(c, model, false);
+                nu::Target t = target(c, model, false);
+                t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
                 const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
                 const nu::Plan d = pl(t, mode, {}), p1 = pl(t, mode, {{"W4A4", "1"}});
                 for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}, {"5", v5}}) {
@@ -2171,6 +2175,73 @@ static void testW4a4Variants() {
                     NCHECK(both.flags.w4a4_sim == (can ? want : 0u) && sn == 1, "w4a4 {} {} {}: '{}' replaces a sim value with one note", c.name, model, mode, v);
                 }
             }
+}
+
+// v0252-w4a4def (PLAN V1-144): the copy-free W4A4 iu4 prefill GEMM (WHIRL_W4A4=3: LUT form + activation reuse per matmul
+// group) is the DEFAULT of the fast mode for dense MXFP4 models on the 8060S: device::Profile::w4a4_dense_fast (gfx1151 row 3,
+// gfx1201 row 0) -> numerics::Target::w4a4_dense_fast_profile, taken when WHIRL_W4A4 is UNSET under exactly the rule of an
+// explicit value (fast, the gfx1151 object, a dense model with MXFP4 tensors) and no WHIRL_W4A4_SIM research value is set (an
+// explicit research arm wins over a default). "0" / "" = off (the int8-activation GEMM, the A/B reference), "1".."5" as
+// before, an invalid value off with one note (as before). Precise / balance on the 8060S, every mode on the R9700 and the MoE
+// model in fast keep EXACTLY the plan of the row off (flags, bitsKey, notes, log line, overrides): the change is proven on the
+// plan, not on outputs. Fails to build before the change (no Target::w4a4_dense_fast_profile / Profile::w4a4_dense_fast);
+// with the field but without the default rule the default cell stays 0 (red).
+static void testW4a4Default() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    const std::uint32_t v3 = *nu::parseW4a4("3");
+    NCHECK(dev::k_profile_gfx1151.w4a4_dense_fast == 3 && dev::k_profile_gfx1201.w4a4_dense_fast == 0,
+           "w4a4 default rows: gfx1151 {} (want 3), gfx1201 {} (want 0)", dev::k_profile_gfx1151.w4a4_dense_fast, dev::k_profile_gfx1201.w4a4_dense_fast);
+    std::size_t on_cells = 0;
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Target t = target(c, model, false);
+                nu::Target t0 = t;
+                t0.w4a4_dense_fast_profile = 0;  // the plan before the default (today's)
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan d = pl(t, mode, {}), d0 = pl(t0, mode, {});
+                NCHECK(d.flags.w4a4_sim == (can ? v3 : 0u), "w4a4 default {} {} {}: unset -> {} (want {})", c.name, model, mode, d.flags.w4a4_sim,
+                       can ? v3 : 0u);
+                on_cells += can && d.flags.w4a4_sim == v3;
+                // nothing but w4a4_sim moves against the plan without the default; and nothing at all where it is not taken
+                nu::Flags a = d.flags;
+                a.w4a4_sim = d0.flags.w4a4_sim;
+                NCHECK(a == d0.flags && d.ignored == d0.ignored && d.overrides == d0.overrides && d.lossy_override == d0.lossy_override &&
+                           nu::logLine(d) == nu::logLine(d0),
+                       "w4a4 default {} {} {}: only w4a4_sim moves (no note, same log line / overrides)", c.name, model, mode);
+                NCHECK((d.bitsKey() != d0.bitsKey()) == can, "w4a4 default {} {} {}: bitsKey changes exactly where the default is taken", c.name, model,
+                       mode);
+                // the opt-out: "0" / "" = the plan without the default, no note
+                for (const char* v : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, {{"W4A4", v}});
+                    NCHECK(z.flags == d0.flags && z.bitsKey() == d0.bitsKey() && z.ignored == d0.ignored, "w4a4 default {} {} {}: '{}' = off, no note",
+                           c.name, model, mode, v);
+                }
+                // explicit values: exactly as on the row-off plan (as before the default)
+                for (const char* v : {"1", "2", "3", "4", "5", "on"}) {
+                    const nu::Plan o = pl(t, mode, {{"W4A4", v}}), o0 = pl(t0, mode, {{"W4A4", v}});
+                    NCHECK(o.flags == o0.flags && o.bitsKey() == o0.bitsKey() && o.ignored == o0.ignored, "w4a4 default {} {} {}: explicit '{}' as before",
+                           c.name, model, mode, v);
+                }
+                // an explicit research arm wins over the default (W4A4 unset): the sim value alone, as before
+                const nu::Plan s = pl(t, mode, {{"W4A4_SIM", "w1dram"}}), s0 = pl(t0, mode, {{"W4A4_SIM", "w1dram"}});
+                NCHECK(s.flags == s0.flags && s.ignored == s0.ignored, "w4a4 default {} {} {}: WHIRL_W4A4_SIM set -> the sim arm, not the default", c.name,
+                       model, mode);
+                // the row value is the WHIRL_W4A4 digit it stands for (e.g. a row of 5 = the round-3 kernel)
+                nu::Target t5 = t;
+                t5.w4a4_dense_fast_profile = 5;
+                NCHECK(pl(t5, mode, {}).flags.w4a4_sim == (can ? *nu::parseW4a4("5") : 0u), "w4a4 default {} {} {}: a row of 5 -> parseW4a4(5)", c.name,
+                       model, mode);
+            }
+    NCHECK(on_cells == 1, "w4a4 default taken in {} cells (want 1: 8060S fast swift)", on_cells);
+    nu::Target tq = target(card("8060s"), "swift", false);
+    tq.has_mxfp4 = false;
+    NCHECK(pl(tq, "fast", {}).flags.w4a4_sim == 0u, "w4a4 default: a model without MXFP4 tensors -> off");
 }
 
 // v0252-8sattn3 (PLAN V1-148): the plan flag attn_i4pf picks the second int4 form of the fast gfx1151 prefill attention
@@ -2892,6 +2963,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testW4a4SimFlag();  // v0252-w4a4k2 (fails to build before the change: no Flags::w4a4_sim / parseW4a4Sim)
     testW4a4Flag();  // v0252-w4a4p (fails to build before the change: no parseW4a4 / w4a4_iu4 / EnvValues::w4a4)
     testW4a4Variants();  // v0252-w4a4p round 2 (fails to build before the change: no w4a4_iu4_lut / w4a4_iu4_xreuse)
+    testW4a4Default();  // v0252-w4a4def (fails to build before the change: no Target::w4a4_dense_fast_profile; then red while the rule is missing)
     testAttnSxnFlag();  // v0252-attnsx (fails to build before the change: no Flags::attn_sxn / Target::attn_sxn_profile)
     testAttnPfxFlag();  // v0252-attnlat (fails to build before the change: no Flags::attn_pfx / Target::attn_pfx_profile)
     testAttnI4pfFlag();  // v0252-8sattn3 (port: fails without the flag; round 3: fails while the gfx1151 row is off)
