@@ -275,7 +275,7 @@ void parseGemvWHead(Model& m, std::string_view list);
 void applyGemvEnv(Model& m);
 // v0251-a6port (feat026-ggemv): the gfx1151 MXFP4 gemvk table (TuneTable::gemv_k). defaultGemvK = the device
 // profile's row of the model class (gemvk_dense / gemvk_moe; all 0 off the 8060S), set by the load.
-// WHIRL_GEMV_K=nt:v,... REPLACES the table (v 1..9, 15 = auto by K through ops::gemvkAuto, "nt" alone = auto,
+// WHIRL_GEMV_K=nt:v,... REPLACES the table (v 1..10, 15 = auto by K through ops::gemvkAuto, "nt" alone = auto,
 // nt 2..kGemvkMaxNt); "off" or "0" = all 0 = the 0.2.5 path; "" = not set. Every variant is bitwise == the
 // gemvq path (checkGemvBitwise, kt gemvk), so the table moves speed only. applyGemvEnv reads it for the CLI.
 GemvR defaultGemvK(hip::Arch arch, bool moe);

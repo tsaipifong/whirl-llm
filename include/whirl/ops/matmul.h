@@ -79,7 +79,7 @@ struct GemvTune {
     const GemvR* gemv_w_head = nullptr;                             // gemvw variant for the q6_k head per n
     std::uint32_t gv_nmax_override = 0;                             // WHIRL_GV_NMAX (0: per type, 13 mxfp4 / 11)
     // feat026-ggemv (WHIRL_GEMV_K): gfx1151 MXFP4 gemvk variant per n; 0 = off (default, the gemvq_mr / gemvw
-    // path), 1..9 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
+    // path), 1..10 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
     const GemvR* gemv_k = nullptr;
 };
 inline constexpr std::uint8_t kGemvkAuto = 15;
