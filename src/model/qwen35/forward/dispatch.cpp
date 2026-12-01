@@ -6,6 +6,8 @@
 
 #include "../forward_internal.h"
 
+#include <cstdio>  // v0252-w4a4k2 round 4: the w4s gain diagnostic line (stderr)
+
 namespace whirl::qwen35 {
 
 void Context::mark(OpClass cls) {
@@ -100,6 +102,10 @@ void Context::gemvKernels(std::span<const Mat> ws, std::span<const DevPtr> ys, u
 void Context::matmulGroup(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, u32 n) {
     const bool ok = nf().gv_group && k.gv_grp && n <= gvMax() && !nf().float_gemv && ops::preciseAllows(ops::BitClass::q8_row, nf().prec_dec, n, gvMax());
     if (!ok && nf().gemvh_grp && matmulGroupGemvh(ws, xin, ys, n)) return;
+    // v0252-w4a4p round 2: the matrices below share one input (WHIRL_W4A4=3 packs it once for the LUT form); no input packed
+    // before the group counts, and the window closes with the group
+    w4q_grp = true;
+    w4q_xm_src = 0;
     bool done[3] = {false, false, false};
     for (std::size_t i = 0; i < ws.size(); ++i) {
         if (done[i]) continue;
@@ -128,6 +134,8 @@ void Context::matmulGroup(std::span<const Mat> ws, DevPtr xin, std::span<const D
             for (std::size_t j = 0; j < cnt; ++j) prof->matmul_bytes += gw[j].row_bytes * gw[j].nrows;
         mark(head_phase ? OpClass::head : OpClass::matmul);
     }
+    w4q_grp = false;
+    w4q_xm_src = 0;
 }
 
 // v0252-8sdec (PLAN V1-142; rule ops::chooseGemvhGroup, kernel kernels/gfx1151/gemv_hg.hip): precise decode / verify rows
@@ -236,7 +244,36 @@ void Context::matmul(const Mat& w, DevPtr xin, DevPtr y, u32 n, bool accumulate)
             x16_count = count;
             x16_fp8 = false;
         }
-        gemmF16(w, x16, y, n, acc);
+        // v0252-w4a4k2 (PLAN V1-144, kill-screen K2): the W4A4 fake-quant research arm (numerics flag w4a4_sim: fast, gfx1151,
+        // dense MXFP4 models; WHIRL_W4A4_SIM, default off) on the MXFP4 GEMMs of the trunk (not the output head): the
+        // activations round-trip per 32 through int4 into x16w (w4s_quant_x16; the x16 cache keeps the unquantized values for
+        // every other consumer), the weights take the re-quantized grid (GemmFlags::w4s_w -> w4s_dequant_f16_mxfp4)
+        const std::uint32_t sim = w.ty == GgmlType::mxfp4 && !head_phase && w.ncols % 256 == 0 ? nf().w4a4_sim : 0u;
+        // v0252-w4a4p (PLAN V1-144 round 1): WHIRL_W4A4=1 sets the iu4 bit next to its reference arm wga: the PRODUCT W4A4 iu4
+        // GEMM where ops::w4a4Takes accepts the matrix; any other matrix keeps the sim path of wga below (the same numbers)
+        if ((sim & whirl::numerics::w4a4_iu4) != 0 && ops::w4a4Takes(matShape(w), true, k)) {
+            // round 2: WHIRL_W4A4=2 / 3 take the LUT form (no weight copy) where ops::w4a4LutTakes accepts it; else round 1
+            if (ops::w4a4LutTakes(matShape(w), (sim & whirl::numerics::w4a4_iu4_lut) != 0, k))
+                w4qGemmLut(w, x16, y, n, acc, (sim & whirl::numerics::w4a4_iu4_xreuse) != 0,
+                           ops::w4a4WideTakes(matShape(w), (sim & whirl::numerics::w4a4_iu4_wide) != 0, k));
+            else
+                w4qGemm(w, x16, y, n, acc);
+            finish();
+            return;
+        }
+        DevPtr xg = x16;
+        if ((sim & (whirl::numerics::w4a4_sim_a | whirl::numerics::w4a4_sim_am)) != 0 && k.w4s_qx != nullptr) {
+            if (x16w == 0) x16w = alloc(x16_bytes);
+            const u64 nblk = static_cast<u64>(count) / 32;
+            hip::launch(k.w4s_qx, D(static_cast<u32>(std::min<u64>((nblk + 255) / 256, 65535))), D(256), 0, stream, x16, x16w, nblk,
+                        I((sim & whirl::numerics::w4a4_sim_am) != 0 ? 1 : 0));
+            xg = x16w;
+        }
+        // round 2: the weight grid (w4a4_sim bits 8..10) -> GemmFlags::w4s_w = grid + 1
+        const std::uint8_t wg = (sim & whirl::numerics::w4a4_sim_w) != 0 ? static_cast<std::uint8_t>(((sim >> whirl::numerics::w4a4_sim_grid_shift) & 7u) + 1u) : 0;
+        // round 3: the gain modifier (w4a4_sim bit g / r) -> GemmFlags::w4s_gain 1 (tensor) / 2 (row)
+        const std::uint8_t wgain = wg == 0 ? 0 : (sim & whirl::numerics::w4a4_sim_g) != 0 ? 1 : (sim & whirl::numerics::w4a4_sim_r) != 0 ? 2 : 0;
+        gemmF16(w, xg, y, n, acc, wg, wgain);
     }
     finish();
 }
@@ -245,8 +282,12 @@ void Context::matmul(const Mat& w, DevPtr xin, DevPtr y, u32 n, bool accumulate)
 // the x16 cache). The kernel, the optional dequant into w16 and the grids come from ops::chooseGemmF16 (K-2); since
 // v0252-pp2k2 through ops::planGemmF16, which may split the rows into the 256-tile bulk and a gemms tail (same bits):
 // each piece launches on its rows of x16in and y (row-major per token), in order.
-void Context::gemmF16(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc) {
-    const ops::GemmPieces pc = ops::planGemmF16(matShape(w), n, w.tune[tuneBucket(n)], gemmFlags(), k);
+void Context::gemmF16(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc, std::uint8_t w4s_w, std::uint8_t w4s_gain) {
+    ops::GemmFlags gf = gemmFlags();
+    gf.w4s_w = w4s_w;  // v0252-w4a4k2 (only Context::matmul passes true)
+    gf.w4s_gain = w4s_gain;  // round 3
+    w4s_gain_cur = w4s_w != 0 && w4s_gain != 0 ? w4sGainsOf(w, static_cast<int>(w4s_w) - 1, w4s_gain) : 0;
+    const ops::GemmPieces pc = ops::planGemmF16(matShape(w), n, w.tune[tuneBucket(n)], gf, k);
     for (std::size_t i = 0; i < pc.n; ++i) {
         const ops::GemmPiece& g = pc.p[i];
         if (pc.n == 1) {
@@ -256,6 +297,127 @@ void Context::gemmF16(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc) {
             gemmPlanLaunch(g.plan, w, x16in + static_cast<u64>(g.row0) * w.ncols * 2, y + static_cast<u64>(g.row0) * w.nrows * y_el, g.rows, acc);
         }
     }
+}
+
+// v0252-w4a4k2 round 3: the least-squares gains of matrix w on weight grid `grid` (mode 1 = one per tensor, 2 = one per row),
+// computed once per (matrix, grid, mode) at its first use: w4s_gain_terms on the device (num / den per row, double, the
+// bits of gemm_w4a4_sim.h w4s_gain_terms_row), download, ops::w4sGains on the host, upload nrows f32 gains. Cache: the
+// Context's w4s_gains list (key = weight pointer + grid + mode), buffers from alloc() (kept for the Context's life; the
+// switch is a fast-only research arm, so the memory is nrows x 4 bytes per matrix, ~0.5 MB for Swift).
+DevPtr Context::w4sGainsOf(const Mat& w, int grid, std::uint8_t mode) {
+    for (const W4sGain& e : w4s_gains)
+        if (e.w == w.ptr && e.grid == grid && e.mode == mode) return e.gains;
+    if (k.w4s_gterms == nullptr) throw std::runtime_error("W4A4 sim: no w4s_gain_terms kernel in this code object");
+    const u64 rows = w.nrows;
+    if (w4s_terms_rows < rows) {
+        w4s_terms = alloc(rows * 16);
+        w4s_terms_rows = rows;
+    }
+    hip::launch(k.w4s_gterms, D(static_cast<u32>((rows + 63) / 64)), D(64), 0, stream, w.ptr, w.row_bytes, I(w.ncols), I(w.nrows), grid, w4s_terms,
+                w4s_terms + rows * 8);
+    hip::streamSync(stream);
+    std::vector<double> nd(static_cast<std::size_t>(rows) * 2);
+    hip::download(nd.data(), w4s_terms, rows * 16);
+    std::vector<float> g(static_cast<std::size_t>(rows));
+    ops::w4sGains(nd.data(), nd.data() + rows, static_cast<u32>(rows), mode, g.data());
+    // round 4: one diagnostic line per (matrix, grid, mode) at its first use - only reachable with a gain modifier in
+    // WHIRL_W4A4_SIM (a fast-only research switch): rows, min / max gain, non-finite terms
+    {
+        float gmin = g.empty() ? 1.0f : g[0], gmax = gmin;
+        u32 bad = 0;
+        for (std::size_t r = 0; r < g.size(); ++r) {
+            gmin = std::min(gmin, g[r]);
+            gmax = std::max(gmax, g[r]);
+            bad += !std::isfinite(nd[r]) || !std::isfinite(nd[rows + r]);
+        }
+        std::fprintf(stderr, "w4s gain: matrix 0x%llx %ux%u grid %d mode %s rows %llu gain min %.6g max %.6g non-finite terms %u\n",
+                     static_cast<unsigned long long>(w.ptr), static_cast<unsigned>(w.nrows), static_cast<unsigned>(w.ncols), grid,
+                     mode == 1 ? "g" : "r", static_cast<unsigned long long>(rows), gmin, gmax, bad);
+    }
+    const DevPtr buf = alloc(rows * 4);
+    hip::upload(buf, g.data(), rows * 4);
+    w4s_gains.push_back(W4sGain{w.ptr, grid, mode, buf});
+    return buf;
+}
+
+// v0252-w4a4p (PLAN V1-144 round 1): the PRODUCT W4A4 iu4 GEMM of matrix w (kernels/gfx1151/gemm_w4a4q.hip, math
+// kernels/shared/gemm_w4a4_prod.h): y[t][:] (+)= W4A4(w, x16in[t][:]) for n tokens, y f32 or f16 (out_h16, as the f16 GEMM it
+// replaces). The weights are converted once per matrix, at its first use (w4qMatOf: packed int4 + f32 scale per 32 with the
+// tensor gain of the reference arm wga folded in); the activations are quantized per call into w4q_x (a separate pass in
+// round 1: packed int4 + step per 32).
+Context::W4qMat Context::w4qMatOf(const Mat& w) {
+    for (const W4qMat& e : w4q_mats)
+        if (e.w == w.ptr) return e;
+    const DevPtr gains = w4sGainsOf(w, 0, 1);  // the reference arm's tensor gain (grid w, mode g): the same bits as the sim
+    W4qMat m;
+    m.w = w.ptr;
+    const u64 qbytes = static_cast<u64>(w.nrows) * w.ncols / 2, sbytes = static_cast<u64>(w.nrows) * (w.ncols / 32) * 4;
+    m.wq = alloc(qbytes);
+    m.ws = alloc(sbytes);
+    const u64 total = static_cast<u64>(w.nrows) * (w.ncols / 32);
+    hip::launch(k.w4q_wc, D(static_cast<u32>(std::min<u64>((total + 255) / 256, 65535))), D(256), 0, stream, w.ptr, w.row_bytes, m.wq, m.ws, I(w.ncols),
+                I(w.nrows), gains);
+    w4q_bytes += qbytes + sbytes;
+    // one line per matrix at its conversion (only reachable with WHIRL_W4A4=1, a fast-only opt-in)
+    std::fprintf(stderr, "w4a4 iu4: converted matrix 0x%llx %ux%u (%llu bytes, total %llu)\n", static_cast<unsigned long long>(w.ptr),
+                 static_cast<unsigned>(w.nrows), static_cast<unsigned>(w.ncols), static_cast<unsigned long long>(qbytes + sbytes),
+                 static_cast<unsigned long long>(w4q_bytes));
+    w4q_mats.push_back(m);
+    return m;
+}
+
+void Context::w4qGemm(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc) {
+    const W4qMat m = w4qMatOf(w);
+    const u64 count = static_cast<u64>(n) * w.ncols, nblk = count / 32;
+    const u64 need = count / 2 + nblk * 4;
+    if (need > w4q_x_bytes) {
+        if (w4q_x != 0) freeAlloc(w4q_x);
+        w4q_x_bytes = std::max<u64>(need, x16_bytes);
+        w4q_x = alloc(w4q_x_bytes);
+    }
+    const DevPtr xq = w4q_x, xs = w4q_x + count / 2;  // count / 2 is a multiple of 128 (ncols % 256 == 0)
+    hip::launch(k.w4q_qx, D(static_cast<u32>(std::min<u64>((nblk + 255) / 256, 65535))), D(256), 0, stream, x16in, xq, xs, nblk);
+    w4q_xm_src = 0;  // round 2: w4q_x no longer holds an MXFP4-order input
+    hip::launch(k.w4q_gemm, D((n + 127) / 128, w.nrows / 128), D(256), 0, stream, m.wq, m.ws, xq, xs, y, I(w.ncols), I(w.nrows), I(n), acc,
+                I(out_h16 ? 1 : 0));
+}
+
+// v0252-w4a4p round 2 (WHIRL_W4A4=2 / 3): the LUT form of the product GEMM - w4q_gemm_m reads the MXFP4 matrix itself (codes
+// remapped to int4 levels in the kernel, scale = E8M0 x 12/7 x the reference arm's gain, computed in the kernel): no weight copy,
+// only the nrows f32 gains of w4sGainsOf (also kept by round 1). The input is packed in the MXFP4 nibble order (w4q_quant_xm);
+// with reuse (=3), inside one matmulGroup (q / k / v, gate / up, qkv / z: one input, unchanged between the calls) the packing
+// of the first matrix serves the others. Codes, scales and fold order are round 1's: the outputs are bitwise WHIRL_W4A4=1's.
+void Context::w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc, bool reuse, bool wide) {
+    const std::size_t g0 = w4s_gains.size();
+    const DevPtr gains = w4sGainsOf(w, 0, 1);  // the reference arm's tensor gain (grid w, mode g): the bits round 1 folds in
+    if (w4s_gains.size() != g0) {
+        w4q_lut_n += 1;
+        // one line per matrix at its first use (only reachable with WHIRL_W4A4=2 / 3, a fast-only opt-in)
+        std::fprintf(stderr, "w4a4 iu4 lut: matrix 0x%llx %ux%u reads the MXFP4 bytes (no weight copy; extra bytes %llu = gains; matrices %u)\n",
+                     static_cast<unsigned long long>(w.ptr), static_cast<unsigned>(w.nrows), static_cast<unsigned>(w.ncols),
+                     static_cast<unsigned long long>(w.nrows) * 4, w4q_lut_n);
+    }
+    const u64 count = static_cast<u64>(n) * w.ncols, nblk = count / 32;
+    const u64 need = count / 2 + nblk * 4;
+    if (need > w4q_x_bytes) {
+        if (w4q_x != 0) freeAlloc(w4q_x);
+        w4q_x_bytes = std::max<u64>(need, x16_bytes);
+        w4q_x = alloc(w4q_x_bytes);
+        w4q_xm_src = 0;
+    }
+    const DevPtr xq = w4q_x, xs = w4q_x + count / 2;
+    if (!(reuse && w4q_grp && w4q_xm_src == x16in && w4q_xm_count == count)) {
+        hip::launch(k.w4q_qxm, D(static_cast<u32>(std::min<u64>((nblk + 255) / 256, 65535))), D(256), 0, stream, x16in, xq, xs, nblk);
+        w4q_xm_src = x16in;
+        w4q_xm_count = count;
+    }
+    // round 2b (=4): the 256-token tile, 512 threads (the caller checked ops::w4a4WideTakes)
+    if (wide)
+        hip::launch(k.w4q_gemm_m2, D((n + 255) / 256, w.nrows / 128), D(512), 0, stream, w.ptr, w.row_bytes, gains, xq, xs, y, I(w.ncols), I(w.nrows),
+                    I(n), acc, I(out_h16 ? 1 : 0));
+    else
+        hip::launch(k.w4q_gemm_m, D((n + 127) / 128, w.nrows / 128), D(256), 0, stream, w.ptr, w.row_bytes, gains, xq, xs, y, I(w.ncols), I(w.nrows),
+                    I(n), acc, I(out_h16 ? 1 : 0));
 }
 
 // one launch of an f16 GEMM plan over n rows (the body of gemmF16 before v0252-pp2k2, unchanged)
@@ -281,7 +443,14 @@ void Context::gemmPlanLaunch(const ops::GemmPlan& p, const Mat& w, DevPtr x16in,
     DevPtr wptr = w.ptr;
     u64 wrb = w.row_bytes;
     if (p.dequant) {
-        hip::launch(p.dq, p.dq_grid, D(256), 0, stream, w.ptr, w.row_bytes, w16, ncols, nrows);
+        if (p.dq_gain) {  // v0252-w4a4k2 round 3: the gain twin takes the gain array of this matrix
+            if (w4s_gain_cur == 0) throw std::runtime_error("W4A4 sim: a gain dequant plan without gains");
+            hip::launch(p.dq, p.dq_grid, D(256), 0, stream, w.ptr, w.row_bytes, w16, ncols, nrows, w4s_gain_cur);
+        } else {
+            hip::launch(p.dq, p.dq_grid, D(256), 0, stream, w.ptr, w.row_bytes, w16, ncols, nrows);
+        }
+        // round 4: BOTH dequant forms leave the f16 weights in w16 (round 3 set this only for the plain one, so a gain arm's
+        // GEMM read the raw MXFP4 bytes as f16: NaN logits; iso forward.dispatch w4s_gain_launch)
         wptr = w16;
         wrb = static_cast<u64>(w.ncols) * 2;
     }

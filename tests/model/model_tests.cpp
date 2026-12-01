@@ -2584,6 +2584,8 @@ void testEnvSnapshot() {
                                      "ARGMAX_MB",  // v0252-f1arg3: Model::load -> Context::argmaxMbMode (iso forward.mtp_verify argmax_mb)
                                      "ATTN_SX",  // v0252-strixc2: numerics loadFlags, not in the exec dump (unit testAttnSxFlag)
                                      "ATTN_I4QK",  // v0252-8sfp: numerics loadFlags, not in the exec dump (unit testAttnI4qkFlag)
+                                     "W4A4_SIM",  // v0252-w4a4k2: numerics loadFlags, not in the exec dump (unit testW4a4SimFlag)
+                                     "W4A4",  // v0252-w4a4p: numerics loadFlags, not in the exec dump (unit testW4a4Flag)
                                      "ATTN_I4PF",  // v0252-8sattn3: numerics loadFlags, not in the exec dump (unit testAttnI4pfFlag)
                                      "ATTN_SXN",  // v0252-attnsx: numerics loadFlags, not in the exec dump (unit testAttnSxnFlag)
                                      "ATTN_PFX",  // v0252-attnlat: numerics loadFlags, not in the exec dump (unit testAttnPfxFlag)

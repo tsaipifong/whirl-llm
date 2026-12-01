@@ -147,6 +147,15 @@ struct GemmFlags {
     // v0252-pp2k2 (F1): the token-tail split of planGemmF16. Context::gemmFlags: device::Profile::gemm_tail unless
     // WHIRL_GEMM_TAIL sets it (config::gemmTailEnv at the load: "0" off, other values on)
     bool gemm_tail = false;
+    // v0252-w4a4k2 (PLAN V1-144 K2): the W4A4 fake-quant arm's weight half. An MXFP4 matrix (whole superblocks) then always runs
+    // as MatmulKernels::w4s_dq (per-32 int4 re-quantized grid) into the f16 weight scratch + the tuned slot's f16 GEMM, never a
+    // kernel that decodes the original MXFP4 values, and without the token-tail split. Off unless Context::matmul sets it
+    // (numerics flag w4a4_sim, fast, gfx1151 dense); no effect where the table has no w4s_dq.
+    // round 2: 0 = off, g + 1 = weight grid g (MatmulKernels::w4s_dq[g]: 0 w, 1 w1, 2 w1e, 3 w1d, 4 wb)
+    std::uint8_t w4s_w = 0;
+    // round 3: 0 = no gain, 1 = one gain per tensor (g), 2 = one per row (r): the dequant becomes MatmulKernels::w4s_dqg[grid]
+    // (GemmPlan::dq_gain; the caller passes the gain array); without that entry the arm is off
+    std::uint8_t w4s_gain = 0;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {
@@ -160,7 +169,24 @@ struct GemmPlan {
     // v0252-pp2k2: the kernel writes f16 outputs (an h16 twin: gemmhh_f16 / gemm_ch / gemmhqh / gemmsh); set for the
     // gemmh / gemmhq / gemms plans (the kinds planGemmF16 splits or launches as a tail), false otherwise
     bool y_h16 = false;
+    // v0252-w4a4k2 round 3: dq is a w4s gain entry: the dequant launch takes one more argument (const float* gain per row)
+    bool dq_gain = false;
 };
+// v0252-w4a4k2 round 3: the least-squares gains of the W4A4 fake-quant weight grids from the per-row terms num_r = <w_r, w_hat_r>,
+// den_r = <w_hat_r, w_hat_r> (the w4s_gain_terms kernel): mode 1 (tensor) = every row gets sum num / sum den (rows in order),
+// mode 2 (row) = num_r / den_r; den 0 or a non-finite ratio -> 1. out: nrows f32 gains.
+void w4sGains(const double* num, const double* den, std::uint32_t nrows, int mode, float* out);
+// v0252-w4a4p (PLAN V1-144 round 1): whether the PRODUCT W4A4 iu4 GEMM (MatmulKernels::w4q_*) runs matrix w: iu4 = the plan's
+// w4a4_iu4 bit (WHIRL_W4A4=1; fast, gfx1151, dense MXFP4), an MXFP4 trunk matrix (not the head) with ncols % 256 == 0 and
+// nrows % 128 == 0, and all of w4q_wc / w4q_qx / w4q_gemm / w4s_gterms present. false: the sim path of the same value runs
+bool w4a4Takes(const MatShape& w, bool iu4, const kernels::MatmulKernels& k);
+// v0252-w4a4p round 2: whether the LUT form (MatmulKernels::w4q_qxm / w4q_gemm_m: reads the MXFP4 matrix in the loop, no
+// converted copy; WHIRL_W4A4=2 / 3 -> lut) runs matrix w: w4a4Takes(w, true, k), both round-2 kernels present and row_bytes % 8 == 0
+// (the kernel's 8-byte sub-block loads). false: the round-1 product path runs it (bitwise the same numbers)
+bool w4a4LutTakes(const MatShape& w, bool lut, const kernels::MatmulKernels& k);
+// round 2b: whether the LUT GEMM runs matrix w on the 256-token tile (MatmulKernels::w4q_gemm_m2; WHIRL_W4A4=4 -> wide):
+// w4a4LutTakes(w, true, k) and w4q_gemm_m2 present. false: w4q_gemm_m (bitwise the same numbers)
+bool w4a4WideTakes(const MatShape& w, bool wide, const kernels::MatmulKernels& k);
 // the tuned choice code for n rows: [0, G) fused gemm_c on the quantized bytes, [G, 2G) dequant + f16 gemm_c,
 // [2G, 2G + S) gemms slot (G = kGemmCfgs.size(), S = kGemmsCfgs.size())
 std::uint32_t precChoice(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);

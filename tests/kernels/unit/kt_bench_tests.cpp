@@ -8,6 +8,9 @@
 #include "../kt_bench.h"
 #include "../kt_dq4s.h"  // v0252-8sq5: the dq4s split-count bench table
 #include "../kt_ws4s.h"  // v0252-8sws: the ws4s split-count bench table
+#include "../kt_w4a4p.h"  // v0252-w4a4: the W4A4 speed probe's int4 packing, quantizer, references, shape table, projection
+#include "../../../kernels/shared/gemm_w4a4_sim.h"  // v0252-w4a4k2: the W4A4 fake-quant arm's math (host half)
+#include "../../../kernels/shared/gemm_w4a4_prod.h"  // v0252-w4a4p: the product W4A4 iu4 GEMM's packing / scales / fold (host half)
 #include "../kt_sx_arm.h"  // v0252-attnlat: attnbench SX arm B (WHIRL_KT_BENCH_SX_B)
 #include "../../../kernels/gfx1151/attn_ws4_index.h"  // ws4::block_range / block_range_ns (host-includable)
 #include "whirl/device_profile.h"
@@ -1219,6 +1222,670 @@ static void test_ws4s_table_cells() {
           std::any_of(cs.begin(), cs.end(), [](const ws4s::Cell& c) { return c.name == "ornith.q8hkv.L32768.rows2.s16_vs_s64.table"; }));
 }
 
+// ---------------------------------------------------------------- w4a4p (v0252-w4a4, K1): int4 packing, quantizer, references
+static void test_w4a4p_pack() {
+    std::size_t bad = 0;
+    for (int lo = -8; lo <= 7; ++lo)
+        for (int hi = -8; hi <= 7; ++hi) {
+            const std::uint8_t b = w4a4p::packPair(lo, hi);
+            bad += w4a4p::nib(b, 0) != lo || w4a4p::nib(b, 1) != hi;
+        }
+    check("w4a4p: packPair / nib round trip over all 256 int4 pairs", bad == 0, num(static_cast<double>(bad)));
+    int q[64];
+    for (int i = 0; i < 64; ++i) q[i] = (i * 5) % 15 - 7;
+    std::uint8_t p[32];
+    w4a4p::packRow(q, 64, p);
+    bad = 0;
+    for (int i = 0; i < 64; ++i) bad += w4a4p::unpackAt(p, i) != q[i];
+    check("w4a4p: packRow / unpackAt keep K order (low nibble = even k)", bad == 0 && (p[0] & 15) == (q[0] & 15) && (p[0] >> 4) == (q[1] & 15));
+}
+
+static void test_w4a4p_quant() {
+    std::vector<float> x(64);
+    for (int i = 0; i < 32; ++i) x[static_cast<std::size_t>(i)] = (i - 16) * 0.21875f;  // amax 3.5 (i = 0): d 0.5
+    for (int i = 32; i < 64; ++i) x[static_cast<std::size_t>(i)] = 0.f;                // all-zero block
+    std::uint8_t q[32];
+    float s[2];
+    w4a4p::quantRow(x.data(), 64, q, s);
+    bool ok = s[0] == 3.5f / 7.f && s[1] == 0.f;
+    std::size_t bad = 0;
+    for (int i = 0; i < 32; ++i) {
+        const int c = w4a4p::unpackAt(q, i);
+        bad += c < -7 || c > 7 || std::fabs(x[static_cast<std::size_t>(i)] - c * s[0]) > 0.5f * s[0] * (1 + 1e-6f);
+    }
+    for (int i = 32; i < 64; ++i) bad += w4a4p::unpackAt(q, i) != 0;
+    check("w4a4p: quantRow amax / 7, |x - q d| <= d / 2, codes in -7..7, zero block -> scale 0 / codes 0", ok && bad == 0 && w4a4p::unpackAt(q, 0) == -7,
+          num(static_cast<double>(bad)));
+}
+
+static void test_w4a4p_mx() {
+    const int want[16] = {0, 1, 1, 2, 2, 4, 5, 7, 0, -1, -1, -2, -2, -4, -5, -7};
+    std::size_t bad = 0;
+    for (int n = 0; n < 16; ++n) bad += w4a4p::mxToI4(n) != want[n];
+    check("w4a4p: MXFP4 code -> int4 LUT {0,1,1,2,2,4,5,7} (+ sign; rint(kv*7/12), 3.5 -> 4)", bad == 0);
+    // one 256-value unit: E8M0 bytes 120 + ib, value j of sub-block ib = code (j + ib) % 16
+    std::vector<std::uint8_t> mx(136);
+    for (int ib = 0; ib < 8; ++ib) {
+        mx[static_cast<std::size_t>(ib)] = static_cast<std::uint8_t>(120 + ib);
+        for (int j = 0; j < 16; ++j)
+            mx[static_cast<std::size_t>(8 + 16 * ib + j)] = static_cast<std::uint8_t>(((j + ib) % 16) | (((j + 16 + ib) % 16) << 4));
+    }
+    std::uint8_t q[128];
+    float s[8];
+    w4a4p::mxRowToI4(mx.data(), 256, q, s);
+    bad = 0;
+    for (int ib = 0; ib < 8; ++ib) {
+        bad += s[ib] != static_cast<float>(std::ldexp(12.0 / 7.0, 120 + ib - 128));
+        for (int j = 0; j < 32; ++j) bad += w4a4p::unpackAt(q, ib * 32 + j) != want[(j + ib) % 16];
+        // the re-quantized value stays within half a step (6/7 of 2^(e-128)) of the MXFP4 value; kv +-6 is the tie (3.5 -> 4:
+        // exactly half a step), hence the relative slack for the f32 scale
+        for (int j = 0; j < 32; ++j) {
+            const double mxv = w4a4p::kMxKv[static_cast<std::size_t>((j + ib) % 16)] * std::ldexp(1.0, 120 + ib - 128);
+            const double qv = w4a4p::unpackAt(q, ib * 32 + j) * static_cast<double>(s[ib]);
+            bad += std::fabs(mxv - qv) > 0.5 * static_cast<double>(s[ib]) * (1 + 1e-6);
+        }
+    }
+    check("w4a4p: mxRowToI4 - qs low nibble = value j, high = j + 16; scale 2^(e-128) * 12/7; error <= half a step", bad == 0, num(static_cast<double>(bad)));
+}
+
+static void test_w4a4p_refs() {
+    const int k = 512;
+    std::vector<int> a(k), b(k);
+    std::int64_t want = 0;
+    for (int i = 0; i < k; ++i) {
+        a[static_cast<std::size_t>(i)] = (i * 7 + 3) % 15 - 7;
+        b[static_cast<std::size_t>(i)] = (i * 11 + 1) % 16 - 8;
+        want += a[static_cast<std::size_t>(i)] * b[static_cast<std::size_t>(i)];
+    }
+    std::vector<std::uint8_t> pa(k / 2), pb(k / 2);
+    w4a4p::packRow(a.data(), k, pa.data());
+    w4a4p::packRow(b.data(), k, pb.data());
+    check("w4a4p: refI4 == brute-force int dot", w4a4p::refI4(pa.data(), pb.data(), k) == want);
+    std::vector<float> sa(k / 32), sb(k / 32);
+    for (int j = 0; j < k / 32; ++j) {
+        sa[static_cast<std::size_t>(j)] = std::ldexp(1.f, -(j % 5)) * 1.5f;
+        sb[static_cast<std::size_t>(j)] = 0.01f * (j + 1);
+    }
+    const float f = w4a4p::refFoldF32(pa.data(), sa.data(), pb.data(), sb.data(), k);
+    double y, sc;
+    w4a4p::refFoldF64(pa.data(), sa.data(), pb.data(), sb.data(), k, y, sc);
+    check("w4a4p: refFoldF32 within 16 f32 ulps of the term scale of refFoldF64", sc > 0 && std::fabs(f - y) <= sc * 16 * 1.2e-7, num(f) + " vs " + num(y));
+    // fold with unit scales == the plain int sum
+    std::vector<float> one(k / 32, 1.f);
+    check("w4a4p: refFoldF32 with unit scales == refI4", static_cast<std::int64_t>(w4a4p::refFoldF32(pa.data(), one.data(), pb.data(), one.data(), k)) == want);
+    // per-128 fold (g 4): uses the scales of blocks 0, 4, 8, ... over 128-value dots
+    double y4 = 0, want4 = 0, sc4;
+    for (int g0 = 0; g0 < k / 32; g0 += 4) {
+        std::int64_t d = 0;
+        for (int i = g0 * 32; i < (g0 + 4) * 32; ++i) d += a[static_cast<std::size_t>(i)] * b[static_cast<std::size_t>(i)];
+        want4 += static_cast<double>(d) * (static_cast<double>(sa[static_cast<std::size_t>(g0)]) * sb[static_cast<std::size_t>(g0)]);
+    }
+    w4a4p::refFoldF64(pa.data(), sa.data(), pb.data(), sb.data(), k, y4, sc4, 4);
+    const float f4 = w4a4p::refFoldF32(pa.data(), sa.data(), pb.data(), sb.data(), k, 4);
+    check("w4a4p: per-128 fold (g 4) = sum over 128-value dots x the group's first-block scales", std::fabs(y4 - want4) <= 1e-9 * sc4 &&
+                                                                                                    std::fabs(f4 - want4) <= sc4 * 16 * 1.2e-7,
+          num(y4) + " / " + num(f4) + " vs " + num(want4));
+    check("w4a4p: blockDot over 4 blocks == the sum of the 4 single-block dots",
+          w4a4p::blockDot(pa.data(), pb.data(), 4, 4) == w4a4p::blockDot(pa.data(), pb.data(), 4) + w4a4p::blockDot(pa.data(), pb.data(), 5) +
+                                                              w4a4p::blockDot(pa.data(), pb.data(), 6) + w4a4p::blockDot(pa.data(), pb.data(), 7));
+}
+
+static void test_w4a4p_table_projection() {
+    check("w4a4p: Swift dense table = 400 GEMM launches per forward (P1a sec 3.3)", w4a4p::launchesPerForward() == 400);
+    std::size_t bad = 0;
+    for (const auto& s : w4a4p::kSwift) bad += !w4a4p::shapeOk(s.rows, s.k, 2048) || !w4a4p::shapeOk(s.rows, s.k, 8192);
+    check("w4a4p: every Swift shape divides the probe tile at 2048 / 8192 tokens", bad == 0);
+    check("w4a4p: shapeOk rejects a partial tile", !w4a4p::shapeOk(17408, 5120, 2000) && !w4a4p::shapeOk(100, 5120, 2048));
+    // two shapes, equal A time weight: R = mean; f 0.86, no producer: saved = 0.86 * (1 - R)
+    const std::vector<w4a4p::CellR> cells = {{100.0, 0.70, 0.02, 1}, {50.0, 0.90, 0.04, 2}};
+    const w4a4p::Projection p = w4a4p::project(cells, 0.0, 0.86);
+    const double R = 0.5 * 0.70 + 0.5 * 0.90, h = std::sqrt(0.5 * 0.02 * 0.5 * 0.02 + 0.5 * 0.04 * 0.5 * 0.04);
+    check("w4a4p: project R = A-time-weighted ratio, half-width in quadrature", std::fabs(p.R - R) < 1e-12 && std::fabs(p.R_half - h) < 1e-12);
+    check("w4a4p: project saved = f (1 - R), gain = 1 / (1 - saved) - 1, lo / hi from R -+ half",
+          std::fabs(p.saved - 0.86 * (1 - R)) < 1e-12 && std::fabs(p.gain - (1 / (1 - p.saved) - 1)) < 1e-12 && p.gain_lo < p.gain && p.gain < p.gain_hi);
+    const w4a4p::Projection q = w4a4p::project(cells, 40.0, 0.86);  // producer 40 us per 200 us of GEMM: P 0.2
+    check("w4a4p: producer share subtracts f * P", std::fabs(q.P - 0.2) < 1e-12 && std::fabs(q.saved - (p.saved - 0.86 * 0.2)) < 1e-12);
+    check("w4a4p: verdict GAIN / LOSS / OPEN from the interval alone",
+          w4a4p::verdict(p) == "GAIN" && w4a4p::verdict(w4a4p::project({{100.0, 1.10, 0.01, 1}}, 0.0, 0.86)) == "LOSS" &&
+              w4a4p::verdict(w4a4p::project({{100.0, 1.00, 0.05, 1}}, 0.0, 0.86)) == "OPEN" && w4a4p::verdict(w4a4p::project({}, 0.0, 0.86)) == "NONE");
+}
+
+// ---------------------------------------------------------------- w4s (v0252-w4a4k2, PLAN V1-144 kill-screen K2)
+// The W4A4 fake-quant arm (kernels/shared/gemm_w4a4_sim.h, kernels w4s_dequant_f16_mxfp4 / w4s_quant_x16) must compute the
+// probe's numbers: the int4 codes and f32 scales of kt_w4a4p.h (mxToI4 / mxI4Scale / quantRow), each dequantized value
+// rounded once to f16. These cases pin sim == reference on the CPU (the GPU kernels are pinned to the same host functions by
+// whirl-kernel-test --only w4s). Fail to build before the change (no gemm_w4a4_sim.h).
+static void test_w4s_f2h() {
+    struct C {
+        float f;
+        std::uint16_t h;
+    };
+    const C cs[] = {{1.f, 0x3C00}, {-2.f, 0xC000}, {65504.f, 0x7BFF}, {65520.f, 0x7C00}, {std::ldexp(1.f, -24), 0x0001}, {std::ldexp(1.f, -25), 0x0000},
+                    {std::ldexp(3.f, -25), 0x0002}, {1.f + std::ldexp(1.f, -11), 0x3C00}, {1.f + 3 * std::ldexp(1.f, -11), 0x3C02}, {0.f, 0x0000},
+                    {-0.f, 0x8000}, {std::ldexp(1.f, -14), 0x0400}, {INFINITY, 0x7C00}, {1e-30f, 0x0000}};
+    std::size_t bad = 0;
+    for (const C& c : cs) bad += w4s_f2h(c.f) != c.h;
+    for (std::uint32_t h = 0; h < 0x7C00; ++h) bad += w4s_f2h(w4s_h2f(static_cast<std::uint16_t>(h))) != h;  // every finite half round-trips
+    check("w4s: host f32 -> f16 rounds to nearest even (subnormals, overflow, ties) and inverts h2f on every finite half", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
+static void test_w4s_weights() {
+    std::size_t bad = 0;
+    for (int n = 0; n < 16; ++n) bad += w4s_wlevel(n) != w4a4p::mxToI4(n);
+    check("w4s: weight level of every MXFP4 code == kt_w4a4p mxToI4 (0,1,1,2,2,4,5,7 + sign)", bad == 0);
+    bad = 0;
+    for (std::uint32_t e = 2; e < 256; ++e) {
+        const float a = w4s_wscale(e), b = w4a4p::mxI4Scale(static_cast<int>(e));
+        bad += std::memcmp(&a, &b, 4) != 0;
+    }
+    check("w4s: weight scale 2^(e-128) x 12/7 == kt_w4a4p mxI4Scale bitwise (e 2..255, normal f32)", bad == 0, num(static_cast<double>(bad)));
+    bad = 0;
+    for (std::uint32_t e = 0; e < 256; ++e)
+        for (int n = 0; n < 16; ++n)
+            bad += w4s_f2h(w4s_wval(n, e)) != w4s_f2h(static_cast<float>(w4a4p::mxToI4(n)) * w4a4p::mxI4Scale(static_cast<int>(e)));
+    check("w4s: dequantized f16 weight == f16(level x scale) of kt_w4a4p for every code and E8M0 byte", bad == 0, num(static_cast<double>(bad)));
+    // a 512-value row (2 units): the host row decode == mxRowToI4's codes x scales, value order j / j + 16 per sub-block
+    std::vector<std::uint8_t> mx(2 * 136);
+    std::uint32_t s = 12345;
+    auto rnd = [&]() { return s = s * 1664525u + 1013904223u, s >> 8; };
+    for (int u = 0; u < 2; ++u) {
+        for (int ib = 0; ib < 8; ++ib) mx[static_cast<std::size_t>(u * 136 + ib)] = static_cast<std::uint8_t>(100 + rnd() % 30);
+        for (int j = 0; j < 128; ++j) mx[static_cast<std::size_t>(u * 136 + 8 + j)] = static_cast<std::uint8_t>(rnd());
+    }
+    std::vector<std::uint16_t> h(512);
+    w4s_dequant_row_host(mx.data(), 512, h.data());
+    std::vector<std::uint8_t> q(256);
+    std::vector<float> sc(16);
+    w4a4p::mxRowToI4(mx.data(), 512, q.data(), sc.data());
+    bad = 0;
+    for (int i = 0; i < 512; ++i) bad += h[static_cast<std::size_t>(i)] != w4s_f2h(static_cast<float>(w4a4p::unpackAt(q.data(), i)) * sc[static_cast<std::size_t>(i / 32)]);
+    check("w4s: host row dequant (the kernel's reference) == kt_w4a4p mxRowToI4 codes x scales, 512 values", bad == 0, num(static_cast<double>(bad)));
+}
+
+// rows of f16-representable values: normal * sigma, one all-zero block, one block with exact half-step ties, one outlier block
+static std::vector<float> w4sActRows(int k, std::uint32_t seed) {
+    std::vector<float> x(static_cast<std::size_t>(k));
+    std::uint32_t s = seed;
+    for (int i = 0; i < k; i += 2) {
+        s = s * 1664525u + 1013904223u;
+        const double u1 = (s >> 8) / 16777216.0 + 1e-9;
+        s = s * 1664525u + 1013904223u;
+        const double u2 = (s >> 8) / 16777216.0;
+        const double r = std::sqrt(-2 * std::log(u1));
+        x[static_cast<std::size_t>(i)] = static_cast<float>(r * std::cos(6.283185307179586 * u2));
+        x[static_cast<std::size_t>(i + 1)] = static_cast<float>(r * std::sin(6.283185307179586 * u2));
+    }
+    for (int i = 32; i < 64; ++i) x[static_cast<std::size_t>(i)] = 0.f;
+    for (int i = 64; i < 96; ++i) x[static_cast<std::size_t>(i)] = (i - 80) * 0.25f;  // amax 4: d 4/7, x * 7/4 half steps on 2 / 6 / ...
+    x[100] = 40.f;                                                                       // outlier block
+    for (float& v : x) v = w4s_h2f(w4s_f2h(v));
+    return x;
+}
+
+static void test_w4s_acts_absmax() {
+    const int k = 1024;
+    std::size_t bad = 0, badd = 0;
+    for (std::uint32_t seed : {1u, 2u, 3u}) {
+        const std::vector<float> x = w4sActRows(k, seed);
+        std::vector<std::uint8_t> q(k / 2);
+        std::vector<float> s(k / 32);
+        w4a4p::quantRow(x.data(), k, q.data(), s.data());
+        for (int b = 0; b < k / 32; ++b) {
+            int c[32];
+            float d = -1.f;
+            w4s_qblock(x.data() + b * 32, 0, c, &d);
+            badd += std::memcmp(&d, &s[static_cast<std::size_t>(b)], 4) != 0;
+            for (int i = 0; i < 32; ++i) bad += c[i] != w4a4p::unpackAt(q.data(), b * 32 + i);
+        }
+    }
+    check("w4s: activation codes / step (absmax / 7) == kt_w4a4p quantRow bitwise (3 x 1024 values: zero, tie and outlier blocks)", bad == 0 && badd == 0,
+          num(static_cast<double>(bad + badd)));
+}
+
+static void test_w4s_acts_mse() {
+    const int k = 1024;
+    std::size_t bad = 0, better = 0, blocks = 0;
+    for (std::uint32_t seed : {4u, 5u}) {
+        const std::vector<float> x = w4sActRows(k, seed);
+        for (int b = 0; b < k / 32; ++b) {
+            const float* xb = x.data() + b * 32;
+            int c[32], ca[32];
+            float d = -1.f, da = -1.f;
+            w4s_qblock(xb, 1, c, &d);
+            w4s_qblock(xb, 0, ca, &da);
+            float amax = 0.f;
+            for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(xb[i]));
+            // the step is one of hipfire's 8 candidates (amax / 7) x 0.5 x (1 + j / 7) (0 for a zero block)
+            bool cand = amax == 0.f && d == 0.f;
+            for (int j = 0; j < 8 && !cand; ++j) cand = d == (amax / 7.0f) * 0.5f * (1.0f + static_cast<float>(j) / 7.0f);
+            double e = 0, ea = 0;
+            for (int i = 0; i < 32; ++i) {
+                bad += c[i] < -7 || c[i] > 7 || (amax == 0.f && c[i] != 0);
+                e += (xb[i] - c[i] * static_cast<double>(d)) * (xb[i] - c[i] * static_cast<double>(d));
+                ea += (xb[i] - ca[i] * static_cast<double>(da)) * (xb[i] - ca[i] * static_cast<double>(da));
+            }
+            bad += !cand;
+            bad += e > ea * (1 + 1e-5) + 1e-30;  // never worse than absmax / 7 (the j = 7 candidate)
+            better += e < ea * (1 - 1e-6);
+            ++blocks;
+        }
+    }
+    check("w4s: MSE-best activation step is a candidate of the grid, codes in -7..7, block error <= absmax / 7's", bad == 0,
+          num(static_cast<double>(bad)));
+    check("w4s: the MSE-best step lowers the error on most Gaussian blocks", better * 2 > blocks, num(static_cast<double>(better)) + "/" + num(static_cast<double>(blocks)));
+}
+
+static void test_w4s_dot_vs_fold() {
+    // one weight row x one token row, K 2048: the f16 fake-quant dot (exact double sum of the dequantized f16 values) against
+    // the probe's exact per-32 fold refFoldF64 of the same codes and scales. Each dequantized value carries one f16 rounding
+    // (relative <= 2^-11), so a term differs by <= (2^-11 + 2^-11 + 2^-22) of its size: bound 2^-10 x sum |terms| + 2^-10 x the
+    // f16 subnormal floor (none here: e >= 100).
+    const int k = 2048;
+    std::vector<std::uint8_t> mx(k / 256 * 136);
+    std::uint32_t s = 777;
+    auto rnd = [&]() { return s = s * 1664525u + 1013904223u, s >> 8; };
+    for (int u = 0; u < k / 256; ++u) {
+        for (int ib = 0; ib < 8; ++ib) mx[static_cast<std::size_t>(u * 136 + ib)] = static_cast<std::uint8_t>(118 + rnd() % 8);
+        for (int j = 0; j < 128; ++j) mx[static_cast<std::size_t>(u * 136 + 8 + j)] = static_cast<std::uint8_t>(rnd());
+    }
+    const std::vector<float> x = w4sActRows(k, 9);
+    std::vector<std::uint16_t> wh(k), xh(k);
+    w4s_dequant_row_host(mx.data(), k, wh.data());
+    for (int b = 0; b < k / 32; ++b) {
+        int c[32];
+        float d;
+        w4s_qblock(x.data() + b * 32, 0, c, &d);
+        for (int i = 0; i < 32; ++i) xh[static_cast<std::size_t>(b * 32 + i)] = w4s_f2h(static_cast<float>(c[i]) * d);
+    }
+    double sim = 0;
+    for (int i = 0; i < k; ++i) sim += static_cast<double>(w4s_h2f(wh[static_cast<std::size_t>(i)])) * w4s_h2f(xh[static_cast<std::size_t>(i)]);
+    std::vector<std::uint8_t> wq(k / 2), xq(k / 2);
+    std::vector<float> ws(k / 32), xs(k / 32);
+    w4a4p::mxRowToI4(mx.data(), k, wq.data(), ws.data());
+    w4a4p::quantRow(x.data(), k, xq.data(), xs.data());
+    double y = 0, scale = 0;
+    w4a4p::refFoldF64(wq.data(), ws.data(), xq.data(), xs.data(), k, y, scale);
+    check("w4s: f16 fake-quant dot == the probe's exact per-32 fold within 2^-10 x sum |terms|", std::fabs(sim - y) <= std::ldexp(1.0, -10) * scale && scale > 0,
+          num(sim) + " vs " + num(y) + " scale " + num(scale));
+}
+
+// v0252-w4a4k2 round 2: the weight grids of the arm (WHIRL_W4A4_SIM w / w1 / w1e / w1d / wb; kernels
+// w4s_dequant_f16_mxfp4[_w1|_w1e|_w1d|_wb]). Spec (Sir Pifeng's brief, main session 2026-11-26): MXFP4 magnitudes (e2m1)
+// 0, .5, 1, 1.5, 2, 3, 4, 6 -> w (6/7 grid, unchanged) 0,1,1,2,2,4,5,7 x 6/7; w1 (step 1 e2m1) 0,1,1,2,2,3,4,6 (halves up);
+// w1e halves to even 0,0,1,2,2,3,4,6; w1d the two half codes up at an even K index of the block, down at an odd one; wb per
+// 32-block the grid (w or w1) with the smaller squared error against the MXFP4 values (ties -> w). Fails to build before the
+// change (no w4s_wlevel_g / w4s_wscale_g / w4s_wblock).
+static void test_w4s_grids() {
+    const int want[4][2][8] = {{{0, 1, 1, 2, 2, 4, 5, 7}, {0, 1, 1, 2, 2, 4, 5, 7}},   // w (k even, k odd)
+                               {{0, 1, 1, 2, 2, 3, 4, 6}, {0, 1, 1, 2, 2, 3, 4, 6}},   // w1
+                               {{0, 0, 1, 2, 2, 3, 4, 6}, {0, 0, 1, 2, 2, 3, 4, 6}},   // w1e
+                               {{0, 1, 1, 2, 2, 3, 4, 6}, {0, 0, 1, 1, 2, 3, 4, 6}}};  // w1d
+    std::size_t bad = 0;
+    for (int g = 0; g < 4; ++g)
+        for (int par = 0; par < 2; ++par)
+            for (int code = 0; code < 16; ++code) {
+                const int m = want[g][par][code & 7];
+                bad += w4s_wlevel_g(code, g, 2 + par) != ((code & 8) ? -m : m);
+            }
+    for (int code = 0; code < 16; ++code) bad += w4s_wlevel_g(code, 0, 5) != w4s_wlevel(code);
+    check("w4s grids: level tables w / w1 / w1e / w1d (+ sign, w1d by K parity), w == the round-1 table", bad == 0, num(static_cast<double>(bad)));
+    bad = 0;
+    for (std::uint32_t e = 2; e < 256; ++e)
+        for (int g = 1; g < 4; ++g) {
+            const float a = w4s_wscale_g(e, g), b = static_cast<float>(std::ldexp(1.0, static_cast<int>(e) - 127));
+            const float c = w4s_wscale_g(e, 0), d = w4a4p::mxI4Scale(static_cast<int>(e));
+            bad += std::memcmp(&a, &b, 4) != 0 || std::memcmp(&c, &d, 4) != 0;
+        }
+    check("w4s grids: scale 2^(e-127) (one e2m1 unit) for w1 / w1e / w1d, 2^(e-128) x 12/7 for w (e 2..255)", bad == 0, num(static_cast<double>(bad)));
+    // w1: the MXFP4 value itself for 6 of the 8 magnitudes (all but 0.5 / 1.5); w1d: zero mean over a parity pair
+    const double e2m1[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+    bad = 0;
+    for (int m = 0; m < 8; ++m) {
+        const bool exact = w4s_wlevel_g(m, 1, 0) == e2m1[m];
+        bad += exact != (m != 1 && m != 3);
+        bad += m == 1 || m == 3 ? (w4s_wlevel_g(m, 3, 0) + w4s_wlevel_g(m, 3, 1)) != 2 * e2m1[m] : 0;
+    }
+    check("w4s grids: w1 exact on 6 of 8 magnitudes; w1d's two half codes average to the MXFP4 value", bad == 0);
+    // w4s_wblock: grids 0..3 = level x scale per value (value j = low nibble of byte j, j + 16 = high nibble); wb = per block the
+    // grid of the smaller squared error against the MXFP4 values (exact double), ties -> w
+    std::uint32_t s = 4242;
+    auto rnd = [&]() { return s = s * 1664525u + 1013904223u, s >> 8; };
+    std::size_t badb = 0, nw1 = 0, nw = 0;
+    for (int blk = 0; blk < 400; ++blk) {
+        std::uint8_t qs[16];
+        for (int j = 0; j < 16; ++j) qs[j] = static_cast<std::uint8_t>(blk < 200 ? rnd() : (rnd() & 0x77) & (blk % 3 ? 0x55 : 0x33));
+        const std::uint32_t e = 110 + static_cast<std::uint32_t>(blk % 20);
+        double err[2] = {0, 0};
+        for (int g = 0; g < 5; ++g) {
+            float v[32];
+            w4s_wblock(qs, e, g, v);
+            for (int k = 0; k < 32; ++k) {
+                const int code = k < 16 ? (qs[k] & 15) : (qs[k - 16] >> 4);
+                const double mx = w4a4p::kMxKv[static_cast<std::size_t>(code)] * std::ldexp(1.0, static_cast<int>(e) - 128);
+                if (g < 4) {
+                    const float want_v = static_cast<float>(w4s_wlevel_g(code, g, k)) * w4s_wscale_g(e, g);
+                    badb += std::memcmp(&v[k], &want_v, 4) != 0;
+                }
+                if (g == 0 || g == 1) err[g] += (v[k] - mx) * (v[k] - mx);
+            }
+            if (g == 4) {
+                float v0[32], v1[32];
+                w4s_wblock(qs, e, 0, v0);
+                w4s_wblock(qs, e, 1, v1);
+                const bool one = err[1] < err[0] * (1 - 1e-12);
+                const bool tie = std::fabs(err[1] - err[0]) <= 1e-12 * (err[0] + err[1]);
+                if (!tie) badb += std::memcmp(v, one ? v1 : v0, sizeof v) != 0;
+                (one ? nw1 : nw) += 1;
+            }
+        }
+    }
+    check("w4s grids: w4s_wblock == level x scale (w / w1 / w1e / w1d); wb = per block the grid with the smaller error", badb == 0,
+          num(static_cast<double>(badb)));
+    check("w4s grids: wb picks both grids on mixed blocks", nw1 > 0 && nw > 0, num(static_cast<double>(nw1)) + " w1 / " + num(static_cast<double>(nw)) + " w");
+    // the host row reference per grid == w4s_wblock per sub-block, rounded once to f16
+    std::vector<std::uint8_t> mx(2 * 136);
+    for (int u = 0; u < 2; ++u) {
+        for (int ib = 0; ib < 8; ++ib) mx[static_cast<std::size_t>(u * 136 + ib)] = static_cast<std::uint8_t>(100 + rnd() % 30);
+        for (int j = 0; j < 128; ++j) mx[static_cast<std::size_t>(u * 136 + 8 + j)] = static_cast<std::uint8_t>(rnd());
+    }
+    bad = 0;
+    for (int g = 0; g < 5; ++g) {
+        std::vector<std::uint16_t> h(512);
+        w4s_dequant_row_host(mx.data(), 512, h.data(), g);
+        for (int b = 0; b < 16; ++b) {
+            float v[32];
+            w4s_wblock(mx.data() + (b / 8) * 136 + 8 + 16 * (b % 8), mx[static_cast<std::size_t>((b / 8) * 136 + b % 8)], g, v);
+            for (int k = 0; k < 32; ++k) bad += h[static_cast<std::size_t>(b * 32 + k)] != w4s_f2h(v[k]);
+        }
+    }
+    check("w4s grids: host row reference (5 grids) == w4s_wblock per sub-block, one f16 rounding", bad == 0, num(static_cast<double>(bad)));
+}
+
+// v0252-w4a4k2 round 3: the gain terms of a row (w4s_gain_terms_row: num = sum w x w_hat, den = sum w_hat^2 in double, w = the
+// MXFP4 value, w_hat = the grid value before the f16 rounding) and the gained host reference (f16 of the f32 product
+// w_hat x gain). Known-scale rows: on w1 a row of exact codes (no 0.5 / 1.5) gives num == den (gain 1 exactly); a row whose
+// every code is 1.5 on w1 (w_hat 2 = 4/3 w) gives num / den = 3/4; a zero row 0 / 0. Fails to build before the change.
+static void test_w4s_gain_terms() {
+    auto row = [](int code) {
+        std::vector<std::uint8_t> mx(2 * 136);
+        for (int u = 0; u < 2; ++u) {
+            for (int ib = 0; ib < 8; ++ib) mx[static_cast<std::size_t>(u * 136 + ib)] = static_cast<std::uint8_t>(118 + ib);
+            for (int j = 0; j < 128; ++j) mx[static_cast<std::size_t>(u * 136 + 8 + j)] = static_cast<std::uint8_t>((code & 15) | ((code & 15) << 4));
+        }
+        return mx;
+    };
+    double tn = -1, td = -1;
+    std::size_t bad = 0;
+    for (int code : {2, 4, 5, 6, 7, 10, 15}) {  // exact on w1 (1, 2, 3, 4, 6 and signs)
+        const std::vector<std::uint8_t> mx = row(code);
+        w4s_gain_terms_row(mx.data(), 512, 1, &tn, &td);
+        bad += !(tn == td && td > 0);
+    }
+    check("w4s gain: exact codes on w1 -> tn == td (gain 1)", bad == 0, num(static_cast<double>(bad)));
+    const std::vector<std::uint8_t> m15 = row(3);  // 1.5 -> level 2 on w1: w_hat = 4/3 w
+    w4s_gain_terms_row(m15.data(), 512, 1, &tn, &td);
+    check("w4s gain: every code 1.5 on w1 -> tn / td = 3/4 exactly", td > 0 && tn / td == 0.75, num(tn / td));
+    const std::vector<std::uint8_t> m0 = row(0);
+    for (int g = 0; g < 5; ++g) {
+        w4s_gain_terms_row(m0.data(), 512, g, &tn, &td);
+        bad += !(tn == 0.0 && td == 0.0);
+    }
+    check("w4s gain: a zero row -> tn 0, td 0 on every grid", bad == 0);
+    // terms == the brute sum of the documented definition, random row, every grid
+    std::vector<std::uint8_t> mx(4 * 136);
+    std::uint32_t s = 99;
+    auto rnd = [&]() { return s = s * 1664525u + 1013904223u, s >> 8; };
+    for (int u = 0; u < 4; ++u) {
+        for (int ib = 0; ib < 8; ++ib) mx[static_cast<std::size_t>(u * 136 + ib)] = static_cast<std::uint8_t>(105 + rnd() % 25);
+        for (int j = 0; j < 128; ++j) mx[static_cast<std::size_t>(u * 136 + 8 + j)] = static_cast<std::uint8_t>(rnd());
+    }
+    bad = 0;
+    for (int g = 0; g < 5; ++g) {
+        double n2 = 0, d2 = 0;
+        for (int b = 0; b < 32; ++b) {
+            const std::uint8_t* blk = mx.data() + (b / 8) * 136;
+            float v[32];
+            w4s_wblock(blk + 8 + 16 * (b % 8), blk[b % 8], g, v);
+            for (int k = 0; k < 32; ++k) {
+                const int code = k < 16 ? (blk[8 + 16 * (b % 8) + k] & 15) : (blk[8 + 16 * (b % 8) + k - 16] >> 4);
+                const double w = static_cast<double>(w4s_kv(code)) * std::ldexp(1.0, static_cast<int>(blk[b % 8]) - 128);
+                n2 += w * static_cast<double>(v[k]);
+                d2 += static_cast<double>(v[k]) * static_cast<double>(v[k]);
+            }
+        }
+        w4s_gain_terms_row(mx.data(), 1024, g, &tn, &td);
+        bad += tn != n2 || td != d2;
+        // gained host reference: f16(f32(w_hat) x gain)
+        std::vector<std::uint16_t> h(1024), h0(1024);
+        const float gain = 0.9375f;
+        w4s_dequant_row_host(mx.data(), 1024, h.data(), g, gain);
+        for (int b = 0; b < 32; ++b) {
+            const std::uint8_t* blk = mx.data() + (b / 8) * 136;
+            float v[32];
+            w4s_wblock(blk + 8 + 16 * (b % 8), blk[b % 8], g, v);
+            for (int k = 0; k < 32; ++k) bad += h[static_cast<std::size_t>(b * 32 + k)] != w4s_f2h(v[k] * gain);
+        }
+        w4s_dequant_row_host(mx.data(), 1024, h.data(), g, 1.0f);
+        w4s_dequant_row_host(mx.data(), 1024, h0.data(), g);
+        bad += h != h0;  // gain 1 == the ungained reference
+    }
+    check("w4s gain: terms == sum w x w_hat / w_hat^2 (row order, double); gained reference = f16(w_hat x gain); gain 1 == none", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
+// ---------------------------------------------------------------- w4q (v0252-w4a4p, PLAN V1-144 round 1: the PRODUCT path)
+// The product W4A4 iu4 GEMM (kernels/shared/gemm_w4a4_prod.h, kernels w4q_wconv_mxfp4 / w4q_quant_x / w4q_gemm, WHIRL_W4A4=1)
+// must use exactly the integer codes and f32 scales of the accepted sim arm WHIRL_W4A4_SIM=wga (gemm_w4a4_sim.h: grid w,
+// tensor gain g, absmax activations a) and the K1 probe's verified packing (kt_w4a4p.h packRow / mxRowToI4 / quantRow /
+// refFoldF32). Fails to build before the change (no gemm_w4a4_prod.h).
+static std::vector<std::uint8_t> w4qMx(int k, std::uint32_t seed, int e0, int espan) {
+    std::vector<std::uint8_t> mx(static_cast<std::size_t>(k / 256 * 136));
+    std::uint32_t s = seed;
+    auto rnd = [&]() { return s = s * 1664525u + 1013904223u, s >> 8; };
+    for (int u = 0; u < k / 256; ++u) {
+        for (int ib = 0; ib < 8; ++ib)
+            mx[static_cast<std::size_t>(u * 136 + ib)] = static_cast<std::uint8_t>(e0 + static_cast<int>(rnd() % static_cast<std::uint32_t>(espan)));
+        for (int j = 0; j < 128; ++j) mx[static_cast<std::size_t>(u * 136 + 8 + j)] = static_cast<std::uint8_t>(rnd());
+    }
+    return mx;
+}
+
+static void test_w4q_weights() {
+    const int k = 1024;
+    const std::vector<std::uint8_t> mx = w4qMx(k, 4242, 100, 40);
+    std::vector<std::uint8_t> q(k / 2), pq(k / 2);
+    std::vector<float> s(k / 32), ps(k / 32);
+    w4a4p::mxRowToI4(mx.data(), k, pq.data(), ps.data());
+    std::size_t bad = 0;
+    for (const float gain : {1.0f, 0.9375f, 0.93712f, 1.0714f}) {
+        w4q_wconv_row_host(mx.data(), k, gain, q.data(), s.data());
+        bad += q != pq;  // the codes do not depend on the gain
+        for (int b = 0; b < k / 32; ++b) {
+            const float want = ps[static_cast<std::size_t>(b)] * gain;
+            bad += std::memcmp(&want, &s[static_cast<std::size_t>(b)], 4) != 0;
+        }
+    }
+    check("w4q: packed weight codes == kt_w4a4p mxRowToI4 byte for byte; scale == mxI4Scale(e) x gain bitwise (4 gains)", bad == 0,
+          num(static_cast<double>(bad)));
+    // every packed nibble is the sim's level of the same MXFP4 value (natural K order: value k of a sub-block at nibble k)
+    bad = 0;
+    w4q_wconv_row_host(mx.data(), k, 1.0f, q.data(), s.data());
+    for (int b = 0; b < k / 32; ++b) {
+        const std::uint8_t* qs = mx.data() + static_cast<std::size_t>(b / 8) * 136 + 8 + 16 * (b % 8);
+        for (int i = 0; i < 32; ++i) bad += w4q_nib(q.data() + static_cast<std::size_t>(b) * 16, i) != w4s_wlevel(w4q_code(qs, i));
+    }
+    check("w4q: nibble k of a block == w4s_wlevel(MXFP4 code k) of the sim (grid w)", bad == 0, num(static_cast<double>(bad)));
+    // the sim's weight (wga: f16(f32(level x s) x g)) vs the product's level x f32(s x g): <= one f16 rounding + one f32 rounding
+    bad = 0;
+    const float gain = 0.93712f;
+    std::vector<std::uint16_t> hs(k);
+    w4s_dequant_row_host(mx.data(), k, hs.data(), 0, gain);
+    w4q_wconv_row_host(mx.data(), k, gain, q.data(), s.data());
+    for (int i = 0; i < k; ++i) {
+        const double p = static_cast<double>(w4q_nib(q.data(), i)) * s[static_cast<std::size_t>(i / 32)];
+        const double h = w4s_h2f(hs[static_cast<std::size_t>(i)]);
+        bad += std::fabs(p - h) > (std::ldexp(1.0, -11) + std::ldexp(1.0, -22)) * std::fabs(p) + std::ldexp(1.0, -25);  // + half an f16 subnormal ulp
+    }
+    check("w4q: product weight level x (s x g) == the sim's wga f16 weight within one f16 (relative, + 2^-25 subnormal) + two f32 roundings", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
+static void test_w4q_acts() {
+    const int k = 1024;
+    const std::vector<float> x = w4sActRows(k, 31);
+    std::vector<std::uint16_t> xh(k);
+    for (int i = 0; i < k; ++i) xh[static_cast<std::size_t>(i)] = w4s_f2h(x[static_cast<std::size_t>(i)]);
+    std::vector<std::uint8_t> q(k / 2), pq(k / 2);
+    std::vector<float> s(k / 32), ps(k / 32);
+    w4q_quant_row_host(xh.data(), k, q.data(), s.data());
+    w4a4p::quantRow(x.data(), k, pq.data(), ps.data());
+    std::size_t bad = q != pq;
+    bad += std::memcmp(s.data(), ps.data(), s.size() * 4) != 0;
+    check("w4q: packed activation codes and steps == kt_w4a4p quantRow bitwise (zero, tie and outlier blocks)", bad == 0);
+    // the sim's activation (a: f16(q x d)) is the product's code x step rounded to f16, value by value
+    std::vector<std::uint16_t> sim(k);
+    w4s_quant_row_host(xh.data(), k, 0, sim.data());
+    bad = 0;
+    for (int i = 0; i < k; ++i)
+        bad += sim[static_cast<std::size_t>(i)] != w4s_f2h(static_cast<float>(w4q_nib(q.data(), i)) * s[static_cast<std::size_t>(i / 32)]);
+    check("w4q: f16(code x step) of the product == the sim's fake-quantized activation (w4s_quant_row_host, absmax) bitwise", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
+static void test_w4q_fold() {
+    // the kernel's bitwise target (w4q_fold_host) == the probe's refFoldF32 (gain 1: the same scales); and vs the sim's f16
+    // dot (exact double sum of the wga f16 values) within 2^-10 + 2^-12 of sum |terms| (two f16 roundings per term + f32 sums)
+    const int k = 2048;
+    std::size_t bad = 0, badsim = 0;
+    double worst = 0;
+    for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+        const std::vector<std::uint8_t> mx = w4qMx(k, 900 + seed, 116, 12);
+        const std::vector<float> x = w4sActRows(k, 70 + seed);
+        std::vector<std::uint16_t> xh(k);
+        for (int i = 0; i < k; ++i) xh[static_cast<std::size_t>(i)] = w4s_f2h(x[static_cast<std::size_t>(i)]);
+        std::vector<std::uint8_t> wq(k / 2), xq(k / 2);
+        std::vector<float> ws(k / 32), xs(k / 32);
+        w4q_wconv_row_host(mx.data(), k, 1.0f, wq.data(), ws.data());
+        w4q_quant_row_host(xh.data(), k, xq.data(), xs.data());
+        const float y = w4q_fold_host(wq.data(), ws.data(), xq.data(), xs.data(), k);
+        const float yp = w4a4p::refFoldF32(wq.data(), ws.data(), xq.data(), xs.data(), k);
+        bad += std::memcmp(&y, &yp, 4) != 0;
+        const float gain = 0.9375f + 0.001f * static_cast<float>(seed);
+        w4q_wconv_row_host(mx.data(), k, gain, wq.data(), ws.data());
+        const float yg = w4q_fold_host(wq.data(), ws.data(), xq.data(), xs.data(), k);
+        std::vector<std::uint16_t> wh(k), xs16(k);
+        w4s_dequant_row_host(mx.data(), k, wh.data(), 0, gain);
+        w4s_quant_row_host(xh.data(), k, 0, xs16.data());
+        double sim = 0, scale = 0;
+        for (int i = 0; i < k; ++i) {
+            const double t = static_cast<double>(w4s_h2f(wh[static_cast<std::size_t>(i)])) * w4s_h2f(xs16[static_cast<std::size_t>(i)]);
+            sim += t;
+            scale += std::fabs(t);
+        }
+        const double err = std::fabs(static_cast<double>(yg) - sim) / (scale > 0 ? scale : 1);
+        worst = std::max(worst, err);
+        badsim += !(scale > 0) || err > std::ldexp(1.0, -10) + std::ldexp(1.0, -12);
+    }
+    check("w4q: fold in the kernel's order == kt_w4a4p refFoldF32 bitwise (8 rows, K 2048)", bad == 0, num(static_cast<double>(bad)));
+    check("w4q: product fold (gain folded) == the sim wga f16 dot within 2^-10 + 2^-12 of sum |terms| (8 rows)", badsim == 0, "worst " + num(worst));
+}
+
+// ---------------------------------------------------------------- w4q round 2 (v0252-w4a4p r2: WHIRL_W4A4=2 / 3, the LUT form)
+// w4q_gemm_m reads the MXFP4 bytes in the loop (no converted copy): each code dword -> int4 levels by w4q_lvl_word (v_perm
+// table of llama.cpp's get_int_from_table_16, nibble positions kept), scale w4q_mscale(e, gain) = round 1's stored scale; the
+// activations are packed in the MXFP4 nibble order (byte j = value j | value j + 16 << 4: w4q_xblock_m). A 32-block dot is
+// order-free and both sides use the same order, so the fold (w4q_fold_mx_host) must be BITWISE round 1's w4q_fold_host.
+// Fails to build before the change (no w4q_lvl_word / w4q_xblock_m / w4q_fold_mx_host).
+static void test_w4q_lut_word() {
+    // the table bytes: level(code) & 15 in both nibbles
+    std::size_t bad = 0;
+    for (int c = 0; c < 16; ++c) {
+        const std::uint32_t t = kW4qLvlTab[c / 4] >> (8 * (c % 4)) & 0xFF;
+        bad += t != static_cast<std::uint32_t>((w4s_wlevel(c) & 15) * 0x11);
+    }
+    check("w4q r2: level table byte c == (w4s_wlevel(c) & 15) x 0x11 for the 16 MXFP4 codes", bad == 0, num(static_cast<double>(bad)));
+    // every nibble of the remapped word == the sim's level of the code at the same nibble position (exhaustive over 16 bits,
+    // in both halves, plus random words)
+    bad = 0;
+    auto one = [&](std::uint32_t q) {
+        const std::uint32_t r = w4q_lvl_word(q);
+        for (int p = 0; p < 8; ++p) bad += (r >> (4 * p) & 15) != static_cast<std::uint32_t>(w4s_wlevel(static_cast<int>(q >> (4 * p) & 15)) & 15);
+    };
+    for (std::uint32_t v = 0; v < 65536; ++v) {
+        one(v);
+        one(v << 16);
+        one(v | (v ^ 0x5A5Au) << 16);
+    }
+    std::uint32_t s = 77;
+    for (int i = 0; i < 100000; ++i) one(s = s * 1664525u + 1013904223u);
+    check("w4q r2: w4q_lvl_word nibble p == w4s_wlevel(code nibble p) & 15 (exhaustive 16-bit x 3 placements + 1e5 random)", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
+static void test_w4q_m_order() {
+    const int k = 1024;
+    const std::vector<std::uint8_t> mx = w4qMx(k, 5151, 100, 40);
+    // weights: value k of the LUT-form row (MXFP4 order) == value k of round 1's converted row (natural order)
+    std::vector<std::uint8_t> q(k / 2), qm(k / 2);
+    std::vector<float> s(k / 32);
+    w4q_wconv_row_host(mx.data(), k, 1.0f, q.data(), s.data());
+    w4q_mrow_host(mx.data(), k, qm.data());
+    std::size_t bad = 0;
+    for (int i = 0; i < k; ++i) bad += w4q_mnib(qm.data(), i) != w4q_nib(q.data(), i);
+    // the in-kernel scale == round 1's stored scale bitwise (4 gains, every E8M0 of the row)
+    for (const float gain : {1.0f, 0.9375f, 0.93712f, 1.0714f}) {
+        w4q_wconv_row_host(mx.data(), k, gain, q.data(), s.data());
+        for (int b = 0; b < k / 32; ++b) {
+            const float m = w4q_mscale(mx[static_cast<std::size_t>(b / 8) * 136 + static_cast<std::size_t>(b % 8)], gain);
+            bad += std::memcmp(&m, &s[static_cast<std::size_t>(b)], 4) != 0;
+        }
+    }
+    check("w4q r2: LUT-form weight value k == round 1 converted value k; in-kernel scale == stored scale bitwise (4 gains)", bad == 0,
+          num(static_cast<double>(bad)));
+    // activations: MXFP4-order packing carries the same codes and the same steps
+    const std::vector<float> x = w4sActRows(k, 37);
+    std::vector<std::uint16_t> xh(k);
+    for (int i = 0; i < k; ++i) xh[static_cast<std::size_t>(i)] = w4s_f2h(x[static_cast<std::size_t>(i)]);
+    std::vector<std::uint8_t> xq(k / 2), xqm(k / 2);
+    std::vector<float> xs(k / 32), xsm(k / 32);
+    w4q_quant_row_host(xh.data(), k, xq.data(), xs.data());
+    w4q_quant_row_m_host(xh.data(), k, xqm.data(), xsm.data());
+    bad = std::memcmp(xs.data(), xsm.data(), xs.size() * 4) != 0;
+    for (int i = 0; i < k; ++i) bad += w4q_mnib(xqm.data(), i) != w4q_nib(xq.data(), i);
+    // and the order is llama.cpp's quantize_mmq_mxfp4 order: byte j of a block = value j (low) | value j + 16 (high)
+    for (int b = 0; b < k / 32; ++b)
+        for (int j = 0; j < 16; ++j) {
+            const std::uint8_t by = xqm[static_cast<std::size_t>(b) * 16 + static_cast<std::size_t>(j)];
+            bad += (by & 15) != (w4q_nib(xq.data(), b * 32 + j) & 15) || (by >> 4) != (w4q_nib(xq.data(), b * 32 + j + 16) & 15);
+        }
+    check("w4q r2: MXFP4-order activations == round 1 codes value by value, steps bitwise, byte j = v_j | v_j+16 << 4", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
+static void test_w4q_m_fold() {
+    // the LUT kernel's bitwise target (MXFP4 bytes + gain + MXFP4-order activations) == round 1's w4q_fold_host
+    const int k = 2048;
+    std::size_t bad = 0;
+    for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+        const std::vector<std::uint8_t> mx = w4qMx(k, 1900 + seed, 112, 20);
+        const std::vector<float> x = w4sActRows(k, 170 + seed);
+        std::vector<std::uint16_t> xh(k);
+        for (int i = 0; i < k; ++i) xh[static_cast<std::size_t>(i)] = w4s_f2h(x[static_cast<std::size_t>(i)]);
+        const float gain = 0.9375f + 0.0013f * static_cast<float>(seed);
+        std::vector<std::uint8_t> wq(k / 2), xq(k / 2), xqm(k / 2);
+        std::vector<float> ws(k / 32), xs(k / 32), xsm(k / 32);
+        w4q_wconv_row_host(mx.data(), k, gain, wq.data(), ws.data());
+        w4q_quant_row_host(xh.data(), k, xq.data(), xs.data());
+        w4q_quant_row_m_host(xh.data(), k, xqm.data(), xsm.data());
+        const float y1 = w4q_fold_host(wq.data(), ws.data(), xq.data(), xs.data(), k);
+        const float y2 = w4q_fold_mx_host(mx.data(), gain, xqm.data(), xsm.data(), k);
+        bad += std::memcmp(&y1, &y2, 4) != 0;
+    }
+    check("w4q r2: LUT-form fold (MXFP4 bytes, in-loop scale, MXFP4-order activations) == round 1 fold BITWISE (8 rows, K 2048)", bad == 0,
+          num(static_cast<double>(bad)));
+}
+
 // v0252-attnlat (PLAN V1-148): WHIRL_KT_BENCH_SX_B parsing (kt_sx_arm.h) and the named kernels exist as FA_ENTRY-signature
 // entries of kernels\gfx1151\attn.hip (arm B is launched with attn_prefill_wmma's geometry and arguments)
 static bool attn1151SourceHas(const std::string& pattern) {
@@ -1426,6 +2093,24 @@ int main(int argc, char** argv) {
         test_ws4s_default_table();
         test_ws4s_env_filters();
         test_ws4s_table_cells();
+        test_w4a4p_pack();
+        test_w4a4p_quant();
+        test_w4a4p_mx();
+        test_w4a4p_refs();
+        test_w4a4p_table_projection();
+        test_w4s_f2h();
+        test_w4s_weights();
+        test_w4s_acts_absmax();
+        test_w4s_acts_mse();
+        test_w4s_dot_vs_fold();
+        test_w4s_grids();  // v0252-w4a4k2 round 2
+        test_w4s_gain_terms();  // v0252-w4a4k2 round 3
+        test_w4q_weights();  // v0252-w4a4p
+        test_w4q_acts();
+        test_w4q_fold();
+        test_w4q_lut_word();  // v0252-w4a4p round 2
+        test_w4q_m_order();
+        test_w4q_m_fold();
         test_sx_arm_env();
     } catch (const std::exception& e) {
         check(std::string("exception: ") + e.what(), false);

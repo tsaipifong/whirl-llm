@@ -881,6 +881,8 @@ void testFastOnlyOverrides() {
         {"MOESKIP", 'F'},     // v0252-f5: moeskip, fast-only (applyFastOnlyOverride; drops routed experts)
         {"ATTN_SX", 'L'},  // v0252-strixc2: attn_sx<NP> (strix fattn-rdna35), not bitwise: balance only (testAttnSxFlag)
         {"ATTN_I4QK", 'F'},  // v0252-8sfp: int4 Q.K^T prefill attention, not bitwise: fast only (testAttnI4qkFlag)
+        {"W4A4_SIM", 'F'},  // v0252-w4a4k2: W4A4 fake-quant prefill GEMM arm (research), output changes: fast only (testW4a4SimFlag)
+        {"W4A4", 'F'},  // v0252-w4a4p: the product W4A4 iu4 prefill GEMM (= arm wga), output changes: fast only (testW4a4Flag)
         // v0252-8sq4 (F8): q4 KV decode attention switches, fast only (q4 KV exists only there; testDq4F8Flags). ORDER keeps the
         // partials (attn_dq4o), MINKEYS changes the partition (another combine order)
         {"DQ4_ORDER", 'F'}, {"DQ4_MINKEYS", 'F'},
@@ -1993,6 +1995,178 @@ static void testAttnI4qkFlag() {
     }
 }
 
+// v0252-w4a4k2 (PLAN V1-144, kill-screen K2): WHIRL_W4A4_SIM, the W4A4 fake-quant research arm of the fast gfx1151 dense
+// prefill GEMM (numerics flag w4a4_sim, bits nu::w4a4_sim_w / _a / _am). OFF by default in every plan. Honoured only in fast,
+// on the 8060S card (gfx1151 object: the only one with the w4s kernels), on a DENSE model with MXFP4 tensors (Swift; the
+// MoE expert path is not simulated); precise / balance never take it (one Plan::ignored note each, plan and bitsKey
+// untouched), nor the R9700, nor a MoE model (one note). Values: "w" weights, "a" activations (absmax / 7), "am" activations
+// (MSE-best step), "wa" / "1" both, "wam" both with the MSE step; "0" / "" off without a note; anything else off with one
+// note. A value that turns it on changes exactly w4a4_sim (bitsKey differs, every other flag equal). Fails to build before the
+// change (no EnvValues::w4a4_sim / Flags::w4a4_sim / parseW4a4Sim).
+static void testW4a4SimFlag() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::w4a4_sim_w == 1u && nu::w4a4_sim_a == 2u && nu::w4a4_sim_am == 4u && nu::w4a4_sim_grid_shift == 8u, "w4a4_sim bits 1 / 2 / 4, grid << 8");
+    NCHECK(nu::w4a4_sim_g == 0x800u && nu::w4a4_sim_r == 0x1000u, "w4a4_sim gain bits g 0x800 / r 0x1000 (round 3)");
+    // round 2: weight grids w (0) / w1 (1) / w1e (2) / w1d (3) / wb (4) in bits 8..10, combinable with a / am
+    const std::pair<const char*, std::uint32_t> vals[] = {{"w", 1u},         {"a", 2u},         {"am", 4u},       {"wa", 3u},
+                                                           {"1", 3u},         {"wam", 5u},       {"w1", 0x101u},   {"w1e", 0x201u},
+                                                           {"w1d", 0x301u},   {"wb", 0x401u},    {"w1a", 0x103u},  {"w1ea", 0x203u},
+                                                           {"w1dam", 0x305u}, {"wbam", 0x405u},
+                                                           // round 3: gain modifier g (tensor, bit 11) / r (row, bit 12) after the weight token
+                                                           {"wg", 0x801u},    {"wr", 0x1001u},   {"w1dg", 0xB01u}, {"w1dr", 0x1301u},
+                                                           {"wbr", 0x1401u},  {"w1eg", 0xA01u},  {"wra", 0x1003u}, {"w1dra", 0x1303u},
+                                                           {"wgam", 0x805u},  {"w1g", 0x901u}};
+    for (const auto& [s, b] : vals) NCHECK(nu::parseW4a4Sim(s) == std::optional<std::uint32_t>(b), "parseW4a4Sim({}) = {}", s, b);
+    for (const char* s : {"0", ""}) NCHECK(nu::parseW4a4Sim(s) == std::optional<std::uint32_t>(0u), "parseW4a4Sim('{}') = 0", s);
+    for (const char* s : {"2", "x", "aw", "W", "m", "wm", " w", "wa ", "w1x", "w1em", "w2", "wbw", "aw1", "1a", "wgr", "wrg", "ag", "gw", "w1dgr",
+                          "rw", "1g", "wgg", "g", "r", "amg", "wag"})
+        NCHECK(!nu::parseW4a4Sim(s), "parseW4a4Sim('{}') = invalid", s);
+    std::size_t on_cells = 0;
+    for (const char* mode : {"precise", "balance", "fast"})
+        for (const CardFake& c : k_cards)
+            for (const char* model : {"swift", "moe"}) {
+                const nu::Target t = target(c, model, false);
+                const nu::Plan d = pl(t, mode, {});
+                NCHECK(d.flags.w4a4_sim == 0u, "w4a4_sim {} {} {}: off by default ({})", c.name, model, mode, d.flags.w4a4_sim);
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                for (const auto& [s, b] : vals) {
+                    const nu::Plan o = pl(t, mode, {{"W4A4_SIM", s}});
+                    nu::Flags a = o.flags;
+                    a.w4a4_sim = 0;
+                    NCHECK(o.flags.w4a4_sim == (can ? b : 0u) && a == d.flags && o.lossy_override == d.lossy_override && o.overrides == d.overrides,
+                           "w4a4_sim {} {} {}: '{}' -> {} (want {}), nothing else moves", c.name, model, mode, s, o.flags.w4a4_sim, can ? b : 0u);
+                    NCHECK((o.bitsKey() != d.bitsKey()) == can, "w4a4_sim {} {} {}: '{}' changes bitsKey exactly where it is taken", c.name, model, mode, s);
+                    std::size_t notes = 0;
+                    for (const std::string& n : o.ignored) notes += n.rfind(std::string("WHIRL_W4A4_SIM=") + s + " ignored", 0) == 0;
+                    NCHECK(notes == (can ? 0u : 1u) && o.ignored.size() == d.ignored.size() + notes, "w4a4_sim {} {} {}: '{}': {} notes (want {})", c.name,
+                           model, mode, s, notes, can ? 0 : 1);
+                    on_cells += o.flags.w4a4_sim == b && can;
+                }
+                for (const char* s : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, {{"W4A4_SIM", s}});
+                    NCHECK(z.flags == d.flags && z.bitsKey() == d.bitsKey() && z.ignored == d.ignored, "w4a4_sim {} {} {}: '{}' = off, no note", c.name,
+                           model, mode, s);
+                }
+                const nu::Plan bad = pl(t, mode, {{"W4A4_SIM", "bogus"}});
+                std::size_t bn = 0;
+                for (const std::string& n : bad.ignored) bn += n.rfind("WHIRL_W4A4_SIM=bogus ignored", 0) == 0;
+                NCHECK(bad.flags == d.flags && bn == 1, "w4a4_sim {} {} {}: an invalid value = off + one note", c.name, model, mode);
+            }
+    NCHECK(on_cells == std::size(vals), "w4a4_sim taken in {} value-cells (want {}: 8060S fast swift x every value)", on_cells, std::size(vals));
+    nu::Target tq = target(card("8060s"), "swift", false);
+    tq.has_mxfp4 = false;
+    NCHECK(pl(tq, "fast", {{"W4A4_SIM", "1"}}).flags.w4a4_sim == 0u, "w4a4_sim: a model without MXFP4 tensors -> off");
+}
+
+// v0252-w4a4p (PLAN V1-144 round 1): WHIRL_W4A4=1 = the PRODUCT W4A4 iu4 GEMM. Where the sim arm may run (fast, the 8060S,
+// a dense MXFP4 model) it sets Flags::w4a4_sim = w4a4_sim_wga | w4a4_iu4 (its reference arm + the kernel bit) and replaces any
+// WHIRL_W4A4_SIM value (one note); elsewhere off with one note; "0" / "" off without a note; anything else off with one note.
+// Exactly w4a4_sim moves (bitsKey differs where taken). Fails to build before the change (no parseW4a4 / w4a4_iu4 / EnvValues::w4a4).
+static void testW4a4Flag() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::w4a4_iu4 == 0x10000u && nu::w4a4_sim_wga == 0x803u, "w4a4_iu4 bit 0x10000, reference arm wga = 0x803");
+    NCHECK(nu::parseW4a4Sim("wga") == std::optional<std::uint32_t>(nu::w4a4_sim_wga), "w4a4_sim_wga == parseW4a4Sim(wga)");
+    NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(nu::w4a4_sim_wga | nu::w4a4_iu4), "parseW4a4(1) = wga | iu4");
+    for (const char* v : {"0", ""}) NCHECK(nu::parseW4a4(v) == std::optional<std::uint32_t>(0u), "parseW4a4('{}') = 0", v);
+    for (const char* v : {"5", "on", "wga", " 1", "1 ", "true", "a", "12"}) NCHECK(!nu::parseW4a4(v), "parseW4a4('{}') = invalid", v);  // round 2: "2" / "3" / "4" are variants
+    const std::uint32_t want_on = nu::w4a4_sim_wga | nu::w4a4_iu4;
+    std::size_t on_cells = 0;
+    for (const char* mode : {"precise", "balance", "fast"})
+        for (const CardFake& c : k_cards)
+            for (const char* model : {"swift", "moe"}) {
+                const nu::Target t = target(c, model, false);
+                const nu::Plan d = pl(t, mode, {});
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan o = pl(t, mode, {{"W4A4", "1"}});
+                nu::Flags a = o.flags;
+                a.w4a4_sim = 0;
+                NCHECK(o.flags.w4a4_sim == (can ? want_on : 0u) && a == d.flags && o.lossy_override == d.lossy_override && o.overrides == d.overrides,
+                       "w4a4 {} {} {}: '1' -> {} (want {}), nothing else moves", c.name, model, mode, o.flags.w4a4_sim, can ? want_on : 0u);
+                NCHECK((o.bitsKey() != d.bitsKey()) == can, "w4a4 {} {} {}: changes bitsKey exactly where it is taken", c.name, model, mode);
+                std::size_t notes = 0;
+                for (const std::string& n : o.ignored) notes += n.rfind("WHIRL_W4A4=1 ignored", 0) == 0;
+                NCHECK(notes == (can ? 0u : 1u) && o.ignored.size() == d.ignored.size() + notes, "w4a4 {} {} {}: {} notes (want {})", c.name, model, mode,
+                       notes, can ? 0 : 1);
+                on_cells += can && o.flags.w4a4_sim == want_on;
+                // the product replaces a sim value (one note), never stacks with it
+                const nu::Plan both = pl(t, mode, {{"W4A4", "1"}, {"W4A4_SIM", "w1dram"}});
+                std::size_t sn = 0;
+                for (const std::string& n : both.ignored) sn += n.rfind("WHIRL_W4A4_SIM=w1dram ignored", 0) == 0;
+                NCHECK(both.flags.w4a4_sim == (can ? want_on : 0u) && sn == 1, "w4a4 {} {} {}: with WHIRL_W4A4_SIM=w1dram -> {} and one sim note ({})", c.name,
+                       model, mode, both.flags.w4a4_sim, sn);
+                for (const char* v : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, {{"W4A4", v}});
+                    NCHECK(z.flags == d.flags && z.bitsKey() == d.bitsKey() && z.ignored == d.ignored, "w4a4 {} {} {}: '{}' = off, no note", c.name, model,
+                           mode, v);
+                }
+                const nu::Plan bad = pl(t, mode, {{"W4A4", "on"}});
+                std::size_t bn = 0;
+                for (const std::string& n : bad.ignored) bn += n.rfind("WHIRL_W4A4=on ignored", 0) == 0;
+                NCHECK(bad.flags == d.flags && bn == 1, "w4a4 {} {} {}: an invalid value = off + one note", c.name, model, mode);
+                // the switch off keeps today's sim values (WHIRL_W4A4=0 + a sim value == the sim value alone)
+                const nu::Plan so = pl(t, mode, {{"W4A4", "0"}, {"W4A4_SIM", "wga"}}), sa = pl(t, mode, {{"W4A4_SIM", "wga"}});
+                NCHECK(so.flags == sa.flags && so.bitsKey() == sa.bitsKey(), "w4a4 {} {} {}: '0' leaves WHIRL_W4A4_SIM alone", c.name, model, mode);
+            }
+    NCHECK(on_cells == 1, "w4a4 taken in {} cells (want 1: 8060S fast swift)", on_cells);
+    nu::Target tq = target(card("8060s"), "swift", false);
+    tq.has_mxfp4 = false;
+    NCHECK(pl(tq, "fast", {{"W4A4", "1"}}).flags.w4a4_sim == 0u, "w4a4: a model without MXFP4 tensors -> off");
+}
+
+// v0252-w4a4p round 2: WHIRL_W4A4=2 / 3 = the round-2 variants of the product W4A4 iu4 GEMM on the same exe: "2" = round 1's
+// bits + w4a4_iu4_lut (0x20000: the LUT form, no weight copy), "3" = "2" + w4a4_iu4_xreuse (0x40000: the packed activations
+// reused inside one matmulGroup). Same rule as "1" (fast, 8060S, dense MXFP4; elsewhere off with one note naming the value);
+// each variant has its own bitsKey (they are separate screen arms); "1" stays exactly round 1's value. Fails to build before
+// the change (no w4a4_iu4_lut / w4a4_iu4_xreuse).
+static void testW4a4Variants() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::w4a4_iu4_lut == 0x20000u && nu::w4a4_iu4_xreuse == 0x40000u && nu::w4a4_iu4_wide == 0x80000u,
+           "w4a4_iu4_lut 0x20000, w4a4_iu4_xreuse 0x40000, w4a4_iu4_wide 0x80000");
+    const std::uint32_t v1 = nu::w4a4_sim_wga | nu::w4a4_iu4, v2 = v1 | nu::w4a4_iu4_lut, v3 = v2 | nu::w4a4_iu4_xreuse, v4 = v3 | nu::w4a4_iu4_wide;
+    NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(v1), "parseW4a4(1) unchanged (round 1)");
+    NCHECK(nu::parseW4a4("2") == std::optional<std::uint32_t>(v2), "parseW4a4(2) = wga | iu4 | lut");
+    NCHECK(nu::parseW4a4("3") == std::optional<std::uint32_t>(v3), "parseW4a4(3) = wga | iu4 | lut | xreuse");
+    NCHECK(nu::parseW4a4("4") == std::optional<std::uint32_t>(v4), "parseW4a4(4) = wga | iu4 | lut | xreuse | wide (round 2b)");
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Target t = target(c, model, false);
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan d = pl(t, mode, {}), p1 = pl(t, mode, {{"W4A4", "1"}});
+                for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}}) {
+                    const nu::Plan o = pl(t, mode, {{"W4A4", v}});
+                    nu::Flags a = o.flags;
+                    a.w4a4_sim = 0;
+                    NCHECK(o.flags.w4a4_sim == (can ? want : 0u) && a == d.flags, "w4a4 {} {} {}: '{}' -> {} (want {}), nothing else moves", c.name, model, mode, v,
+                           o.flags.w4a4_sim, can ? want : 0u);
+                    NCHECK((o.bitsKey() != p1.bitsKey()) == can && (o.bitsKey() != d.bitsKey()) == can, "w4a4 {} {} {}: '{}' has its own bitsKey where taken",
+                           c.name, model, mode, v);
+                    std::size_t notes = 0;
+                    for (const std::string& n : o.ignored) notes += n.rfind(std::string("WHIRL_W4A4=") + v + " ignored", 0) == 0;
+                    NCHECK(notes == (can ? 0u : 1u), "w4a4 {} {} {}: '{}' {} notes (want {})", c.name, model, mode, v, notes, can ? 0 : 1);
+                    const nu::Plan both = pl(t, mode, {{"W4A4", v}, {"W4A4_SIM", "w1dram"}});
+                    std::size_t sn = 0;
+                    for (const std::string& n : both.ignored) sn += n.rfind("WHIRL_W4A4_SIM=w1dram ignored", 0) == 0;
+                    NCHECK(both.flags.w4a4_sim == (can ? want : 0u) && sn == 1, "w4a4 {} {} {}: '{}' replaces a sim value with one note", c.name, model, mode, v);
+                }
+            }
+}
+
 // v0252-8sattn3 (PLAN V1-148): the plan flag attn_i4pf picks the second int4 form of the fast gfx1151 prefill attention
 // (attn_prefill_wmma_i4p / _s_i4p: int4 Q codes in LDS + K / V register prefetch, bit-identical to attn_prefill_wmma_i4 /
 // _s_i4). It can only be on where attn_i4qk is on (fast, 8060S, MXFP4). Round 3 (default flip): device::Profile::
@@ -2709,6 +2883,9 @@ void testNumericsPlan(int& pass, int& fail) {
     testLsplitFlag();  // v0252-l2split (fails to build before the change: no attn_lsplit / parseLsplit)
     testAttnSxFlag();  // v0252-strixc2 (fails before the port: loadFlags never sets attn_sx)
     testAttnI4qkFlag();  // v0252-8sfp (fails before the port: loadFlags never sets attn_i4qk)
+    testW4a4SimFlag();  // v0252-w4a4k2 (fails to build before the change: no Flags::w4a4_sim / parseW4a4Sim)
+    testW4a4Flag();  // v0252-w4a4p (fails to build before the change: no parseW4a4 / w4a4_iu4 / EnvValues::w4a4)
+    testW4a4Variants();  // v0252-w4a4p round 2 (fails to build before the change: no w4a4_iu4_lut / w4a4_iu4_xreuse)
     testAttnSxnFlag();  // v0252-attnsx (fails to build before the change: no Flags::attn_sxn / Target::attn_sxn_profile)
     testAttnPfxFlag();  // v0252-attnlat (fails to build before the change: no Flags::attn_pfx / Target::attn_pfx_profile)
     testAttnI4pfFlag();  // v0252-8sattn3 (port: fails without the flag; round 3: fails while the gfx1151 row is off)

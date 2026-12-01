@@ -30,6 +30,7 @@ struct Launch {
     Dim3 grid, block;
 };
 void recordLaunches(bool on);
+void recordAllocs(bool on);  // v0252-w4a4p: alloc() hands out fake addresses while on
 std::vector<Launch> recordedLaunches();
 // v0252-f1arg3: the stream and the registered 8-byte argument word of each recorded launch
 struct LaunchCtx {
@@ -58,6 +59,12 @@ struct DispatchProbe : q::Context {
     using q::Context::x16_src;  // Scratch (a protected base of Context)
     using q::Context::xq_n;
     using q::Context::xq_src;
+    using q::Context::w4s_gains;  // v0252-w4a4k2 round 4
+    using q::Context::w4qGemm;  // v0252-w4a4p
+    using q::Context::w4q_mats;
+    using q::Context::w4qGemmLut;  // v0252-w4a4p round 2
+    using q::Context::w4q_grp;
+    using q::Context::w4q_xm_src;
 };
 
 whirl::hip::Function fn(std::uintptr_t i) { return reinterpret_cast<whirl::hip::Function>(i); }
@@ -226,6 +233,185 @@ void testGemmTailLaunches() {
     }
 }
 
+
+// v0252-w4a4k2 round 4 (the round-3 NaN): a W4A4 sim plan whose dequant is a GAIN twin (GemmPlan::dq_gain) must run the f16
+// GEMM on the dequantized weights in w16 (row stride ncols x 2), exactly as the plain sim dequant does - round 3 left the GEMM
+// on the raw MXFP4 bytes (weight pointer w.ptr, stride row_bytes): every gain arm gave NaN logits on the 8060S while kt (which
+// launches the kernels itself) passed. Also: the gain launch gets this matrix's cached gain array. Fails before the fix.
+void testW4sGainLaunch() {
+    namespace kn = whirl::kernels;
+    auto c = std::make_unique<DispatchProbe>();
+    const std::size_t mx = static_cast<std::size_t>(GgmlType::mxfp4);
+    const std::uint32_t G = static_cast<std::uint32_t>(kn::kGemmCfgs.size());
+    c->k.gemmh_f16 = fn(0x60);
+    c->k.dequant_f16[mx] = fn(0x61);
+    c->k.w4s_dq[0] = fn(0x80);
+    c->k.w4s_dqg[0] = fn(0x81);
+    c->gemm_tail = 0;
+    q::Mat w;
+    w.ty = GgmlType::mxfp4;
+    w.nrows = 17408;
+    w.ncols = 5120;
+    w.row_bytes = 5120 / 256 * 136;
+    w.ptr = 0x10000000;
+    w.tune.fill(static_cast<std::uint8_t>(G + 2));
+    c->w16 = 0x20000000;
+    const whirl::hip::DevPtr gains = 0x50000000;
+    c->w4s_gains.push_back({w.ptr, 0, 1, gains});  // cached: no device call (this program has no GPU)
+    const whirl::hip::DevPtr x16in = 0x30000000, y = 0x40000000;
+    for (const std::uint8_t gain : {std::uint8_t{0}, std::uint8_t{1}}) {
+        fake::recordLaunches(true);
+        fake::recordArgWord(fn(0x60), 0);  // gemmh_f16(W, X, Y, ...): the weight pointer
+        fake::recordArgWord(gain ? fn(0x81) : fn(0x80), gain ? 5 : 2);  // gain twin: arg 5 = gains; plain: arg 2 = out
+        c->gemmF16(w, x16in, y, 2048, 0, 1, gain);
+        const auto l = fake::recordedLaunches();
+        const auto ctx = fake::recordedLaunchCtx();
+        fake::recordLaunches(false);
+        ISO_CHECK(l.size() == 2 && ctx.size() == 2);
+        if (l.size() == 2 && ctx.size() == 2) {
+            ISO_CHECK(l[0].f == (gain ? fn(0x81) : fn(0x80)));
+            ISO_CHECK(ctx[0].word == (gain ? gains : c->w16));
+            ISO_CHECK(l[1].f == fn(0x60) && ctx[1].word == c->w16);  // the GEMM reads the dequantized weights
+        }
+    }
+}
+
+// v0252-w4a4p (PLAN V1-144 round 1): Context::w4qGemm, the product W4A4 iu4 GEMM. First call of a matrix (reference gains
+// cached): w4q_wconv_mxfp4 on the MXFP4 bytes (arg 0 = w.ptr) with the reference arm's tensor gains (arg 6), then
+// w4q_quant_x on the f16 input (arg 0 = x16in) and w4q_gemm on the converted copy (arg 0 = the cached wq), grid
+// (ceil(n / 128), rows / 128) x 256. Second call: no conversion (the copy is cached), the same two launches.
+void testW4qLaunch() {
+    auto c = std::make_unique<DispatchProbe>();
+    c->k.w4q_wc = fn(0x90);
+    c->k.w4q_qx = fn(0x91);
+    c->k.w4q_gemm = fn(0x92);
+    c->k.w4s_gterms = fn(0x93);
+    q::Mat w;
+    w.ty = GgmlType::mxfp4;
+    w.nrows = 17408;
+    w.ncols = 5120;
+    w.row_bytes = 5120 / 256 * 136;
+    w.ptr = 0x10000000;
+    const whirl::hip::DevPtr gains = 0x50000000;
+    c->w4s_gains.push_back({w.ptr, 0, 1, gains});  // the reference arm's tensor gains, cached: no device call
+    const whirl::hip::DevPtr x16in = 0x30000000, y = 0x40000000;
+    whirl::hip::DevPtr wq = 0;
+    fake::recordAllocs(true);  // the converted copy and the activation buffer come from alloc()
+    for (int call = 0; call < 2; ++call) {
+        fake::recordLaunches(true);
+        fake::recordArgWord(fn(0x90), call == 0 ? 0 : 6);
+        fake::recordArgWord(fn(0x91), 0);
+        fake::recordArgWord(fn(0x92), 0);
+        c->w4qGemm(w, x16in, y, 2000, 0);
+        const auto l = fake::recordedLaunches();
+        const auto ctx = fake::recordedLaunchCtx();
+        fake::recordLaunches(false);
+        const std::size_t want = call == 0 ? 3 : 2;
+        ISO_CHECK(l.size() == want && ctx.size() == want);
+        if (l.size() != want || ctx.size() != want) continue;
+        const std::size_t o = call == 0 ? 1 : 0;
+        if (call == 0) {
+            ISO_CHECK(l[0].f == fn(0x90) && ctx[0].word == w.ptr);
+            ISO_CHECK(c->w4q_mats.size() == 1 && c->w4q_mats[0].w == w.ptr);
+            if (!c->w4q_mats.empty()) wq = c->w4q_mats[0].wq;
+        }
+        ISO_CHECK(l[o].f == fn(0x91) && ctx[o].word == x16in);
+        ISO_CHECK(l[o + 1].f == fn(0x92) && ctx[o + 1].word == wq && wq != 0);
+        ISO_CHECK(l[o + 1].grid.x == (2000 + 127) / 128 && l[o + 1].grid.y == 17408 / 128 && l[o + 1].block.x == 256);
+    }
+    ISO_CHECK(c->w4q_mats.size() == 1);
+    // the conversion takes the gains: arg 6 of w4q_wconv_mxfp4 on a new matrix
+    q::Mat w2 = w;
+    w2.ptr = 0x11000000;
+    c->w4s_gains.push_back({w2.ptr, 0, 1, gains + 0x1000});
+    fake::recordLaunches(true);
+    fake::recordArgWord(fn(0x90), 6);
+    c->w4qGemm(w2, x16in, y, 128, 1);
+    const auto ctx = fake::recordedLaunchCtx();
+    fake::recordLaunches(false);
+    ISO_CHECK(!ctx.empty() && ctx[0].word == gains + 0x1000);
+    fake::recordAllocs(false);
+}
+
+// v0252-w4a4p round 2: Context::w4qGemmLut, the LUT form (WHIRL_W4A4=2 / 3). No conversion launch and no weight copy:
+// w4q_quant_xm on the f16 input (arg 0 = x16in), then w4q_gemm_m on the MXFP4 matrix itself (arg 0 = w.ptr, arg 2 = the
+// reference arm's gains), grid (ceil(n / 128), rows / 128) x 256. Reuse (=3) skips the packing only inside a matmulGroup
+// (w4q_grp) for the input packed last (same pointer and count); outside a group, without reuse, or for another input / count,
+// every call packs. Fails to build before the change (no w4qGemmLut / MatmulKernels::w4q_gemm_m).
+void testW4qLutLaunch() {
+    auto c = std::make_unique<DispatchProbe>();
+    c->k.w4q_qxm = fn(0xA1);
+    c->k.w4q_gemm_m = fn(0xA2);
+    c->k.w4s_gterms = fn(0x93);
+    q::Mat w;
+    w.ty = GgmlType::mxfp4;
+    w.nrows = 6144;
+    w.ncols = 5120;
+    w.row_bytes = 5120 / 256 * 136;
+    w.ptr = 0x12000000;
+    const whirl::hip::DevPtr gains = 0x52000000;
+    c->w4s_gains.push_back({w.ptr, 0, 1, gains});
+    const whirl::hip::DevPtr x16in = 0x30000000, x16b = 0x31000000, y = 0x40000000;
+    fake::recordAllocs(true);
+    // returns the launched functions of one call
+    auto call = [&](whirl::hip::DevPtr xin, std::uint32_t n, bool reuse) {
+        fake::recordLaunches(true);
+        fake::recordArgWord(fn(0xA1), 0);
+        fake::recordArgWord(fn(0xA2), 0);
+        c->w4qGemmLut(w, xin, y, n, 0, reuse, false);
+        const auto l = fake::recordedLaunches();
+        const auto ctx = fake::recordedLaunchCtx();
+        fake::recordLaunches(false);
+        std::vector<std::uintptr_t> fs;
+        for (std::size_t i = 0; i < l.size(); ++i) {
+            fs.push_back(reinterpret_cast<std::uintptr_t>(l[i].f));
+            if (l[i].f == fn(0xA1)) ISO_CHECK(i < ctx.size() && ctx[i].word == xin);
+            if (l[i].f == fn(0xA2)) {
+                ISO_CHECK(i < ctx.size() && ctx[i].word == w.ptr);  // the MXFP4 matrix, no copy
+                ISO_CHECK(l[i].grid.x == (n + 127) / 128 && l[i].grid.y == 6144 / 128 && l[i].block.x == 256);
+            }
+        }
+        return fs;
+    };
+    const std::vector<std::uintptr_t> both = {0xA1, 0xA2}, gemm_only = {0xA2};
+    // outside a group: always pack, with or without reuse
+    c->w4q_grp = false;
+    ISO_CHECK(call(x16in, 2000, true) == both);
+    ISO_CHECK(call(x16in, 2000, true) == both);
+    ISO_CHECK(c->w4q_mats.empty());  // no converted copy
+    // inside a group with reuse: the second matrix on the same input skips the packing
+    c->w4q_grp = true;
+    c->w4q_xm_src = 0;
+    ISO_CHECK(call(x16in, 2000, true) == both);
+    ISO_CHECK(call(x16in, 2000, true) == gemm_only);
+    ISO_CHECK(call(x16in, 1000, true) == both);  // another count
+    ISO_CHECK(call(x16b, 1000, true) == both);   // another input
+    ISO_CHECK(call(x16b, 1000, false) == both);  // without reuse (=2): always
+    // the gains argument: arg 2 of w4q_gemm_m
+    fake::recordLaunches(true);
+    fake::recordArgWord(fn(0xA2), 2);
+    c->w4qGemmLut(w, x16in, y, 256, 1, false, false);
+    const auto ctx = fake::recordedLaunchCtx();
+    fake::recordLaunches(false);
+    ISO_CHECK(ctx.size() == 2 && ctx[1].word == gains);
+    // round 2b (WHIRL_W4A4=4): wide = w4q_gemm_m2 on the same arguments, grid (ceil(n / 256), rows / 128) x 512
+    c->k.w4q_gemm_m2 = fn(0xA3);
+    fake::recordLaunches(true);
+    fake::recordArgWord(fn(0xA3), 0);
+    c->w4qGemmLut(w, x16b, y, 2000, 0, false, true);
+    {
+        const auto l = fake::recordedLaunches();
+        const auto cw = fake::recordedLaunchCtx();
+        fake::recordLaunches(false);
+        ISO_CHECK(l.size() == 2 && cw.size() == 2);
+        if (l.size() == 2 && cw.size() == 2) {
+            ISO_CHECK(l[0].f == fn(0xA1) && l[1].f == fn(0xA3) && cw[1].word == w.ptr);
+            ISO_CHECK(l[1].grid.x == (2000 + 255) / 256 && l[1].grid.y == 6144 / 128 && l[1].block.x == 512);
+        }
+    }
+    c->w4q_grp = false;
+    fake::recordAllocs(false);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -237,6 +423,9 @@ int main(int argc, char** argv) {
                      {"prec_missing", testPrecMissing},
                      {"has_tiled_fp8", testHasTiledFp8},
                      {"norm_and_elementwise_launches", testNormAndElementwiseLaunches},
-                     {"gemm_tail_launches", testGemmTailLaunches}},  // v0252-pp2k2
+                     {"gemm_tail_launches", testGemmTailLaunches},  // v0252-pp2k2
+                     {"w4s_gain_launch", testW4sGainLaunch},  // v0252-w4a4k2 round 4
+                     {"w4q_launch", testW4qLaunch},  // v0252-w4a4p
+                     {"w4q_lut_launch", testW4qLutLaunch}},  // v0252-w4a4p round 2
                     argc, argv);
 }
