@@ -348,6 +348,8 @@ std::optional<std::uint32_t> parseW4a4(std::string_view s) {
     if (s == "2") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut;  // round 2: the LUT form
     if (s == "3") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse;  // round 2: + activation reuse per group
     if (s == "4") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_wide;  // round 2b: + 256-token tile
+    if (s == "5") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_occ8;  // round 3: + 192-VGPR kernel
+    if (s == "6") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_rpipe;  // w4a4lut: + remap in the compute phase
     return std::nullopt;
 }
 
@@ -355,6 +357,14 @@ namespace {
 
 // v0252-w4a4k2: where the W4A4 fake-quant arm may run: fast, the gfx1151 object (its kernels), a dense model with MXFP4 tensors
 bool w4a4SimTaken(const Request& r, const Target& t) { return r.mode == Mode::fast && t.gfx1151 && !t.moe && t.has_mxfp4; }
+
+// v0252-w4a4def: where the device row's WHIRL_W4A4 default applies - the same place as an explicit value, WHIRL_W4A4 not set,
+// no WHIRL_W4A4_SIM research value ("0" / "" count as unset there), and a row value other than 0
+bool w4a4DefaultTaken(const Request& r, const Target& t) {
+    const Raw& sim = r.env.w4a4_sim;
+    const bool sim_set = sim && !sim->empty() && *sim != "0";
+    return w4a4SimTaken(r, t) && !r.env.w4a4 && !sim_set && t.w4a4_dense_fast_profile != 0;
+}
 
 // "if (v) x = *v != "0"" (tune.cpp:853, :876-885, :896)
 void setNe0(bool& x, const Raw& v) {
@@ -615,6 +625,11 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // gfx1151, dense MXFP4); it replaces any WHIRL_W4A4_SIM value by its reference arm wga + the iu4 bit (loadOverrides notes it)
     if (w4a4SimTaken(r, t) && e.w4a4)
         if (const std::optional<std::uint32_t> v = parseW4a4(*e.w4a4); v && *v != 0) F.w4a4_sim = *v;
+    // v0252-w4a4def (PLAN V1-144): WHIRL_W4A4 UNSET -> the device row's value (device::Profile::w4a4_dense_fast; the gfx1151
+    // row 3 = the copy-free LUT form + activation reuse), under exactly the rule of an explicit value (fast, gfx1151, dense
+    // MXFP4) and only when no WHIRL_W4A4_SIM research value is set (an explicit arm wins over a default). "0" / "" = off.
+    if (w4a4DefaultTaken(r, t))
+        if (const std::optional<std::uint32_t> v = parseW4a4(std::to_string(t.w4a4_dense_fast_profile))) F.w4a4_sim = *v;
     // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in one clause
     // (attn_pfx_f16r, bit-identical to attn_prefill_wmma), in EVERY mode (same bits: precise reads the f16 cache, balance /
     // fast the one-range KG-3 copy). The card's row (device::Profile::attn_pfx_f16r, opt-in: off on both rows), then

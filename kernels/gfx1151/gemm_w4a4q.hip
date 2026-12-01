@@ -358,7 +358,21 @@ extern "C" __global__ void __launch_bounds__(256) w4q_gemm_m(const uint8_t *__re
 // round 2b: w4q_gemm_m2 = w4q_gemm_m's body on 512 threads x 256 tokens (4 waves along N: the same per-wave tiles and fold,
 // so the same bits; each remapped weight stage serves twice the tokens). Kernel probe: +25 % time vs the copy (slower than
 // w4q_gemm_m's +5-6 %): kept selectable as WHIRL_W4A4=4, not the screen arm.
-template <int NTH_, int BN_>
+// BLU_ = the unroll count of the per-32-block loop of a K stage (NB = 4 blocks): 4 = full (w4q_gemm_m's form, m2), 1 = rolled
+// (round 3, w4q_gemm_m8: the compiler no longer hoists the next blocks' LDS fragments, 219 -> 191 VGPRs, no spill).
+// RMP_ (v0252-w4a4lut) = where the MXFP4 -> int4 level remap (w4q_lvl_word) of the A panel runs:
+//   0 = in the store phase between the two barriers of a K stage (w4q_gemm_m's form; m2, m8);
+//   1 = in the compute phase of the previous stage, on the prefetched registers, inside the per-32-block loop: the second half
+//       of the blocks (bl >= NB / 2) each remap A_V / (NB / 2) of the A_V words after their WMMA in source order, so the global
+//       loads issued at the top of the phase have had half the phase to land and the remap VALU can fill the WMMA -> fold
+//       dependency slots (w4q_gemm_mp, WHIRL_W4A4=6); a sched_barrier that lets only WMMA and LDS ops cross keeps the remap
+//       below the midpoint (above it the vmcnt wait would stall block 0); needs the full unroll (BLU_ == NB);
+//   2 = kt-bench probe: the whole remap at the END of the compute phase, fenced on both sides (sched_barrier 0), so it leaves the
+//       barrier-serialized section but overlaps nothing inside the wave (w4q_kt_probe_m_pipe: the serialization share);
+//   3 = kt-bench probe: no remap (the raw MXFP4 codes go to LDS: WRONG numbers, timing only; w4q_kt_probe_m_nolut: the
+//       ceiling of any remap change).
+// 0 / 1 / 2 store the same bytes in LDS and keep the fold order: the same bits (kt rows vs w4q_gemm_m).
+template <int NTH_, int BN_, int BLU_, int RMP_ = 0>
 __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
                                                 const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols, int nrows,
                                                 int n_tok, int acc, int h16) {
@@ -369,6 +383,8 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
     constexpr int A_V = BM * BKB / 8 / NTH, B_V = BN * BKB / 16 / NTH;  // A: 8-byte loads (an MXFP4 sub-block is 8-aligned)
     constexpr int A_S = BM * NB / NTH, B_S = BN * NB / NTH;
     static_assert(A_V >= 1 && B_V >= 1 && A_S >= 1 && B_S >= 1 && TM >= 1 && TN >= 1, "tile/threads");
+    static_assert(RMP_ >= 0 && RMP_ <= 3, "RMP_: 0 store phase, 1 compute phase, 2 probe pipe, 3 probe nolut");
+    static_assert(RMP_ != 1 || (BLU_ == NB && A_V % (NB / 2) == 0), "RMP_ 1: full unroll, A_V words split over the last NB / 2 blocks");
     __shared__ __attribute__((aligned(16))) uint8_t As[BM * LDB];
     __shared__ __attribute__((aligned(16))) uint8_t Bs[BN * LDB];
     __shared__ __attribute__((aligned(16))) float Ass[NB][BM];
@@ -383,6 +399,9 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
     w4q_v4i rb[B_V];
     uint32_t ea[A_S];
     float gr[A_S], sb[B_S];
+    // RMP_ 1 / 2: ra holds int4 levels once remapped in place (the stage's codes are not needed after that)
+    auto remap = [&](int e) { ra[e] = (w4q_v2i){(int)w4q_lvl_word((uint32_t)ra[e].x), (int)w4q_lvl_word((uint32_t)ra[e].y)}; };
+    (void)remap;
 #pragma unroll
     for (int e = 0; e < A_S; ++e) gr[e] = gain[m0 + (threadIdx.x + e * NTH) / 4];  // the row of a scale slot is fixed per thread
     // k0_ % 256 is 0 or 128: the stage is the first or second half of one 136-byte MXFP4 block (8 E8M0 + 8 x 16 code bytes)
@@ -416,12 +435,16 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
         for (int j = 0; j < TN; ++j) facc[i][j] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
 
     W4QM2_FETCH(0);
+    if constexpr (RMP_ == 1 || RMP_ == 2) {
+#pragma unroll
+        for (int e = 0; e < A_V; ++e) remap(e);  // the first stage's words (later stages: in the previous compute phase)
+    }
     for (int k0 = 0; k0 < ncols; k0 += BK) {
         __syncthreads();
 #pragma unroll
         for (int e = 0; e < A_V; ++e) {
             const int s = threadIdx.x + e * NTH;
-            const w4q_v2i lv = (w4q_v2i){(int)w4q_lvl_word((uint32_t)ra[e].x), (int)w4q_lvl_word((uint32_t)ra[e].y)};
+            const w4q_v2i lv = RMP_ == 0 ? (w4q_v2i){(int)w4q_lvl_word((uint32_t)ra[e].x), (int)w4q_lvl_word((uint32_t)ra[e].y)} : ra[e];
             *(w4q_v2i *)&As[(s / 8) * LDB + (s % 8) * 8] = lv;
         }
 #pragma unroll
@@ -441,8 +464,11 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
         }
         __syncthreads();
         if (k0 + BK < ncols) W4QM2_FETCH(k0 + BK);
-#pragma unroll
+#pragma unroll BLU_
         for (int bl = 0; bl < NB; ++bl) {
+            // RMP_ 1: only WMMA and LDS ops (mask 0x88) may cross this fence: the remap stays in the second half of the phase
+            if constexpr (RMP_ == 1)
+                if (bl == NB / 2) __builtin_amdgcn_sched_barrier(0x88);
             w4q_v2i a0[TM], a1[TM], b0[TN], b1[TN];
             float sx[TN];
 #pragma unroll
@@ -472,6 +498,19 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
                     for (int v = 0; v < 8; ++v) facc[i][j][v] = __builtin_fmaf((float)c[v], sw[v] * sx[j], facc[i][j][v]);
                 }
             }
+            // RMP_ 1: the next stage's words remapped here (on the last stage: stale words, never stored again)
+            if constexpr (RMP_ == 1)
+                if (bl >= NB / 2) {
+#pragma unroll
+                    for (int e = 0; e < A_V; ++e)
+                        if (e % (NB / 2) == bl - NB / 2) remap(e);
+                }
+        }
+        if constexpr (RMP_ == 2) {  // probe: one fenced lump at the end of the compute phase
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int e = 0; e < A_V; ++e) remap(e);
+            __builtin_amdgcn_sched_barrier(0);
         }
     }
 #undef W4QM2_FETCH
@@ -499,5 +538,44 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
 extern "C" __global__ void __launch_bounds__(512) w4q_gemm_m2(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
                                                               const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols,
                                                               int nrows, int n_tok, int acc, int h16) {
-    w4q_gemm_m_body<512, 256>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+    w4q_gemm_m_body<512, 256, 4>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+}
+
+// round 3 (v0252-w4a4r3, PLAN V1-144; WHIRL_W4A4=5): w4q_gemm_m8 = w4q_gemm_m's tile (128 rows x 128 tokens, 256 threads),
+// arguments and grid (ceil(n_tok / 128), nrows / 128), with the per-32-block loop of each K stage kept rolled. The full unroll
+// (w4q_gemm_m) holds 219 VGPRs (224 allocated): 6 waves per SIMD = 3 blocks per WGP; rolled: 191 (192): 8 waves = 4 blocks per
+// WGP (LDS 24576 B per block), no spill. Each output element sees the same fmas in the same order (blocks ascending, then the
+// two WMMA halves): the bits are w4q_gemm_m's (kt rows w4q_gemm_m8 == w4q_gemm_m on the Swift shapes). A cap attribute
+// (amdgpu_waves_per_eu(8, 8) / amdgpu_num_vgpr(192)) on the unrolled body spills 26 VGPRs instead (probe, PRIOR_ART w4a4r3).
+extern "C" __global__ void __launch_bounds__(256) w4q_gemm_m8(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
+                                                              const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols,
+                                                              int nrows, int n_tok, int acc, int h16) {
+    w4q_gemm_m_body<256, 128, 1>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+}
+
+// v0252-w4a4lut (PLAN V1-144; WHIRL_W4A4=6): w4q_gemm_mp = w4q_gemm_m's tile (128 rows x 128 tokens, 256 threads, full unroll),
+// arguments and grid (ceil(n_tok / 128), nrows / 128), with the MXFP4 -> int4 level remap of the A panel moved out of the
+// barrier-serialized store phase into the previous stage's compute phase (RMP_ 1: on the prefetched registers, in the second
+// half of the per-32-block loop). Store phase back to w4q_gemm's form (LDS stores only); LDS 24576 B and barriers unchanged.
+// The LDS bytes and the fold order are w4q_gemm_m's: the same bits (kt rows w4q_gemm_mp == w4q_gemm_m on the Swift shapes).
+extern "C" __global__ void __launch_bounds__(256) w4q_gemm_mp(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
+                                                              const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols,
+                                                              int nrows, int n_tok, int acc, int h16) {
+    w4q_gemm_m_body<256, 128, 4, 1>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+}
+
+// v0252-w4a4lut kt-BENCH-ONLY probes (no host table entry, no WHIRL_W4A4 value, never launched by the engine; only
+// whirl-kernel-test --bench w4q looks them up by name). Same arguments and grid as w4q_gemm_m.
+//   w4q_kt_probe_m_pipe : the remap as one fenced lump at the end of the compute phase (RMP_ 2): out of the barrier section,
+//                         no overlap inside the wave -> m - m_pipe = the serialization share (same bits as w4q_gemm_m);
+//   w4q_kt_probe_m_nolut: no remap at all (RMP_ 3): WRONG numbers, timing only -> the ceiling of any remap change.
+extern "C" __global__ void __launch_bounds__(256) w4q_kt_probe_m_pipe(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
+                                                                      const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv,
+                                                                      int ncols, int nrows, int n_tok, int acc, int h16) {
+    w4q_gemm_m_body<256, 128, 4, 2>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+}
+extern "C" __global__ void __launch_bounds__(256) w4q_kt_probe_m_nolut(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
+                                                                       const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv,
+                                                                       int ncols, int nrows, int n_tok, int acc, int h16) {
+    w4q_gemm_m_body<256, 128, 4, 3>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
 }

@@ -757,6 +757,13 @@ struct MatmulKernels {
     F w4q_qxm{}, w4q_gemm_m{};
     // round 2b (WHIRL_W4A4=4): w4q_gemm_m2 = w4q_gemm_m's arguments, 512 threads x 256 tokens; grid (ceil(n / 256), nrows / 128)
     F w4q_gemm_m2{};
+    // round 3 (v0252-w4a4r3, WHIRL_W4A4=5): w4q_gemm_m8 = w4q_gemm_m's arguments, tile and grid (ceil(n / 128), nrows / 128) x 256,
+    // per-32-block loop rolled (192 VGPRs); null outside gfx1151
+    F w4q_gemm_m8{};
+    // v0252-w4a4lut (WHIRL_W4A4=6): w4q_gemm_mp = w4q_gemm_m's arguments, tile and grid, the level remap of the A panel in the
+    // compute phase instead of the barrier-serialized store phase (same bits); null outside gfx1151. The kt-bench probes
+    // w4q_kt_probe_m_pipe / _m_nolut of the same object are NOT loaded here (whirl-kernel-test looks them up by name)
+    F w4q_gemm_mp{};
     // activation converters of the GEMV / GEMM inputs
     F f32_to_f16{}, quantize_q8{}, qact_fp8{}, qact_fp8t{};
 

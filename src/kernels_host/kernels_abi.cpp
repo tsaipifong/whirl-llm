@@ -289,6 +289,8 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
         k.w4q_qxm = L.opt("w4q_quant_xm");  // round 2: the LUT form
         k.w4q_gemm_m = L.opt("w4q_gemm_m");
         k.w4q_gemm_m2 = L.opt("w4q_gemm_m2");  // round 2b: the 256-token tile
+        k.w4q_gemm_m8 = L.opt("w4q_gemm_m8");  // round 3: the 192-VGPR LUT GEMM
+        k.w4q_gemm_mp = L.opt("w4q_gemm_mp");  // v0252-w4a4lut: the remap in the compute phase
         k.gemvq[i] = L.opt("gemvq_mxfp4");
         for (int nt = 2; nt <= kMaxSmallBatch; ++nt) {
             k.gemvq_nt[nt - 2][i] = L.opt(gemvqNtName(t, nt, false));

@@ -3123,6 +3123,7 @@ nu::Target targetOf(const q::Model& m) {
     t.attn_sx_dense_profile = whirl::device::profile(m.arch).attn_sx_dense;  // v0252-swattn
     t.attn_i4qk_profile = whirl::device::profile(m.arch).attn_i4qk_fast;  // v0252-8sfp
     t.attn_i4pf_profile = whirl::device::profile(m.arch).attn_i4_qlds_pf;  // v0252-8sattn3
+    t.w4a4_dense_fast_profile = whirl::device::profile(m.arch).w4a4_dense_fast;  // v0252-w4a4def
     t.attn_pfx_profile = whirl::device::profile(m.arch).attn_pfx_f16r;  // v0252-attnlat
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
@@ -3222,6 +3223,19 @@ void testRelaxDefaultTarget() {
             const nu::Plan a1 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t);
             const nu::Plan a0 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t0);
             check(a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0) && !a1.flags.relax_on, cell + ": " + mode + " changed by the dense arm");
+        }
+        // v0252-w4a4def (PLAN V1-144): the loader passes the device row's fast dense W4A4 default to the plan (gfx1151 3, gfx1201
+        // 0): Swift fast on the 8060S plans the W4A4 iu4 GEMM (= WHIRL_W4A4=3) with no WHIRL_W4A4 set, the R9700 does not;
+        // precise / balance equal the plan without the row. Fails to build before the change (no Target::w4a4_dense_fast_profile).
+        check(t.w4a4_dense_fast_profile == (g51 ? 3u : 0u), std::format("{}: numericsTarget w4a4 default {}", cell, t.w4a4_dense_fast_profile));
+        check(n2a::targetOf(*m).w4a4_dense_fast_profile == t.w4a4_dense_fast_profile, cell + ": n2a::targetOf w4a4 default differs from numericsTarget");
+        check(pf.flags.w4a4_sim == (g51 ? *nu::parseW4a4("3") : 0u), std::format("{}: Swift fast w4a4_sim {:#x}", cell, pf.flags.w4a4_sim));
+        for (const char* mode : {"precise", "balance"}) {
+            nu::Target t0 = t;
+            t0.w4a4_dense_fast_profile = 0;
+            const nu::Plan a1 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t);
+            const nu::Plan a0 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t0);
+            check(a1.flags == a0.flags && a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0), cell + ": " + mode + " changed by the w4a4 default");
         }
     }
 #ifdef WHIRL_SOURCE_DIR

@@ -282,6 +282,9 @@ struct Target {
     bool attn_i4qk_profile = false;
     // v0252-8sattn3 (PLAN V1-148): device::Profile::attn_i4_qlds_pf (opt-in on both rows): the int4 Q-in-LDS + prefetch form
     bool attn_i4pf_profile = false;
+    // v0252-w4a4def (PLAN V1-144): device::Profile::w4a4_dense_fast - the WHIRL_W4A4 digit a fast dense MXFP4 plan takes when
+    // WHIRL_W4A4 is unset (0 = off; the gfx1151 row 3)
+    std::uint32_t w4a4_dense_fast_profile = 0;
     // v0252-attnlat (PLAN V1-148): device::Profile::attn_pfx_f16r (opt-in, off on both rows): the one-clause f16 prefill attention
     bool attn_pfx_profile = false;
     // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (on in the gfx1151 row, round 5): attn_sxn<NP> for attn_sx<NP>
@@ -500,8 +503,16 @@ inline constexpr std::uint32_t w4a4_iu4_lut = 0x20000, w4a4_iu4_xreuse = 0x40000
 // round 2b: w4a4_iu4_wide = the LUT GEMM on the 256-token tile (MatmulKernels::w4q_gemm_m2: 512 threads; each remapped weight
 // stage serves twice the tokens); the same bits as w4q_gemm_m (kt rows)
 inline constexpr std::uint32_t w4a4_iu4_wide = 0x80000;
+// round 3 (v0252-w4a4r3): w4a4_iu4_occ8 = the LUT GEMM with its per-32-block loop kept rolled (MatmulKernels::w4q_gemm_m8:
+// 191 VGPRs -> 8 waves per SIMD, 4 blocks per WGP instead of 3); the same fold order, so the same bits as w4q_gemm_m (kt rows)
+inline constexpr std::uint32_t w4a4_iu4_occ8 = 0x100000;
+// v0252-w4a4lut: w4a4_iu4_rpipe = the LUT GEMM with the MXFP4 -> int4 level remap in the compute phase instead of the
+// barrier-serialized store phase (MatmulKernels::w4q_gemm_mp); the same LDS bytes and fold order, so the same bits as
+// w4q_gemm_m (kt rows)
+inline constexpr std::uint32_t w4a4_iu4_rpipe = 0x200000;
 inline constexpr std::uint32_t w4a4_sim_wga = w4a4_sim_w | w4a4_sim_g | w4a4_sim_a;  // grid w (0), tensor gain, absmax activations
 // WHIRL_W4A4 values: "1" -> w4a4_sim_wga | w4a4_iu4; "2" -> + w4a4_iu4_lut; "3" -> + w4a4_iu4_lut | w4a4_iu4_xreuse (round 2); "4" -> "3" + w4a4_iu4_wide (round 2b);
+// "5" -> "3" + w4a4_iu4_occ8 (round 3); "6" -> "3" + w4a4_iu4_rpipe (v0252-w4a4lut);
 // "0" / "" -> 0 (off); anything else -> nullopt (invalid)
 std::optional<std::uint32_t> parseW4a4(std::string_view s);
 

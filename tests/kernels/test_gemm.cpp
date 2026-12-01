@@ -999,9 +999,246 @@ static void testW4qM(Ctx& c) {
     }
 }
 
+// v0252-w4a4r3 (PLAN V1-144 round 3, WHIRL_W4A4=5): rows of w4q_gemm_m8 = w4q_gemm_m with the per-32-block loop kept rolled
+// (192 VGPRs: 8 waves per SIMD instead of 6; the same per-element fold order, so the same bits):
+//  - presence: in the gfx1151 object and loaded into MatmulKernels::w4q_gemm_m8; absent elsewhere;
+//  - w4q_gemm_m8 == round 1's host fold BITWISE (256 x 1024, random blocks and the exponent sweep e 96..150; f32 / accumulate /
+//    f16 store; n 256 and the tail n 200);
+//  - w4q_gemm_m8 == w4q_gemm_m BITWISE on the device on the Swift trunk shapes of the r2 screen (rows x K: 1024 / 6144 / 10240 /
+//    12288 / 17408 x 5120, 5120 x 6144, 5120 x 17408), n 2048 and the tail n 2000, f16 store and f32 accumulate.
+// Fails before the change (no w4q_gemm_m8 in the object / MatmulKernels).
+static void testW4qM8(Ctx& c) {
+    const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
+    const hip::Function fxm = c.fnOpt("w4q_quant_xm"), fgm = c.fnOpt("w4q_gemm_m"), fg8 = c.fnOpt("w4q_gemm_m8");
+    {
+        Result r;
+        r.kind = Kind::invariant;
+        r.n = 1;
+        r.name = g1151 ? "w4q_gemm_m8 (round 3) in the gfx1151 code object and loaded into the host table"
+                       : "w4q_gemm_m8 absent from this non-gfx1151 code object and from the host table";
+        r.pass = g1151 ? (fg8 != nullptr && c.k.w4q_gemm_m8 == fg8) : (fg8 == nullptr && c.k.w4q_gemm_m8 == nullptr);
+        r.mismatches = r.pass ? 0 : 1;
+        c.rep.add(r);
+    }
+    if (fxm == nullptr || fgm == nullptr || fg8 == nullptr) return;
+    // (1) against round 1's host fold (the rows testW4qM keeps for w4q_gemm_m / _m2)
+    {
+        const int nr = 256, nc = 1024, ntmax = 256;
+        const float gain = 0.9375f;
+        std::vector<float> gv(static_cast<std::size_t>(nr), gain);
+        Buf dgain(gv);
+        std::vector<float> x = c.randn(static_cast<std::size_t>(ntmax) * nc);
+        for (int t = 0; t < ntmax; ++t) x[static_cast<std::size_t>(t) * nc + 200 + static_cast<std::size_t>(t % 32)] = 30.f;
+        const std::vector<std::uint16_t> xh = toHalf(x);
+        const std::uint64_t nblk = xh.size() / 32;
+        std::vector<std::uint8_t> xq_h(xh.size() / 2), xqm_h(xh.size() / 2);
+        std::vector<float> xs_h(nblk), xsm_h(nblk);
+        for (int t = 0; t < ntmax; ++t) {
+            const std::size_t o = static_cast<std::size_t>(t) * nc;
+            w4q_quant_row_host(xh.data() + o, nc, xq_h.data() + o / 2, xs_h.data() + o / 32);
+            w4q_quant_row_m_host(xh.data() + o, nc, xqm_h.data() + o / 2, xsm_h.data() + o / 32);
+        }
+        Buf hxm(xqm_h), hxsm(xsm_h);
+        for (int variant = 0; variant < 2; ++variant) {
+            HostMat hm = randomMat(c, QType::mxfp4, nr, nc);
+            if (variant == 1)
+                for (std::size_t b = 0; b < hm.data.size(); b += 136)
+                    for (int i = 0; i < 8; ++i) hm.data[b + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(96 + (b / 136 * 8 + static_cast<std::size_t>(i)) % 55);
+            const char* vn = variant ? "e 96..150" : "random";
+            std::vector<std::uint8_t> wq_h(static_cast<std::size_t>(nr) * nc / 2);
+            std::vector<float> ws_h(static_cast<std::size_t>(nr) * nc / 32);
+            for (int r = 0; r < nr; ++r)
+                w4q_wconv_row_host(hm.data.data() + static_cast<std::size_t>(r) * hm.row_bytes, nc, gain, wq_h.data() + static_cast<std::size_t>(r) * nc / 2,
+                                   ws_h.data() + static_cast<std::size_t>(r) * nc / 32);
+            std::vector<float> fold(static_cast<std::size_t>(ntmax) * nr);
+            for (int t = 0; t < ntmax; ++t)
+                for (int r = 0; r < nr; ++r)
+                    fold[static_cast<std::size_t>(t) * nr + static_cast<std::size_t>(r)] =
+                        w4q_fold_host(wq_h.data() + static_cast<std::size_t>(r) * nc / 2, ws_h.data() + static_cast<std::size_t>(r) * nc / 32,
+                                      xq_h.data() + static_cast<std::size_t>(t) * nc / 2, xs_h.data() + static_cast<std::size_t>(t) * nc / 32, nc);
+            Buf w(hm.data);
+            const std::vector<float> y0 = c.randn(fold.size());
+            for (const int nt : {256, 200}) {
+                const std::string tag = std::string(" (") + vn + ", gain 0.9375), n " + std::to_string(nt);
+                Buf y(fold.size() * 4), ya(y0), yh(fold.size() * 2);
+                y.fill(0xff);
+                yh.fill(0xff);
+                const hip::Dim3 g{cdiv(nt, 128), static_cast<unsigned>(nr / 128), 1};
+                hip::launch(fg8, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), hxm.p(), hxsm.p(), y.p(), nc, nr, nt, 0, 0);
+                hip::launch(fg8, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), hxm.p(), hxsm.p(), ya.p(), nc, nr, nt, 1, 0);
+                hip::launch(fg8, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), hxm.p(), hxsm.p(), yh.p(), nc, nr, nt, 0, 1);
+                c.sync();
+                std::vector<std::uint32_t> want(fold.size(), 0xffffffffu);
+                std::memcpy(want.data(), fold.data(), static_cast<std::size_t>(nt) * nr * 4);
+                std::vector<float> wa(y0);
+                for (std::size_t i = 0; i < static_cast<std::size_t>(nt) * nr; ++i) wa[i] = y0[i] + fold[i];
+                std::vector<std::uint16_t> wh(fold.size(), 0xffff);
+                for (std::size_t i = 0; i < static_cast<std::size_t>(nt) * nr; ++i) wh[i] = w4s_f2h(fold[i]);
+                c.rep.add(cmpExact("w4q_gemm_m8 f32 == round 1 host fold BITWISE" + tag + " (rows past n untouched)", y.down<std::uint32_t>(fold.size()), want));
+                c.rep.add(cmpExact("w4q_gemm_m8 f32 accumulate == y + round 1 host fold BITWISE" + tag, ya.down<float>(wa.size()), wa));
+                c.rep.add(cmpExact("w4q_gemm_m8 f16 store == f16(round 1 host fold) BITWISE" + tag, yh.down<std::uint16_t>(wh.size()), wh));
+            }
+        }
+    }
+    // (2) against the current kernel w4q_gemm_m on the device, the r2 screen's Swift trunk shapes
+    const int shapes[][2] = {{1024, 5120}, {6144, 5120}, {10240, 5120}, {12288, 5120}, {17408, 5120}, {5120, 6144}, {5120, 17408}};
+    for (const auto& s : shapes) {
+        const int nr = s[0], nc = s[1], ntmax = 2048;
+        HostMat hm = randomMat(c, QType::mxfp4, nr, nc);
+        for (std::size_t b = 0; b < hm.data.size(); b += 136)  // E8M0 in a model-like range (finite products)
+            for (int i = 0; i < 8; ++i) hm.data[b + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(112 + (b / 136 * 8 + static_cast<std::size_t>(i)) % 20);
+        std::vector<float> gv(static_cast<std::size_t>(nr));
+        for (int r = 0; r < nr; ++r) gv[static_cast<std::size_t>(r)] = 0.9f + 0.0001f * static_cast<float>(r % 997);
+        Buf dgain(gv), w(hm.data);
+        const std::vector<std::uint16_t> xh = toHalf(c.randn(static_cast<std::size_t>(ntmax) * nc));
+        const std::uint64_t nblk = xh.size() / 32;
+        Buf dx(xh), dxm(xh.size() / 2), dxsm(nblk * 4);
+        hip::launch(fxm, {static_cast<unsigned>(std::min<std::uint64_t>(cdiv(nblk, 256), 65535)), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), dxm.p(), dxsm.p(), nblk);
+        const std::vector<float> y0 = c.randn(static_cast<std::size_t>(ntmax) * nr);
+        for (const int nt : {2048, 2000}) {
+            const std::string tag = " " + std::to_string(nr) + " x " + std::to_string(nc) + ", n " + std::to_string(nt);
+            const hip::Dim3 g{cdiv(nt, 128), static_cast<unsigned>(nr / 128), 1};
+            Buf ym(y0.size() * 2), y8(y0.size() * 2), yam(y0), ya8(y0);
+            ym.fill(0xff);
+            y8.fill(0xff);
+            hip::launch(fgm, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), ym.p(), nc, nr, nt, 0, 1);
+            hip::launch(fg8, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), y8.p(), nc, nr, nt, 0, 1);
+            hip::launch(fgm, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), yam.p(), nc, nr, nt, 1, 0);
+            hip::launch(fg8, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), ya8.p(), nc, nr, nt, 1, 0);
+            c.sync();
+            c.rep.add(cmpExact("w4q_gemm_m8 == w4q_gemm_m BITWISE on the device, f16 store," + tag, y8.down<std::uint16_t>(y0.size()), ym.down<std::uint16_t>(y0.size())));
+            c.rep.add(cmpExact("w4q_gemm_m8 == w4q_gemm_m BITWISE on the device, f32 accumulate," + tag, ya8.down<std::uint32_t>(y0.size()),
+                               yam.down<std::uint32_t>(y0.size())));
+        }
+    }
+}
+
+// v0252-w4a4lut (PLAN V1-144, WHIRL_W4A4=6): rows of w4q_gemm_mp = w4q_gemm_m with the MXFP4 -> int4 level remap moved out of
+// the barrier-serialized store phase into the previous stage's compute phase (same LDS bytes, same fold order: the same bits),
+// and of the kt-bench probe w4q_kt_probe_m_pipe (the remap as a fenced lump at the end of the compute phase: real numbers):
+//  - presence: w4q_gemm_mp in the gfx1151 object and loaded into MatmulKernels::w4q_gemm_mp; the two probes
+//    (w4q_kt_probe_m_pipe / _m_nolut) in the gfx1151 object; all absent elsewhere;
+//  - w4q_gemm_mp and w4q_kt_probe_m_pipe == round 1's host fold BITWISE (256 x 1024, random blocks and the exponent sweep
+//    e 96..150; f32 / accumulate / f16 store; n 256 and the tail n 200);
+//  - w4q_gemm_mp == w4q_gemm_m BITWISE on the device on the 7 Swift trunk shapes (rows x K: 1024 / 6144 / 10240 / 12288 /
+//    17408 x 5120, 5120 x 6144, 5120 x 17408), n 2048 and the tail n 2000, f16 store and f32 accumulate.
+// w4q_kt_probe_m_nolut computes WRONG numbers on purpose (no remap): no value row, presence only.
+// Fails before the change (no w4q_gemm_mp in the object / MatmulKernels).
+static void testW4qMp(Ctx& c) {
+    const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
+    const hip::Function fxm = c.fnOpt("w4q_quant_xm"), fgm = c.fnOpt("w4q_gemm_m"), fgp = c.fnOpt("w4q_gemm_mp");
+    const hip::Function fpp = c.fnOpt("w4q_kt_probe_m_pipe"), fpn = c.fnOpt("w4q_kt_probe_m_nolut");
+    {
+        Result r;
+        r.kind = Kind::invariant;
+        r.n = 1;
+        r.name = g1151 ? "w4q_gemm_mp (v0252-w4a4lut) in the gfx1151 code object and loaded into the host table; kt probes m_pipe / m_nolut in the object"
+                       : "w4q_gemm_mp and the kt probes absent from this non-gfx1151 code object and from the host table";
+        r.pass = g1151 ? (fgp != nullptr && c.k.w4q_gemm_mp == fgp && fpp != nullptr && fpn != nullptr)
+                       : (fgp == nullptr && c.k.w4q_gemm_mp == nullptr && fpp == nullptr && fpn == nullptr);
+        r.mismatches = r.pass ? 0 : 1;
+        c.rep.add(r);
+    }
+    if (fxm == nullptr || fgm == nullptr || fgp == nullptr || fpp == nullptr) return;
+    // (1) against round 1's host fold (the rows testW4qM8 keeps for m8)
+    {
+        const int nr = 256, nc = 1024, ntmax = 256;
+        const float gain = 0.9375f;
+        std::vector<float> gv(static_cast<std::size_t>(nr), gain);
+        Buf dgain(gv);
+        std::vector<float> x = c.randn(static_cast<std::size_t>(ntmax) * nc);
+        for (int t = 0; t < ntmax; ++t) x[static_cast<std::size_t>(t) * nc + 200 + static_cast<std::size_t>(t % 32)] = 30.f;
+        const std::vector<std::uint16_t> xh = toHalf(x);
+        const std::uint64_t nblk = xh.size() / 32;
+        std::vector<std::uint8_t> xq_h(xh.size() / 2), xqm_h(xh.size() / 2);
+        std::vector<float> xs_h(nblk), xsm_h(nblk);
+        for (int t = 0; t < ntmax; ++t) {
+            const std::size_t o = static_cast<std::size_t>(t) * nc;
+            w4q_quant_row_host(xh.data() + o, nc, xq_h.data() + o / 2, xs_h.data() + o / 32);
+            w4q_quant_row_m_host(xh.data() + o, nc, xqm_h.data() + o / 2, xsm_h.data() + o / 32);
+        }
+        Buf hxm(xqm_h), hxsm(xsm_h);
+        for (int variant = 0; variant < 2; ++variant) {
+            HostMat hm = randomMat(c, QType::mxfp4, nr, nc);
+            if (variant == 1)
+                for (std::size_t b = 0; b < hm.data.size(); b += 136)
+                    for (int i = 0; i < 8; ++i) hm.data[b + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(96 + (b / 136 * 8 + static_cast<std::size_t>(i)) % 55);
+            const char* vn = variant ? "e 96..150" : "random";
+            std::vector<std::uint8_t> wq_h(static_cast<std::size_t>(nr) * nc / 2);
+            std::vector<float> ws_h(static_cast<std::size_t>(nr) * nc / 32);
+            for (int r = 0; r < nr; ++r)
+                w4q_wconv_row_host(hm.data.data() + static_cast<std::size_t>(r) * hm.row_bytes, nc, gain, wq_h.data() + static_cast<std::size_t>(r) * nc / 2,
+                                   ws_h.data() + static_cast<std::size_t>(r) * nc / 32);
+            std::vector<float> fold(static_cast<std::size_t>(ntmax) * nr);
+            for (int t = 0; t < ntmax; ++t)
+                for (int r = 0; r < nr; ++r)
+                    fold[static_cast<std::size_t>(t) * nr + static_cast<std::size_t>(r)] =
+                        w4q_fold_host(wq_h.data() + static_cast<std::size_t>(r) * nc / 2, ws_h.data() + static_cast<std::size_t>(r) * nc / 32,
+                                      xq_h.data() + static_cast<std::size_t>(t) * nc / 2, xs_h.data() + static_cast<std::size_t>(t) * nc / 32, nc);
+            Buf w(hm.data);
+            const std::vector<float> y0 = c.randn(fold.size());
+            const std::pair<const char*, hip::Function> kerns[] = {{"w4q_gemm_mp", fgp}, {"w4q_kt_probe_m_pipe", fpp}};
+            for (const auto& [kn, f] : kerns)
+                for (const int nt : {256, 200}) {
+                    const std::string tag = std::string(" (") + vn + ", gain 0.9375), n " + std::to_string(nt);
+                    Buf y(fold.size() * 4), ya(y0), yh(fold.size() * 2);
+                    y.fill(0xff);
+                    yh.fill(0xff);
+                    const hip::Dim3 g{cdiv(nt, 128), static_cast<unsigned>(nr / 128), 1};
+                    hip::launch(f, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), hxm.p(), hxsm.p(), y.p(), nc, nr, nt, 0, 0);
+                    hip::launch(f, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), hxm.p(), hxsm.p(), ya.p(), nc, nr, nt, 1, 0);
+                    hip::launch(f, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), hxm.p(), hxsm.p(), yh.p(), nc, nr, nt, 0, 1);
+                    c.sync();
+                    std::vector<std::uint32_t> want(fold.size(), 0xffffffffu);
+                    std::memcpy(want.data(), fold.data(), static_cast<std::size_t>(nt) * nr * 4);
+                    std::vector<float> wa(y0);
+                    for (std::size_t i = 0; i < static_cast<std::size_t>(nt) * nr; ++i) wa[i] = y0[i] + fold[i];
+                    std::vector<std::uint16_t> wh(fold.size(), 0xffff);
+                    for (std::size_t i = 0; i < static_cast<std::size_t>(nt) * nr; ++i) wh[i] = w4s_f2h(fold[i]);
+                    c.rep.add(cmpExact(std::string(kn) + " f32 == round 1 host fold BITWISE" + tag + " (rows past n untouched)", y.down<std::uint32_t>(fold.size()), want));
+                    c.rep.add(cmpExact(std::string(kn) + " f32 accumulate == y + round 1 host fold BITWISE" + tag, ya.down<float>(wa.size()), wa));
+                    c.rep.add(cmpExact(std::string(kn) + " f16 store == f16(round 1 host fold) BITWISE" + tag, yh.down<std::uint16_t>(wh.size()), wh));
+                }
+        }
+    }
+    // (2) against the current kernel w4q_gemm_m (=3) on the device, the 7 Swift trunk shapes
+    const int shapes[][2] = {{1024, 5120}, {6144, 5120}, {10240, 5120}, {12288, 5120}, {17408, 5120}, {5120, 6144}, {5120, 17408}};
+    for (const auto& s : shapes) {
+        const int nr = s[0], nc = s[1], ntmax = 2048;
+        HostMat hm = randomMat(c, QType::mxfp4, nr, nc);
+        for (std::size_t b = 0; b < hm.data.size(); b += 136)  // E8M0 in a model-like range (finite products)
+            for (int i = 0; i < 8; ++i) hm.data[b + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(112 + (b / 136 * 8 + static_cast<std::size_t>(i)) % 20);
+        std::vector<float> gv(static_cast<std::size_t>(nr));
+        for (int r = 0; r < nr; ++r) gv[static_cast<std::size_t>(r)] = 0.9f + 0.0001f * static_cast<float>(r % 997);
+        Buf dgain(gv), w(hm.data);
+        const std::vector<std::uint16_t> xh = toHalf(c.randn(static_cast<std::size_t>(ntmax) * nc));
+        const std::uint64_t nblk = xh.size() / 32;
+        Buf dx(xh), dxm(xh.size() / 2), dxsm(nblk * 4);
+        hip::launch(fxm, {static_cast<unsigned>(std::min<std::uint64_t>(cdiv(nblk, 256), 65535)), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), dxm.p(), dxsm.p(), nblk);
+        const std::vector<float> y0 = c.randn(static_cast<std::size_t>(ntmax) * nr);
+        for (const int nt : {2048, 2000}) {
+            const std::string tag = " " + std::to_string(nr) + " x " + std::to_string(nc) + ", n " + std::to_string(nt);
+            const hip::Dim3 g{cdiv(nt, 128), static_cast<unsigned>(nr / 128), 1};
+            Buf ym(y0.size() * 2), yp(y0.size() * 2), yam(y0), yap(y0);
+            ym.fill(0xff);
+            yp.fill(0xff);
+            hip::launch(fgm, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), ym.p(), nc, nr, nt, 0, 1);
+            hip::launch(fgp, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), yp.p(), nc, nr, nt, 0, 1);
+            hip::launch(fgm, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), yam.p(), nc, nr, nt, 1, 0);
+            hip::launch(fgp, g, {256, 1, 1}, 0, c.s, w.p(), hm.row_bytes, dgain.p(), dxm.p(), dxsm.p(), yap.p(), nc, nr, nt, 1, 0);
+            c.sync();
+            c.rep.add(cmpExact("w4q_gemm_mp == w4q_gemm_m BITWISE on the device, f16 store," + tag, yp.down<std::uint16_t>(y0.size()), ym.down<std::uint16_t>(y0.size())));
+            c.rep.add(cmpExact("w4q_gemm_mp == w4q_gemm_m BITWISE on the device, f32 accumulate," + tag, yap.down<std::uint32_t>(y0.size()),
+                               yam.down<std::uint32_t>(y0.size())));
+        }
+    }
+}
+
 void testW4s(Ctx& c) {
     testW4q(c);  // v0252-w4a4p: the product kernel rows first
     testW4qM(c);  // v0252-w4a4p round 2: the LUT form
+    testW4qM8(c);  // v0252-w4a4r3 round 3: the LUT form at 192 VGPRs
+    testW4qMp(c);  // v0252-w4a4lut: the LUT form with the remap in the compute phase
     const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
     const hip::Function fdq = c.fnOpt("w4s_dequant_f16_mxfp4"), fqx = c.fnOpt("w4s_quant_x16");
     // round 2: one dequant entry per weight grid (kW4sDqNames: w, w1, w1e, w1d, wb), all loaded into MatmulKernels::w4s_dq

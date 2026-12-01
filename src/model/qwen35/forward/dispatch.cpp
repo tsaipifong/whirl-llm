@@ -255,7 +255,9 @@ void Context::matmul(const Mat& w, DevPtr xin, DevPtr y, u32 n, bool accumulate)
             // round 2: WHIRL_W4A4=2 / 3 take the LUT form (no weight copy) where ops::w4a4LutTakes accepts it; else round 1
             if (ops::w4a4LutTakes(matShape(w), (sim & whirl::numerics::w4a4_iu4_lut) != 0, k))
                 w4qGemmLut(w, x16, y, n, acc, (sim & whirl::numerics::w4a4_iu4_xreuse) != 0,
-                           ops::w4a4WideTakes(matShape(w), (sim & whirl::numerics::w4a4_iu4_wide) != 0, k));
+                           ops::w4a4WideTakes(matShape(w), (sim & whirl::numerics::w4a4_iu4_wide) != 0, k),
+                           ops::w4a4Occ8Takes(matShape(w), (sim & whirl::numerics::w4a4_iu4_occ8) != 0, k),  // round 3 (=5)
+                           ops::w4a4RpipeTakes(matShape(w), (sim & whirl::numerics::w4a4_iu4_rpipe) != 0, k));  // v0252-w4a4lut (=6)
             else
                 w4qGemm(w, x16, y, n, acc);
             finish();
@@ -387,7 +389,7 @@ void Context::w4qGemm(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc) {
 // only the nrows f32 gains of w4sGainsOf (also kept by round 1). The input is packed in the MXFP4 nibble order (w4q_quant_xm);
 // with reuse (=3), inside one matmulGroup (q / k / v, gate / up, qkv / z: one input, unchanged between the calls) the packing
 // of the first matrix serves the others. Codes, scales and fold order are round 1's: the outputs are bitwise WHIRL_W4A4=1's.
-void Context::w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc, bool reuse, bool wide) {
+void Context::w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc, bool reuse, bool wide, bool occ8, bool rpipe) {
     const std::size_t g0 = w4s_gains.size();
     const DevPtr gains = w4sGainsOf(w, 0, 1);  // the reference arm's tensor gain (grid w, mode g): the bits round 1 folds in
     if (w4s_gains.size() != g0) {
@@ -415,9 +417,10 @@ void Context::w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc, b
     if (wide)
         hip::launch(k.w4q_gemm_m2, D((n + 255) / 256, w.nrows / 128), D(512), 0, stream, w.ptr, w.row_bytes, gains, xq, xs, y, I(w.ncols), I(w.nrows),
                     I(n), acc, I(out_h16 ? 1 : 0));
-    else
-        hip::launch(k.w4q_gemm_m, D((n + 127) / 128, w.nrows / 128), D(256), 0, stream, w.ptr, w.row_bytes, gains, xq, xs, y, I(w.ncols), I(w.nrows),
-                    I(n), acc, I(out_h16 ? 1 : 0));
+    else  // round 3 (=5): w4q_gemm_m8, the same tile and arguments at 192 VGPRs (the caller checked ops::w4a4Occ8Takes);
+          // v0252-w4a4lut (=6): w4q_gemm_mp, the same tile and arguments, remap in the compute phase (ops::w4a4RpipeTakes)
+        hip::launch(occ8 ? k.w4q_gemm_m8 : rpipe ? k.w4q_gemm_mp : k.w4q_gemm_m, D((n + 127) / 128, w.nrows / 128),
+                    D(256), 0, stream, w.ptr, w.row_bytes, gains, xq, xs, y, I(w.ncols), I(w.nrows), I(n), acc, I(out_h16 ? 1 : 0));
 }
 
 // one launch of an f16 GEMM plan over n rows (the body of gemmF16 before v0252-pp2k2, unchanged)
