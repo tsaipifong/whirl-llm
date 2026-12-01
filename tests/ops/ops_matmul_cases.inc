@@ -1020,6 +1020,19 @@ void testOpsW4a4LutTakes() {
     CHECK(!ops::w4a4WideTakes(gate, false, k));  // WHIRL_W4A4=2 / 3: w4q_gemm_m
     CHECK(!ops::w4a4WideTakes(unaligned, true, k));  // the LUT form refuses it: so does the wide tile
     CHECK(!ops::w4a4WideTakes(head, true, k));
-    k.w4q_gemm_m = nullptr;  // the wide tile rides on the LUT form
+    // round 3 (v0252-w4a4r3): ops::w4a4Occ8Takes - w4q_gemm_m8 (the LUT GEMM at 192 VGPRs, WHIRL_W4A4=5) only where the LUT
+    // form runs, the occ8 bit is set and the code object has w4q_gemm_m8; false: w4q_gemm_m (bitwise the same numbers).
+    // Fails to build before the change (no w4a4Occ8Takes / MatmulKernels::w4q_gemm_m8)
+    k.w4q_gemm_m = tag("w4q_gemm_m");
+    CHECK(k.w4q_gemm_m8 == nullptr || k.w4q_gemm_m8 == tag("w4q_gemm_m8"));
+    k.w4q_gemm_m8 = nullptr;
+    CHECK(!ops::w4a4Occ8Takes(gate, true, k));  // no w4q_gemm_m8
+    k.w4q_gemm_m8 = tag("w4q_gemm_m8");
+    CHECK(ops::w4a4Occ8Takes(gate, true, k));
+    CHECK(!ops::w4a4Occ8Takes(gate, false, k));  // WHIRL_W4A4=2 / 3 / 4: not this kernel
+    CHECK(!ops::w4a4Occ8Takes(unaligned, true, k));  // the LUT form refuses it: so does m8
+    CHECK(!ops::w4a4Occ8Takes(head, true, k));
+    k.w4q_gemm_m = nullptr;  // the wide tile and m8 ride on the LUT form
     CHECK(!ops::w4a4WideTakes(gate, true, k));
+    CHECK(!ops::w4a4Occ8Takes(gate, true, k));
 }

@@ -2078,7 +2078,7 @@ static void testW4a4Flag() {
     NCHECK(nu::parseW4a4Sim("wga") == std::optional<std::uint32_t>(nu::w4a4_sim_wga), "w4a4_sim_wga == parseW4a4Sim(wga)");
     NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(nu::w4a4_sim_wga | nu::w4a4_iu4), "parseW4a4(1) = wga | iu4");
     for (const char* v : {"0", ""}) NCHECK(nu::parseW4a4(v) == std::optional<std::uint32_t>(0u), "parseW4a4('{}') = 0", v);
-    for (const char* v : {"5", "on", "wga", " 1", "1 ", "true", "a", "12"}) NCHECK(!nu::parseW4a4(v), "parseW4a4('{}') = invalid", v);  // round 2: "2" / "3" / "4" are variants
+    for (const char* v : {"6", "on", "wga", " 1", "1 ", "true", "a", "12"}) NCHECK(!nu::parseW4a4(v), "parseW4a4('{}') = invalid", v);  // "2" to "5" are variants (rounds 2 / 3)
     const std::uint32_t want_on = nu::w4a4_sim_wga | nu::w4a4_iu4;
     std::size_t on_cells = 0;
     for (const char* mode : {"precise", "balance", "fast"})
@@ -2137,18 +2137,24 @@ static void testW4a4Variants() {
     };
     NCHECK(nu::w4a4_iu4_lut == 0x20000u && nu::w4a4_iu4_xreuse == 0x40000u && nu::w4a4_iu4_wide == 0x80000u,
            "w4a4_iu4_lut 0x20000, w4a4_iu4_xreuse 0x40000, w4a4_iu4_wide 0x80000");
+    // round 3 (v0252-w4a4r3): "5" = "3" + w4a4_iu4_occ8 (0x100000: w4q_gemm_m8, the LUT GEMM at 192 VGPRs); fails to build
+    // before the change (no w4a4_iu4_occ8)
+    NCHECK(nu::w4a4_iu4_occ8 == 0x100000u, "w4a4_iu4_occ8 0x100000");
     const std::uint32_t v1 = nu::w4a4_sim_wga | nu::w4a4_iu4, v2 = v1 | nu::w4a4_iu4_lut, v3 = v2 | nu::w4a4_iu4_xreuse, v4 = v3 | nu::w4a4_iu4_wide;
+    const std::uint32_t v5 = v3 | nu::w4a4_iu4_occ8;
     NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(v1), "parseW4a4(1) unchanged (round 1)");
     NCHECK(nu::parseW4a4("2") == std::optional<std::uint32_t>(v2), "parseW4a4(2) = wga | iu4 | lut");
     NCHECK(nu::parseW4a4("3") == std::optional<std::uint32_t>(v3), "parseW4a4(3) = wga | iu4 | lut | xreuse");
     NCHECK(nu::parseW4a4("4") == std::optional<std::uint32_t>(v4), "parseW4a4(4) = wga | iu4 | lut | xreuse | wide (round 2b)");
+    NCHECK(nu::parseW4a4("5") == std::optional<std::uint32_t>(v5), "parseW4a4(5) = wga | iu4 | lut | xreuse | occ8 (round 3)");
+    NCHECK(!nu::parseW4a4("6").has_value(), "parseW4a4(6) invalid");
     for (const CardFake& c : k_cards)
         for (const char* model : {"swift", "moe"})
             for (const char* mode : {"precise", "balance", "fast"}) {
                 const nu::Target t = target(c, model, false);
                 const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
                 const nu::Plan d = pl(t, mode, {}), p1 = pl(t, mode, {{"W4A4", "1"}});
-                for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}}) {
+                for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}, {"5", v5}}) {
                     const nu::Plan o = pl(t, mode, {{"W4A4", v}});
                     nu::Flags a = o.flags;
                     a.w4a4_sim = 0;

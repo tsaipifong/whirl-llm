@@ -409,6 +409,22 @@ void testW4qLutLaunch() {
             ISO_CHECK(l[1].grid.x == (2000 + 255) / 256 && l[1].grid.y == 6144 / 128 && l[1].block.x == 512);
         }
     }
+    // round 3 (v0252-w4a4r3, WHIRL_W4A4=5): occ8 = w4q_gemm_m8 (w4q_gemm_m's tile and arguments, 192 VGPRs) on w4q_gemm_m's
+    // grid (ceil(n / 128), rows / 128) x 256; fails to build before the change (no MatmulKernels::w4q_gemm_m8 / occ8 argument)
+    c->k.w4q_gemm_m8 = fn(0xA4);
+    fake::recordLaunches(true);
+    fake::recordArgWord(fn(0xA4), 2);
+    c->w4qGemmLut(w, x16in, y, 2000, 1, false, false, true);
+    {
+        const auto l = fake::recordedLaunches();
+        const auto c8 = fake::recordedLaunchCtx();
+        fake::recordLaunches(false);
+        ISO_CHECK(l.size() == 2 && c8.size() == 2);
+        if (l.size() == 2 && c8.size() == 2) {
+            ISO_CHECK(l[0].f == fn(0xA1) && l[1].f == fn(0xA4) && c8[1].word == gains);
+            ISO_CHECK(l[1].grid.x == (2000 + 127) / 128 && l[1].grid.y == 6144 / 128 && l[1].block.x == 256);
+        }
+    }
     c->w4q_grp = false;
     fake::recordAllocs(false);
 }
