@@ -22,7 +22,7 @@
 //         kt::siluRealGu (rt_code2k / 8k / 32k last full forward, layer 20), B bitwise == A first, then ABBA pairs
 //   lsplit in-object A/B of the decode / verify attention split count: attn_ws4r* + attn_combine over today's 64 splits vs the
 //         machine-fill grid (v0252-l2split; Swift q8 / f16, Ornith f16; L x rows x blocks; tolerance check, not bitwise)
-//   ggemv gemvq_nt<N>r2_mxfp4 vs gemvk_nt<N>v1..9_mxfp4 (gfx1151 verify GEMV, N = every gemvk width 2..8 of
+//   ggemv gemvq_nt<N>r2_mxfp4 vs gemvk_nt<N>v1..10_mxfp4 (gfx1151 verify GEMV, N = every gemvk width 2..8 of
 //         kt::ggemvBenchNts(), --bench-nt a subset; feat026-ggemv, v0251-a6bench)
 //   argmax in-object A/B (gfx1201): argmax_rows_to / argmax_rank_rows_to vs the multi-block twins *_mb, 248320 logits x
 //         1 / 2 / 3 / 4 / 8 verify rows, hot and cold input; B bitwise == A first and after the timing (v0252-f1arg)
@@ -518,7 +518,7 @@ void benchGemv(Env& e) {
 
 // ---------------------------------------------------------------- ggemv (feat026-ggemv)
 // The balance verify GEMV on the 8060S: the production gemvq_nt<N>r2_mxfp4 (16 rows per block, 8 K-waves) and the
-// gfx1151 gemvk variants v1..v9 (gemv_gk.hip), N = every width WHIRL_GEMV_K can select (kt::ggemvBenchNts() = 2..
+// gfx1151 gemvk variants v1..v10 (gemv_gk.hip; v10 = v7 with the LDS activation panel, v0252-gemvlds), N = every width WHIRL_GEMV_K can select (kt::ggemvBenchNts() = 2..
 // kernels::kGemvkMaxNt; v0251-a6bench: the A6 first round timed 2 / 4 only, Swift's MTP verify runs 2..9 rows with the
 // 8060S auto drafts 1..8 and Ornith's n-gram verifies 4..16), on the Swift and Ornith dense MXFP4 shapes. Output
 // check: the production kernel vs the CPU (tolerance), each gemvk variant BITWISE vs the production kernel's output (the checkGemvBitwise contract). bytes = weight bytes + N x ncols int8 activations.

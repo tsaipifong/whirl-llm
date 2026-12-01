@@ -1583,7 +1583,12 @@ void testGemvkDefault() {
     // also turns widths 5 / 6 off)
     q::GemvR old56{};
     old56[5] = old56[6] = 7;
-    const C cs[] = {{"off", {}}, {"0", {}}, {"5:2,6:8", o58}, {"5", a5}, {"", swift}, {"9:2,1:3", {}}, {"5:10", {}}, {"5:7,6:7", old56}, {"4:0", {}}};
+    // v0252-gemvlds: v10 (LDS activation panel) is a variant now; 11 (= kNGemvk) is the first id past the table
+    static_assert(whirl::kernels::kNGemvk == 11, "gemvk ids 1..10: update the out-of-range case below");
+    q::GemvR lds456{};
+    lds456[4] = lds456[5] = lds456[6] = 10;
+    const C cs[] = {{"off", {}}, {"0", {}}, {"5:2,6:8", o58}, {"5", a5}, {"", swift}, {"9:2,1:3", {}}, {"5:11", {}}, {"5:7,6:7", old56}, {"4:0", {}},
+                    {"4:10,5:10,6:10", lds456}};
     for (const C& c : cs) {
         setDefault();
         q::parseGemvK(m, c.v);
@@ -1633,6 +1638,16 @@ void testGemvkDefault() {
         route = route && (on == (n >= 4 && n <= 6));
     }
     check(route, "gemvk: the dense default routes exactly 4 / 5 / 6 tokens to ggemvk_nt<n>v7 (Model tables)");
+    {  // v0252-gemvlds: the screen's B arm WHIRL_GEMV_K=4:10,5:10,6:10 routes those widths to the v10 twins, 16 rows
+        q::parseGemvK(m, "4:10,5:10,6:10");
+        bool r10 = true;
+        for (std::uint32_t n = 2; n <= 16; ++n) {
+            const whirl::ops::GemvPlan p = whirl::ops::chooseGemvTile(s3, 3, n, m.k, tn);
+            const bool on = n <= static_cast<std::uint32_t>(kn::kGemvkMaxNt) && p.f == &fake[n][10][1];
+            r10 = r10 && (on == (n >= 4 && n <= 6)) && (!on || p.rows_per_block == 16);
+        }
+        check(r10, "gemvk: WHIRL_GEMV_K=4:10,5:10,6:10 routes exactly 4 / 5 / 6 tokens to ggemvk_nt<n>v10, 16 rows per block");
+    }
 }
 
 // v0251-a6bench (feat026-ggemv a1f3e35 / a4b700c, ported): the ggemv bench times every width WHIRL_GEMV_K can select

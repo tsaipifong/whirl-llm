@@ -202,7 +202,7 @@ struct BenchOpts {
     int moe_layers = 2;                  // --moe-layers: real expert layers rotated (with 64 routing sets)
     bool no_anchor = false;              // --no-anchor
     std::vector<int> ggemv_nt;           // --bench-nt: subset of kt::ggemvBenchNts() (kt_ggemv_widths.h); empty = all
-    std::vector<int> ggemv_v;            // --bench-v: gemvk variants 1..9 timed next to production (v0251-a6port); empty = all
+    std::vector<int> ggemv_v;            // --bench-v: gemvk variants 1..10 timed next to production (v0251-a6port); empty = all
     std::string state = "burst";         // declared power state (DESIGN (d))
     // family fdq (v0251-a3port): rows per cell (--fdq-n, default 1024,1280,2048,4096) and gemmfq slots (--fdq-v,
     // default c2,t2 = kernels::kGemmFqNames); A = the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair, B = the slot

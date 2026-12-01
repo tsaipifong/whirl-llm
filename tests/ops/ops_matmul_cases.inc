@@ -193,6 +193,13 @@ void testGemvK() {
     gk[4] = 7;
     p = ops::chooseGemvTile(s3, 3, 4, k, tn);
     CHECK(nameOf(p.f) == "ggemvk_nt4v7" && p.rows_per_block == 16 && p.grid[0].x == 384 + 64 + 64);
+    // v0252-gemvlds: v10 (v7 + LDS activation panel) keeps v7's 16 rows per block, twin for a group, plain for one
+    gk[4] = 10;
+    p = ops::chooseGemvTile(s3, 3, 4, k, tn);
+    CHECK(nameOf(p.f) == "ggemvk_nt4v10" && p.grouped && p.rows_per_block == 16 && p.grid[0].x == 384 + 64 + 64);
+    p = ops::chooseGemvTile(s3, 1, 4, k, tn);
+    CHECK(nameOf(p.f) == "gemvk_nt4v10" && !p.grouped && p.grid[0].x == 384);
+    gk[4] = 7;
     // other types, other n and n > 8 (no entry) keep the old path
     const ops::MatShape a = mat(GgmlType::q4_k, 6144, 5120);
     p = ops::chooseGemvTile(&a, 1, 4, k, tn);

@@ -8,9 +8,13 @@
 //   3. the e8m0 header extraction (one 8-byte load, ee of unit q = bits [16 q, 16 q + 16)) == the u16 load at
 //      blk + 2 q of wunit_half, for random headers;
 //   4. the token-slot rule: C row m of the WMMA depends only on A row m (emulated 16x16x16 int dot), so lanes of
-//      slots >= NT may load any token's x.
+//      slots >= NT may load any token's x;
+//   5. v0252-gemvlds: the v10 LDS activation panel (double-buffered rounds of 8 superblocks, cooperative fill) hands every
+//      active wave the same x bytes v7 loads from global (nsb as in 1., 2..8 tokens), a wrong-buffer mutant is caught,
+//      and the token pitch keeps one ds_read_b128 free of bank-group collisions.
 // Exit code 0 = all pass. SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -197,6 +201,62 @@ Problem make(std::mt19937& rng, int nsb, int nt) {
     return p;
 }
 
+// 5. v0252-gemvlds: the LDS activation panel of gemvk v10 (gemv_gk.hip gemvk_lds_impl), emulated with the kernel's
+// index expressions: 256 threads fill a round (8 superblocks = 2048 B per token) of chunk c = tid + 256 i (token c >> 7,
+// byte (c & 127) * 16; c clamped to NT * 128 - 1, the source to ncols - 16) into buffer (r & 1) at t * kGkLdsPitch + off;
+// prologue = round 0, round r stores round r + 1 into buffer ((r + 1) & 1) after the reads of round r, one barrier per
+// round. Wave kw (active while kw + 8 r < nsb) reads token slot tn = (n < NT ? n : 0) at tn * pitch + kw * 256 + 64 q + 16 c
+// of buffer (r & 1). Every byte an active wave reads must be the global xq byte v7 reads (xt + sb * 256 + 64 q + 16 c of
+// token tn); a slot never written reads the sentinel, a tail slot holds clamped bytes: both fail. wrong_buf = the mutant that
+// stores the next round into the buffer being read (must fail when nsb > 8).
+constexpr int kGkLdsPitch = 2048 + 16;  // gemv_gk.hip GK_LDS_PITCH
+long long ldsPanelMismatches(const Problem& p, bool wrong_buf) {
+    const int NT = p.nt, nsb = p.nsb, ncols = p.ncols;
+    const int R = (nsb + 7) / 8, NCH = (NT * 128 + 255) / 256;
+    std::vector<int> buf[2];
+    for (auto& b : buf) b.assign(static_cast<std::size_t>(NT) * kGkLdsPitch, -1000);  // -1000: never a written int8
+    auto fill = [&](int r, int dst) {
+        for (int tid = 0; tid < 256; ++tid)
+            for (int i = 0; i < NCH; ++i) {
+                const int c = std::min(tid + 256 * i, NT * 128 - 1), t = c >> 7, off = (c & 127) * 16;
+                const int src = std::min(r * 2048 + off, ncols - 16);  // tail chunks: clamped address, unread slot
+                for (int j = 0; j < 16; ++j)
+                    buf[dst][static_cast<std::size_t>(t) * kGkLdsPitch + off + j] = p.xq[static_cast<std::size_t>(t) * ncols + src + j];
+            }
+    };
+    long long bad = 0;
+    fill(0, 0);
+    for (int r = 0; r < R; ++r) {
+        for (int kw = 0; kw < 8; ++kw) {
+            const int sb = kw + 8 * r;
+            if (sb >= nsb) continue;
+            for (int n = 0; n < 16; ++n) {
+                const int tn = n < NT ? n : 0;
+                for (int q = 0; q < 4; ++q)
+                    for (int c = 0; c < 4; ++c)
+                        for (int j = 0; j < 16; ++j) {
+                            const int got = buf[r & 1][static_cast<std::size_t>(tn) * kGkLdsPitch + kw * 256 + 64 * q + 16 * c + j];
+                            const int want = p.xq[static_cast<std::size_t>(tn) * ncols + sb * 256 + 64 * q + 16 * c + j];
+                            bad += got != want;
+                        }
+            }
+        }
+        if (r + 1 < R) fill(r + 1, wrong_buf ? (r & 1) : ((r + 1) & 1));
+    }
+    return bad;
+}
+// bank groups of one ds_read_b128 over the NT token rows: 64 banks x 4 B = 256 B = 16 groups of 16 B; the pitch pad
+// must put every token row of one read in its own group (lanes of one token broadcast)
+bool ldsPitchConflictFree(int NT) {
+    std::vector<bool> used(16, false);
+    for (int t = 0; t < NT; ++t) {
+        const int g = (t * kGkLdsPitch / 16) % 16;
+        if (used[static_cast<std::size_t>(g)]) return false;
+        used[static_cast<std::size_t>(g)] = true;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -275,12 +335,32 @@ int main() {
         for (int m = 0; m < NT; ++m)
             for (int n = 0; n < 16; ++n) bad_rows += C0[m][n] != C1[m][n];
     }
+    // 5. v0252-gemvlds: the LDS panel of v10 delivers v7's bytes (every nsb above, 2..8 tokens), the wrong-buffer mutant
+    // is caught whenever there is a second round, and the pitch keeps the token rows of one read in distinct bank groups
+    long long lds_checks = 0, lds_bad = 0, lds_mut_runs = 0, lds_mut_killed = 0, lds_pitch_bad = 0;
+    for (int nsb : nsbs)
+        for (int nt = 2; nt <= 8; ++nt) {
+            const Problem p = make(rng, nsb, nt);
+            ++lds_checks;
+            const long long b = ldsPanelMismatches(p, false);
+            if (b != 0 && lds_bad < 5) std::printf("  LDS PANEL MISMATCH nsb=%d nt=%d: %lld bytes\n", nsb, nt, b);
+            lds_bad += b != 0;
+            if (nsb > 8) {
+                ++lds_mut_runs;
+                lds_mut_killed += ldsPanelMismatches(p, true) != 0;
+            }
+        }
+    for (int nt = 2; nt <= 8; ++nt) lds_pitch_bad += !ldsPitchConflictFree(nt);
+    std::printf("gemvk v10 LDS panel: %lld (nsb, nt) runs, %lld deliver other bytes than v7 reads; wrong-buffer mutant killed in "
+                "%lld of %lld runs; pitch bank-group collisions for nt 2..8: %lld\n",
+                lds_checks, lds_bad, lds_mut_killed, lds_mut_runs, lds_pitch_bad);
     std::printf("gemvk order: %lld (nsb, token, KW, PF) checks, %lld gemvk != gemv1s, %lld gemvw != gemv1s, %lld outside tolerance\n",
                 checks, bad_k, bad_w, bad_tol);
     std::printf("e8m0 header extraction: %lld mismatches; WMMA token-slot rule: %lld mismatches\n", bad_hdr, bad_rows);
     std::printf("discriminating power: a sequential order differs from gemv1s in %lld of %lld results (must be > 0)\n", seq_diff,
                 seq_checks);
-    const bool ok = bad_k == 0 && bad_w == 0 && bad_tol == 0 && bad_hdr == 0 && bad_rows == 0 && checks > 0 && seq_diff > 0;
+    const bool ok = bad_k == 0 && bad_w == 0 && bad_tol == 0 && bad_hdr == 0 && bad_rows == 0 && checks > 0 && seq_diff > 0 &&
+                    lds_checks > 0 && lds_bad == 0 && lds_mut_runs > 0 && lds_mut_killed == lds_mut_runs && lds_pitch_bad == 0;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

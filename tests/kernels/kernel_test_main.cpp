@@ -58,7 +58,7 @@ int usage() {
         "          fdq: in-object A/B (ABBA) of the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair vs gemmfq_<v>_mxfp4\n"
         "          [--fdq-n ROWS,...] (default 1024,1280,2048,4096) [--fdq-v c2,t2] (gfx1151 code object)\n"
         "          [--bench-nt 5,6]: ggemv widths, a subset of the gemvk table (--list-bench-nt prints it and exits 0)\n"
-        "          [--bench-v 7]: ggemv: only these gemvk variants (1..9) next to the production kernel\n"
+        "          [--bench-v 7,10]: ggemv: only these gemvk variants (1..10) next to the production kernel\n"
         "  --device  index, gfx arch, name substring, r9700 or 8060s (default: WHIRL_DEVICE, else the\n"
         "            first R9700, else the first GPU this build has kernels for)\n"
         "  models default to WHIRL_TEST_Q4 (else WHIRL_TEST_GGUF) / WHIRL_TEST_MX / WHIRL_TEST_MOE /\n"
@@ -136,7 +136,8 @@ int main(int argc, char** argv) {
                     std::size_t e1 = lv.find(',', p0);
                     if (e1 == std::string::npos) e1 = lv.size();
                     const int v = std::stoi(lv.substr(p0, e1 - p0));  // throws on a non-number: usage below
-                    if (v < 1 || v > 9) throw std::invalid_argument("--bench-v: variants are 1..9");
+                    if (v < 1 || v >= whirl::kernels::kNGemvk)  // v0252-gemvlds: v10 = the LDS activation panel
+                        throw std::invalid_argument("--bench-v: variants are 1.." + std::to_string(whirl::kernels::kNGemvk - 1));
                     bo.ggemv_v.push_back(v);
                     p0 = e1 + 1;
                 }
