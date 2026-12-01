@@ -282,6 +282,9 @@ struct Target {
     bool attn_i4qk_profile = false;
     // v0252-8sattn3 (PLAN V1-148): device::Profile::attn_i4_qlds_pf (opt-in on both rows): the int4 Q-in-LDS + prefetch form
     bool attn_i4pf_profile = false;
+    // v0252-w4a4def (PLAN V1-144): device::Profile::w4a4_dense_fast - the WHIRL_W4A4 digit a fast dense MXFP4 plan takes when
+    // WHIRL_W4A4 is unset (0 = off; the gfx1151 row 3)
+    std::uint32_t w4a4_dense_fast_profile = 0;
     // v0252-attnlat (PLAN V1-148): device::Profile::attn_pfx_f16r (opt-in, off on both rows): the one-clause f16 prefill attention
     bool attn_pfx_profile = false;
     // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (on in the gfx1151 row, round 5): attn_sxn<NP> for attn_sx<NP>

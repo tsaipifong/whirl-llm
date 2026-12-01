@@ -901,6 +901,7 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.attn_sxn_profile = prof.attn_sx_nosel;  // v0252-attnsx: attn_sxn<NP> for attn_sx<NP> (flag attn_sxn; the 8060S default since round 5)
     t.attn_pfx_profile = prof.attn_pfx_f16r;  // v0252-attnlat: the one-clause f16 prefill attention (flag attn_pfx, opt-in)
     t.attn_i4pf_profile = prof.attn_i4_qlds_pf;  // v0252-8sattn3: its Q-in-LDS + prefetch form (flag attn_i4pf, opt-in)
+    t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
     t.moep_comb_fast_skip_profile = prof.moep_comb_fast_skip;  // v0252-8smoe (A): the fast moeskip MoE prefill combine
     t.moep_guw_profile = prof.moep_guw;  // v0252-8smoe (B): the routing-aware wide moep gate + up tile (flag moep_guw)
     t.moep_dhs_profile = prof.moep_dhs;  // v0252-8smoe2 (C): coalesced f16 down epilogue (flag moep_dhs)
@@ -1017,6 +1018,10 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log) {
         log += "  w4a4 iu4: WHIRL_W4A4=4 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 256-token tile (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
     else if ((f.w4a4_sim & nu::w4a4_iu4) != 0)
         log += "  w4a4 iu4: WHIRL_W4A4=3 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    // v0252-w4a4def: the line above is printed in the default case too (the screen specs match it); this one says the device
+    // default took it (WHIRL_W4A4 not set)
+    if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && !env.w4a4)
+        log += "  w4a4 iu4 default: WHIRL_W4A4 not set, fast-mode default of this GPU for dense MXFP4 models (device::Profile::w4a4_dense_fast; WHIRL_W4A4=0 turns it off)\n";
     if (!m.load_note.empty()) log += "  " + m.load_note;
 
     // PATH-256 (v0.2.5.1 PLAN V1-22, pathlen256.DISCOVERY.md v3.1 2b-1): the tune5 file (at most 61 characters, keyed by
