@@ -190,6 +190,9 @@ bool w4a4WideTakes(const MatShape& w, bool wide, const kernels::MatmulKernels& k
 // round 3 (v0252-w4a4r3): whether the LUT GEMM runs matrix w as w4q_gemm_m8 (192 VGPRs; WHIRL_W4A4=5 -> occ8):
 // w4a4LutTakes(w, true, k) and w4q_gemm_m8 present. false: w4q_gemm_m (bitwise the same numbers)
 bool w4a4Occ8Takes(const MatShape& w, bool occ8, const kernels::MatmulKernels& k);
+// v0252-w4a4lut: whether the LUT GEMM runs matrix w as w4q_gemm_mp (the level remap in the compute phase; WHIRL_W4A4=6 ->
+// rpipe): w4a4LutTakes(w, true, k) and w4q_gemm_mp present. false: w4q_gemm_m (bitwise the same numbers)
+bool w4a4RpipeTakes(const MatShape& w, bool rpipe, const kernels::MatmulKernels& k);
 // the tuned choice code for n rows: [0, G) fused gemm_c on the quantized bytes, [G, 2G) dequant + f16 gemm_c,
 // [2G, 2G + S) gemms slot (G = kGemmCfgs.size(), S = kGemmsCfgs.size())
 std::uint32_t precChoice(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);

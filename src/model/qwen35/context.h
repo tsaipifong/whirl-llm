@@ -567,8 +567,10 @@ protected:
     std::uint64_t w4q_xm_count = 0;
     bool w4q_grp = false;
     std::uint32_t w4q_lut_n = 0;
-    // wide: w4q_gemm_m2 (round 2b); occ8: w4q_gemm_m8 (round 3, v0252-w4a4r3: the 192-VGPR kernel; ignored when wide)
-    void w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc, bool reuse, bool wide, bool occ8 = false);
+    // wide: w4q_gemm_m2 (round 2b); occ8: w4q_gemm_m8 (round 3, v0252-w4a4r3: the 192-VGPR kernel; ignored when wide);
+    // rpipe: w4q_gemm_mp (v0252-w4a4lut: the level remap in the compute phase; ignored when wide or occ8)
+    void w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc, bool reuse, bool wide, bool occ8 = false,
+                    bool rpipe = false);
     void gemmPlanLaunch(const ops::GemmPlan& p, const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
     bool gdnIn2(const GdnW& g, std::uint32_t n) const;
     // x16b: f16 sub-buffer of x16 past the fp8 rows (tiled fp8 pads to 16 rows), 256-aligned

@@ -349,6 +349,7 @@ std::optional<std::uint32_t> parseW4a4(std::string_view s) {
     if (s == "3") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse;  // round 2: + activation reuse per group
     if (s == "4") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_wide;  // round 2b: + 256-token tile
     if (s == "5") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_occ8;  // round 3: + 192-VGPR kernel
+    if (s == "6") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_rpipe;  // w4a4lut: + remap in the compute phase
     return std::nullopt;
 }
 

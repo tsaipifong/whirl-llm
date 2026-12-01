@@ -305,6 +305,11 @@ bool w4a4Occ8Takes(const MatShape& w, bool occ8, const kernels::MatmulKernels& k
     return occ8 && w4a4LutTakes(w, true, k) && k.w4q_gemm_m8 != nullptr;
 }
 
+// v0252-w4a4lut (ops/matmul.h)
+bool w4a4RpipeTakes(const MatShape& w, bool rpipe, const kernels::MatmulKernels& k) {
+    return rpipe && w4a4LutTakes(w, true, k) && k.w4q_gemm_mp != nullptr;
+}
+
 // v0252-w4a4k2 round 3 (matmul.h): the least-squares gains of the W4A4 fake-quant weight grids
 void w4sGains(const double* num, const double* den, std::uint32_t nrows, int mode, float* out) {
     auto gain = [](double n, double d) {

@@ -1014,6 +1014,9 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log) {
         log += "  w4a4 iu4: WHIRL_W4A4=2 runs the product W4A4 iu4 prefill GEMM, LUT form (reference arm WHIRL_W4A4_SIM=wga; MXFP4 weights read in the loop, no weight copy)\n";
     else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_occ8) != 0)
         log += "  w4a4 iu4: WHIRL_W4A4=5 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 192-VGPR kernel (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_rpipe) != 0)  // v0252-w4a4lut
+        log += "  w4a4 iu4: WHIRL_W4A4=6 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, "
+               "remap in the compute phase (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
     else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_wide) != 0)
         log += "  w4a4 iu4: WHIRL_W4A4=4 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 256-token tile (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
     else if ((f.w4a4_sim & nu::w4a4_iu4) != 0)
