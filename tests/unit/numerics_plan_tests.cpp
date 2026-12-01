@@ -2080,7 +2080,7 @@ static void testW4a4Flag() {
     NCHECK(nu::parseW4a4Sim("wga") == std::optional<std::uint32_t>(nu::w4a4_sim_wga), "w4a4_sim_wga == parseW4a4Sim(wga)");
     NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(nu::w4a4_sim_wga | nu::w4a4_iu4), "parseW4a4(1) = wga | iu4");
     for (const char* v : {"0", ""}) NCHECK(nu::parseW4a4(v) == std::optional<std::uint32_t>(0u), "parseW4a4('{}') = 0", v);
-    for (const char* v : {"6", "on", "wga", " 1", "1 ", "true", "a", "12"}) NCHECK(!nu::parseW4a4(v), "parseW4a4('{}') = invalid", v);  // "2" to "5" are variants (rounds 2 / 3)
+    for (const char* v : {"7", "on", "wga", " 1", "1 ", "true", "a", "12"}) NCHECK(!nu::parseW4a4(v), "parseW4a4('{}') = invalid", v);  // "2" to "6" are variants (rounds 2 / 3, w4a4lut)
     const std::uint32_t want_on = nu::w4a4_sim_wga | nu::w4a4_iu4;
     std::size_t on_cells = 0;
     for (const char* mode : {"precise", "balance", "fast"})
@@ -2145,12 +2145,17 @@ static void testW4a4Variants() {
     NCHECK(nu::w4a4_iu4_occ8 == 0x100000u, "w4a4_iu4_occ8 0x100000");
     const std::uint32_t v1 = nu::w4a4_sim_wga | nu::w4a4_iu4, v2 = v1 | nu::w4a4_iu4_lut, v3 = v2 | nu::w4a4_iu4_xreuse, v4 = v3 | nu::w4a4_iu4_wide;
     const std::uint32_t v5 = v3 | nu::w4a4_iu4_occ8;
+    // v0252-w4a4lut: "6" = "3" + w4a4_iu4_rpipe (0x200000: w4q_gemm_mp, the level remap in the compute phase); fails to build
+    // before the change (no w4a4_iu4_rpipe)
+    NCHECK(nu::w4a4_iu4_rpipe == 0x200000u, "w4a4_iu4_rpipe 0x200000");
+    const std::uint32_t v6 = v3 | nu::w4a4_iu4_rpipe;
     NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(v1), "parseW4a4(1) unchanged (round 1)");
     NCHECK(nu::parseW4a4("2") == std::optional<std::uint32_t>(v2), "parseW4a4(2) = wga | iu4 | lut");
     NCHECK(nu::parseW4a4("3") == std::optional<std::uint32_t>(v3), "parseW4a4(3) = wga | iu4 | lut | xreuse");
     NCHECK(nu::parseW4a4("4") == std::optional<std::uint32_t>(v4), "parseW4a4(4) = wga | iu4 | lut | xreuse | wide (round 2b)");
     NCHECK(nu::parseW4a4("5") == std::optional<std::uint32_t>(v5), "parseW4a4(5) = wga | iu4 | lut | xreuse | occ8 (round 3)");
-    NCHECK(!nu::parseW4a4("6").has_value(), "parseW4a4(6) invalid");
+    NCHECK(nu::parseW4a4("6") == std::optional<std::uint32_t>(v6), "parseW4a4(6) = wga | iu4 | lut | xreuse | rpipe (w4a4lut)");
+    NCHECK(!nu::parseW4a4("7").has_value(), "parseW4a4(7) invalid");
     for (const CardFake& c : k_cards)
         for (const char* model : {"swift", "moe"})
             for (const char* mode : {"precise", "balance", "fast"}) {
@@ -2158,7 +2163,7 @@ static void testW4a4Variants() {
                 t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
                 const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
                 const nu::Plan d = pl(t, mode, {}), p1 = pl(t, mode, {{"W4A4", "1"}});
-                for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}, {"5", v5}}) {
+                for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}, {"5", v5}, {"6", v6}}) {
                     const nu::Plan o = pl(t, mode, {{"W4A4", v}});
                     nu::Flags a = o.flags;
                     a.w4a4_sim = 0;
@@ -2223,7 +2228,7 @@ static void testW4a4Default() {
                            c.name, model, mode, v);
                 }
                 // explicit values: exactly as on the row-off plan (as before the default)
-                for (const char* v : {"1", "2", "3", "4", "5", "on"}) {
+                for (const char* v : {"1", "2", "3", "4", "5", "6", "on"}) {
                     const nu::Plan o = pl(t, mode, {{"W4A4", v}}), o0 = pl(t0, mode, {{"W4A4", v}});
                     NCHECK(o.flags == o0.flags && o.bitsKey() == o0.bitsKey() && o.ignored == o0.ignored, "w4a4 default {} {} {}: explicit '{}' as before",
                            c.name, model, mode, v);

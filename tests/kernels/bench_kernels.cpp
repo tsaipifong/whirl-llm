@@ -2911,6 +2911,8 @@ void benchW4a4p(Env& e) {
 // Env: WHIRL_KT_W4Q_SHAPES (gate, down, q, k, o, r6144, r10240; default gate,down), WHIRL_KT_W4Q_N (tokens, default 2048).
 // round 3 (v0252-w4a4r3): one more cell per shape, A = w4q_gemm_m (WHIRL_W4A4=3) vs B = w4q_gemm_m8 (192 VGPRs, WHIRL_W4A4=5),
 // both on the MXFP4 bytes, bitwise check first (cell suffix .m8).
+// v0252-w4a4lut: three more cells per shape against A = w4q_gemm_m: .mp (w4q_gemm_mp, WHIRL_W4A4=6, bitwise first), .mpipe and
+// .mnolut (the kt-bench-only probes w4q_kt_probe_m_pipe (bitwise first) / _m_nolut (wrong numbers by design, timing only)).
 void benchW4q(Env& e) {
     Ctx& c = e.c;
     c.rep.family = "w4q";
@@ -3050,6 +3052,67 @@ void benchW4q(Env& e) {
             };
             k8.geo = true;
             runCell(e, k8);
+        }
+        // v0252-w4a4lut: A = w4q_gemm_m (=3) vs B = w4q_gemm_mp (=6, the remap in the compute phase; bitwise first) and the two
+        // kt-bench-only probes: w4q_kt_probe_m_pipe (the remap as a fenced lump at the end of the compute phase; bitwise first)
+        // and w4q_kt_probe_m_nolut (no remap: WRONG numbers by design, timed after a "B ran" check, never a bits claim).
+        // Cell suffixes .mp / .mpipe / .mnolut. With the base cell (copy vs m) and .m8 one object times all six kernels.
+        struct Bv {
+            const char *kernel, *suffix, *tag;
+            bool bits;
+        };
+        const Bv bvs[] = {{"w4q_gemm_mp", ".mp", "mxfp4_lut_remap_compute", true},
+                          {"w4q_kt_probe_m_pipe", ".mpipe", "probe_remap_tail_lump", true},
+                          {"w4q_kt_probe_m_nolut", ".mnolut", "probe_no_remap_wrong_numbers", false}};
+        for (const Bv& bv : bvs) {
+            const hip::Function fbv = c.fnOpt(bv.kernel);
+            if (!fbv) continue;
+            Cell kv;
+            kv.ci = e.info("w4q", "w4q_gemm_m", cell + bv.suffix, std::to_string(nr) + "x" + std::to_string(nc) + "_n" + std::to_string(n));
+            kv.ci.settings = e.settings(w->bytes(), 1) + ";a=mxfp4_lut;b=" + bv.tag + ";gain=0.9375;out=f16";
+            kv.ci.bytes = static_cast<double>(w->bytes()) + static_cast<double>(xqm->bytes() + xsm->bytes()) + static_cast<double>(ya->bytes());
+            kv.kernel = "w4q_gemm_m";
+            kv.fa = fgb;
+            kv.call = [&c, w, rb, gain, xqm, xsm, ya, grid, nc, nr, n](hip::Function f, std::uint64_t) {
+                hip::launch(f, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), ya->p(), nc, nr, n, 0, 1);
+            };
+            kv.run = [&c, &kv, ya, n, nr](hip::Function f) {
+                kv.call(f, 0);
+                c.sync();
+                const auto h = ya->down<std::uint16_t>(static_cast<std::size_t>(n) * nr);
+                std::vector<float> o;
+                for (std::size_t i = 0; i < h.size(); i += 997) o.push_back(static_cast<float>(h[i]));
+                return o;
+            };
+            kv.verify = [](const std::vector<float>& got) {
+                Result r;  // A's values are pinned by kt w4s (w4q_gemm_m == host fold BITWISE); here: the run produced output
+                r.kind = Kind::invariant;
+                r.n = got.size();
+                r.mismatches = got.empty() ? 1 : 0;
+                r.pass = !got.empty();
+                r.name = "A w4q_gemm_m ran (values pinned by kt --only w4s)";
+                return r;
+            };
+            kv.kernel_b = bv.kernel;
+            kv.call_b = [&c, fbv, w, rb, gain, xqm, xsm, yb, grid, nc, nr, n](std::uint64_t) {
+                hip::launch(fbv, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), yb->p(), nc, nr, n, 0, 1);
+            };
+            if (!bv.bits) kv.b_rule = "timing probe (wrong numbers by design) and B wrote every output of";
+            kv.bitwise_b = [&c, &kv, ya, yb, n, nr, bits = bv.bits]() -> std::pair<std::size_t, std::size_t> {
+                ya->fill(0x5a);
+                yb->fill(bits ? 0xa5 : 0xff);  // probe nolut: 0xffff = f16 NaN, which finite int4 x finite scale never gives
+                kv.call(kv.fa, 0);
+                kv.call_b(0);
+                c.sync();
+                const std::size_t cnt = static_cast<std::size_t>(n) * nr;
+                const auto a = ya->down<std::uint16_t>(cnt), b = yb->down<std::uint16_t>(cnt);
+                std::size_t bad = 0;
+                // probe nolut: a value still 0xffff = an output B never wrote (the tile / grid is wrong, not the numbers)
+                for (std::size_t i = 0; i < cnt; ++i) bad += bits ? a[i] != b[i] : b[i] == 0xffff;
+                return {cnt, bad};
+            };
+            kv.geo = true;
+            runCell(e, kv);
         }
         // round 2b: B = w4q_gemm_m2 (512 threads x 256 tokens, WHIRL_W4A4=4) against the same A
         const hip::Function fg2 = c.fnOpt("w4q_gemm_m2");

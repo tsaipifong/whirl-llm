@@ -425,6 +425,38 @@ void testW4qLutLaunch() {
             ISO_CHECK(l[1].grid.x == (2000 + 127) / 128 && l[1].grid.y == 6144 / 128 && l[1].block.x == 256);
         }
     }
+    // v0252-w4a4lut (WHIRL_W4A4=6): rpipe = w4q_gemm_mp (w4q_gemm_m's tile and arguments, the level remap in the compute phase)
+    // on w4q_gemm_m's grid (ceil(n / 128), rows / 128) x 256; occ8 wins when both are set (the parse never sets both); fails to
+    // build before the change (no MatmulKernels::w4q_gemm_mp / rpipe argument)
+    c->k.w4q_gemm_mp = fn(0xA5);
+    fake::recordLaunches(true);
+    fake::recordArgWord(fn(0xA5), 2);
+    c->w4qGemmLut(w, x16in, y, 2000, 1, false, false, false, true);
+    {
+        const auto l = fake::recordedLaunches();
+        const auto cp = fake::recordedLaunchCtx();
+        fake::recordLaunches(false);
+        ISO_CHECK(l.size() == 2 && cp.size() == 2);
+        if (l.size() == 2 && cp.size() == 2) {
+            ISO_CHECK(l[0].f == fn(0xA1) && l[1].f == fn(0xA5) && cp[1].word == gains);
+            ISO_CHECK(l[1].grid.x == (2000 + 127) / 128 && l[1].grid.y == 6144 / 128 && l[1].block.x == 256);
+        }
+    }
+    fake::recordLaunches(true);
+    c->w4qGemmLut(w, x16in, y, 2000, 1, false, false, true, true);
+    {
+        const auto l = fake::recordedLaunches();
+        fake::recordLaunches(false);
+        ISO_CHECK(l.size() == 2 && l[1].f == fn(0xA4));
+    }
+    // rpipe off: w4q_gemm_m (the =3 path is untouched by the new kernel)
+    fake::recordLaunches(true);
+    c->w4qGemmLut(w, x16in, y, 2000, 1, false, false, false, false);
+    {
+        const auto l = fake::recordedLaunches();
+        fake::recordLaunches(false);
+        ISO_CHECK(l.size() == 2 && l[1].f != fn(0xA5) && l[1].f != fn(0xA4) && l[1].f != fn(0xA3));
+    }
     c->w4q_grp = false;
     fake::recordAllocs(false);
 }
