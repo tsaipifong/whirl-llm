@@ -358,7 +358,9 @@ extern "C" __global__ void __launch_bounds__(256) w4q_gemm_m(const uint8_t *__re
 // round 2b: w4q_gemm_m2 = w4q_gemm_m's body on 512 threads x 256 tokens (4 waves along N: the same per-wave tiles and fold,
 // so the same bits; each remapped weight stage serves twice the tokens). Kernel probe: +25 % time vs the copy (slower than
 // w4q_gemm_m's +5-6 %): kept selectable as WHIRL_W4A4=4, not the screen arm.
-template <int NTH_, int BN_>
+// BLU_ = the unroll count of the per-32-block loop of a K stage (NB = 4 blocks): 4 = full (w4q_gemm_m's form, m2), 1 = rolled
+// (round 3, w4q_gemm_m8: the compiler no longer hoists the next blocks' LDS fragments, 219 -> 191 VGPRs, no spill).
+template <int NTH_, int BN_, int BLU_>
 __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
                                                 const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols, int nrows,
                                                 int n_tok, int acc, int h16) {
@@ -441,7 +443,7 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
         }
         __syncthreads();
         if (k0 + BK < ncols) W4QM2_FETCH(k0 + BK);
-#pragma unroll
+#pragma unroll BLU_
         for (int bl = 0; bl < NB; ++bl) {
             w4q_v2i a0[TM], a1[TM], b0[TN], b1[TN];
             float sx[TN];
@@ -499,5 +501,17 @@ __device__ __forceinline__ void w4q_gemm_m_body(const uint8_t *__restrict__ W, u
 extern "C" __global__ void __launch_bounds__(512) w4q_gemm_m2(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
                                                               const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols,
                                                               int nrows, int n_tok, int acc, int h16) {
-    w4q_gemm_m_body<512, 256>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+    w4q_gemm_m_body<512, 256, 4>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
+}
+
+// round 3 (v0252-w4a4r3, PLAN V1-144; WHIRL_W4A4=5): w4q_gemm_m8 = w4q_gemm_m's tile (128 rows x 128 tokens, 256 threads),
+// arguments and grid (ceil(n_tok / 128), nrows / 128), with the per-32-block loop of each K stage kept rolled. The full unroll
+// (w4q_gemm_m) holds 219 VGPRs (224 allocated): 6 waves per SIMD = 3 blocks per WGP; rolled: 191 (192): 8 waves = 4 blocks per
+// WGP (LDS 24576 B per block), no spill. Each output element sees the same fmas in the same order (blocks ascending, then the
+// two WMMA halves): the bits are w4q_gemm_m's (kt rows w4q_gemm_m8 == w4q_gemm_m on the Swift shapes). A cap attribute
+// (amdgpu_waves_per_eu(8, 8) / amdgpu_num_vgpr(192)) on the unrolled body spills 26 VGPRs instead (probe, PRIOR_ART w4a4r3).
+extern "C" __global__ void __launch_bounds__(256) w4q_gemm_m8(const uint8_t *__restrict__ W, uint64_t row_bytes, const float *__restrict__ gain,
+                                                              const uint8_t *__restrict__ Xq, const float *__restrict__ Xs, void *__restrict__ Yv, int ncols,
+                                                              int nrows, int n_tok, int acc, int h16) {
+    w4q_gemm_m_body<256, 128, 1>(W, row_bytes, gain, Xq, Xs, Yv, ncols, nrows, n_tok, acc, h16);
 }

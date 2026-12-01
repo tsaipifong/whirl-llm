@@ -500,8 +500,12 @@ inline constexpr std::uint32_t w4a4_iu4_lut = 0x20000, w4a4_iu4_xreuse = 0x40000
 // round 2b: w4a4_iu4_wide = the LUT GEMM on the 256-token tile (MatmulKernels::w4q_gemm_m2: 512 threads; each remapped weight
 // stage serves twice the tokens); the same bits as w4q_gemm_m (kt rows)
 inline constexpr std::uint32_t w4a4_iu4_wide = 0x80000;
+// round 3 (v0252-w4a4r3): w4a4_iu4_occ8 = the LUT GEMM with its per-32-block loop kept rolled (MatmulKernels::w4q_gemm_m8:
+// 191 VGPRs -> 8 waves per SIMD, 4 blocks per WGP instead of 3); the same fold order, so the same bits as w4q_gemm_m (kt rows)
+inline constexpr std::uint32_t w4a4_iu4_occ8 = 0x100000;
 inline constexpr std::uint32_t w4a4_sim_wga = w4a4_sim_w | w4a4_sim_g | w4a4_sim_a;  // grid w (0), tensor gain, absmax activations
 // WHIRL_W4A4 values: "1" -> w4a4_sim_wga | w4a4_iu4; "2" -> + w4a4_iu4_lut; "3" -> + w4a4_iu4_lut | w4a4_iu4_xreuse (round 2); "4" -> "3" + w4a4_iu4_wide (round 2b);
+// "5" -> "3" + w4a4_iu4_occ8 (round 3);
 // "0" / "" -> 0 (off); anything else -> nullopt (invalid)
 std::optional<std::uint32_t> parseW4a4(std::string_view s);
 
