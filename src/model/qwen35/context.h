@@ -514,6 +514,13 @@ public:
     DevPtr allocZero(std::uint64_t bytes);
     void freeAlloc(DevPtr p);
 
+    // v0252-w4a4vram (PLAN V1-144, dispatch.cpp): the bytes the W4A4 copy form (WHIRL_W4A4=1, w4qMatOf) would add for these
+    // matrices (the ones ops::w4a4Takes accepts, numerics::w4a4CopyBytesOf each; 0 without the w4q kernels), and their
+    // conversion at load when the memory rule took the copy form. false = an allocation failed: every copy made here is freed
+    // again (the caller falls back to the LUT form)
+    std::uint64_t w4qCopyBytes(const std::vector<const Mat*>& mats) const;
+    bool w4qConvertAtLoad(const std::vector<const Mat*>& mats);
+
     // ---- matmul dispatch queries (public for tests/model: the dispatch tables, no GPU). The launch internals
     // (gemvLaunch, matmulGroup, matmul, gemmF16, gdnIn2, x16bOff, run) are private since arch025-M3.
     // The matmul problem / flags matmul() hands to ops::chooseMatmulPath and ops::chooseGemvTile (K-1; the

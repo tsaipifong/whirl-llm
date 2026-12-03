@@ -99,6 +99,10 @@ struct LoadOptions {
     // v0252-kvlong2 (O1): keys one sequence may reach, for the q8 / q8h / q4 prefill dequant copy (Model::allocScratch);
     // 0 = max_ctx_req (the CLI). The server loads with max_ctx 0 and passes its per-request context here.
     std::uint32_t dq_ctx = 0;
+    // v0252-w4a4vram (PLAN V1-144): GPU memory left after the model, the KV pool and every other load-time allocation, as the
+    // caller estimated it before the load (the server on an integrated GPU: carve-out minus its UMA estimate); nullopt =
+    // unknown (the CLI, discrete GPUs). Only the fast dense MXFP4 W4A4 default reads it (numerics::w4a4CopyPick).
+    std::optional<std::uint64_t> w4a4_copy_room;
     // The load's WHIRL_* environment (arch025-N1, src/config/env_snapshot.h). Null: Model::load reads one at its
     // start. Model::load keeps it (Model::env_snap) for loadOrTune, applyGemvEnv and the selftest checks.
     std::shared_ptr<const whirl::config::EnvSnapshot> env;
@@ -148,6 +152,8 @@ public:
     // (precise KV shrink) for the caller's log
     whirl::numerics::Request num_req;
     std::string load_note;
+    // v0252-w4a4vram: LoadOptions::w4a4_copy_room of this load (numericsTarget -> Target::w4a4_copy_room)
+    std::optional<std::uint64_t> w4a4_copy_room;
     // the load's environment (LoadOptions::env; null for a Model that did not come from Model::load)
     std::shared_ptr<const whirl::config::EnvSnapshot> env_snap;
     // the KV format and why (fixed at load: numerics::chooseKv)

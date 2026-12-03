@@ -310,6 +310,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     // WHIRL_DQ_FULL=0: the FFN-sized copy (the plan before O1)
     const bool dq_full = !(env.dq_full && *env.dq_full == "0");
     m.allocScratch(fdSplitsOf(m.kv_fmt, env), !dq_full ? 0u : opt.dq_ctx != 0 ? opt.dq_ctx : max_ctx_req);
+    m.w4a4_copy_room = opt.w4a4_copy_room;  // v0252-w4a4vram: read by numericsTarget (loadOrTune)
     // KV pool for max_ctx tokens, one sequence with an identity page table (the
     // server loads with max_ctx 0 and allocates its shared pool later). The format chosen above
     // must fit next to what the CLI still allocates (MTP snapshot sets for 8 drafts, the 2-bit
