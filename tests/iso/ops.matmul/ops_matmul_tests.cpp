@@ -18,6 +18,7 @@ int main(int argc, char** argv) {
                      {"gemm", testOpsGemm},
                      {"gemmfq", testOpsGemmFq},
                      {"gemvhf32", testGemvhF32},  // v0252-c3port
-                     {"gemm_tail", testOpsGemmTail}},  // v0252-pp2k2 (F1 GEMM tail split)
+                     {"gemm_tail", testOpsGemmTail},  // v0252-pp2k2 (F1 GEMM tail split)
+                     {"headq", testHeadSrc}},  // v0252-headq (main-decode head source + its GEMV entry)
                     argc, argv);
 }

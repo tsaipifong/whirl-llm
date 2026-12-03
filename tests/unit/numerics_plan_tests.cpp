@@ -101,6 +101,7 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.gemvh_grp_profile = c.prof.gemvh_group_dense;  // v0252-8sdec (tune.cpp numericsTarget)
     t.dq4_order_profile = c.prof.attn_dq4_row_order;  // v0252-8sq4 (F8 order, tune.cpp numericsTarget)
     t.dq4_min_keys_profile = c.prof.dq4_min_keys;     // v0252-8sq4 (F8 split)
+    t.k_head_q4k = true;  // v0252-headq: Q6_K head, requant_q6k_q4k + q4_k GEMV in both code objects (tune.cpp numericsTarget)
     return t;
 }
 
@@ -196,7 +197,7 @@ void testOrnkvPlan() {
 const std::set<std::string> k_not_plan_env = {"GEMV_BITWISE_FLOAT"};
 
 void testPlanTable() {
-    std::size_t n_cells = 0, n_fields = 0, n_repin = 0, n_ornkv = 0, n_f5 = 0, n_b5 = 0;
+    std::size_t n_cells = 0, n_fields = 0, n_repin = 0, n_ornkv = 0, n_f5 = 0, n_b5 = 0, n_hq = 0;
     // the value of one S0b-2 dump key in a plan ("" + known = false: not decided by the plan)
     auto keyOf = [](const nu::Plan& p, const std::string& k, bool& known) {
         known = true;
@@ -287,6 +288,15 @@ void testPlanTable() {
                     v.erase(at, old_skip.size());
                     ++n_f5;
                 }
+                // v0252-headq: the same for headq (opt-in since then, fast_optin_items): its old "skipped" entry left the plain
+                // fast line. Description only (off before and after: no flag, item state or bitsKey change). RE-PIN at the next dump.
+                static const std::string old_hq = "headq (not yet implemented (balance behaviour)), ";
+                const std::size_t hq = v.find(old_hq);
+                NCHECK(hq != std::string::npos, "{} {}: the dump's fast line has no '{}' (re-pinned already? drop this rule)", c.card, c.cell, old_hq);
+                if (hq != std::string::npos) {
+                    v.erase(hq, old_hq.size());
+                    ++n_hq;
+                }
             }
             // v0252-b5 round 3 (PLAN V1-116): moeskip k6 is the Ornith (MoE, MXFP4 experts) fast default on both cards, so the
             // two plain MoE fast cells gain one enabled entry, "moeskip (... [static top 6] ...)", that the S0b-2 dump predates.
@@ -315,6 +325,7 @@ void testPlanTable() {
     NCHECK(n_repin == 10, "bug-fastonly re-pin cells {} (expected the 10 env_RELAX* balance cells)", n_repin);
     NCHECK(n_ornkv == 2, "ornkv2 re-pin cells {} (expected cli_moe_balance / cli_moe_fast of the 8060s)", n_ornkv);
     NCHECK(n_f5 == 4, "v0252-f5 fast cells without the old moeskip entry {} (expected the 4 plain fast cells)", n_f5);
+    NCHECK(n_hq == 4, "v0252-headq fast cells without the old headq entry {} (expected the 4 plain fast cells)", n_hq);
     NCHECK(n_b5 == 2, "v0252-b5 MoE fast cells with the default moeskip k6 entry {} (expected cli_moe_fast of both cards)", n_b5);
     NCHECK(n_cells == 68, "cells {}", n_cells);
     std::printf("  numerics plan table: %zu S0b-2 cells, %zu fields compared\n", n_cells, n_fields);
@@ -892,6 +903,7 @@ void testFastOnlyOverrides() {
         {"ATTN_PFX", 'B'},
         // v0252-attnsx: attn_sxn<NP>, bit-identical to attn_sx<NP> (kt SXNINV rows), rides on the balance-only attn_sx (testAttnSxnFlag)
         {"ATTN_SXN", 'B'},
+        {"HEADQ", 'F'},  // v0252-headq: Q4_K copy of the output head, fast only (applyFastOnlyOverride; testHeadqPlan)
     };
     for (const auto& e : nu::EnvValues::names()) NCHECK(k_class.count(e.name) == 1, "FO-4: WHIRL_{} has no override class", e.name);
     // v0251-a6port: WHIRL_GEMV_K (EnvSnapshot, config.cpp) is class B (every gemvk variant bitwise == gemvq). FO-3
@@ -2692,6 +2704,88 @@ static void testMoeSkipPlan() {
     testMoeSkipPlanS7S9();
 }
 
+// v0252-headq (PLAN V1-143): the fast item headq (a Q4_K copy of the Q6_K output head for the main decode / verify logits)
+// as an opt-in switch, WHIRL_HEADQ. Mode standard: a fast output difference is never a failure; the rows below are plan /
+// flags checks (default tables), not a mode judgement - precise and balance must keep their plan exactly.
+//  H1 the item: fast-only, implemented, opt-in (a plain --fast does not request it; "all" does), never a balance item
+//  H2 defaults: no plan of any card x model x mode enables it; WHIRL_HEADQ=0 / "" give the default plan exactly
+//  H3 precise / balance: WHIRL_HEADQ=1 leaves the plan untouched (bitsKey, log line, overrides, flags) + one refusal note
+//  H4 fast, 8060S, dense model with a requantizable head (Target::k_head_q4k): on, user-requested (+overrides label), the
+//     bitsKey differs only in headq=1, no Flags field moves (the head source is the Model's, decided from the item)
+//  H5 fast elsewhere: MoE model, the R9700, a head without the requant (k_head_q4k false) - off, plan as default, one note
+// Fails to build before the change (no Target::k_head_q4k / EnvValues::headq), H1 / H4 fail with the old item sets.
+static void testHeadqPlan() {
+    using nu::Item;
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("HEADQ") = std::string(v);
+        return nu::plan(r, t);
+    };
+    // H1
+    NCHECK((nu::fast_only_items & nu::bit(Item::headq)) != 0 && (nu::balance_items & nu::bit(Item::headq)) == 0, "H1 headq is fast-only");
+    NCHECK((nu::implemented_items & nu::bit(Item::headq)) != 0 && (nu::fast_optin_items & nu::bit(Item::headq)) != 0, "H1 implemented + opt-in");
+    NCHECK(!nu::parseMode("fast", "t").has(Item::headq) && nu::parseMode("fast:all", "t").has(Item::headq), "H1 plain --fast / all");
+    NCHECK(nu::itemFromName("headq") == Item::headq && nu::EnvValues{}.find("HEADQ") != nullptr, "H1 name / env field");
+    std::size_t on_cells = 0;
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                nu::Target t = target(c, model, false);
+                const nu::Plan d = pl(t, mode, nullptr);
+                // H2
+                NCHECK(!d.on(Item::headq) && d.bitsKey().find("headq=0;") != std::string::npos, "H2 {} {} {}: headq on by default", c.name, model, mode);
+                NCHECK(nu::logLine(d).find("headq") == std::string::npos, "H2 {} {} {}: the default line names headq", c.name, model, mode);
+                for (const char* v : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, v);
+                    NCHECK(z.bitsKey() == d.bitsKey() && nu::logLine(z) == nu::logLine(d) && z.overrides == d.overrides && z.ignored.empty() &&
+                               z.flags == d.flags && z.lossy_override == d.lossy_override,
+                           "H2 {} {} {}: WHIRL_HEADQ='{}' changed the plan", c.name, model, mode, v);
+                }
+                const nu::Plan o = pl(t, mode, "1");
+                const bool fast = std::string_view(mode) == "fast";
+                const bool want = fast && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                on_cells += o.on(Item::headq);
+                NCHECK(o.on(Item::headq) == want, "H4/H5 {} {} {}: WHIRL_HEADQ=1 -> headq {} (want {})", c.name, model, mode, o.on(Item::headq), want);
+                NCHECK(o.flags == d.flags, "H3/H4 {} {} {}: WHIRL_HEADQ=1 moved a Flags field", c.name, model, mode);
+                if (want) {
+                    // H4: the bitsKey differs exactly in the item's entry
+                    std::string k = o.bitsKey();
+                    const std::size_t at = k.find("headq=1;");
+                    NCHECK(at != std::string::npos, "H4 {}: bitsKey without headq=1", c.name);
+                    if (at != std::string::npos) k.replace(at, 8, "headq=0;");
+                    NCHECK(k == d.bitsKey(), "H4 {}: bitsKey differs outside headq", c.name);
+                    NCHECK(o.lossy_override && o.overrides.size() == d.overrides.size() + 1 && o.ignored.empty(), "H4 {}: override bookkeeping", c.name);
+                    NCHECK(nu::logLine(o).find("headq (HEADQ=1, user-requested") != std::string::npos, "H4 {}: log line: {}", c.name, nu::logLine(o));
+                    NCHECK(nu::modeLabel(o) == "fast+overrides", "H4 {}: label {}", c.name, nu::modeLabel(o));
+                    // the item list form (fast:all requests it): enabled without an override, same item state
+                    nu::Request ra = nu::parseMode("fast:all", "t");
+                    ra.load_overrides = true;
+                    NCHECK(nu::plan(ra, t).on(Item::headq), "H4 {}: --fast=all on a requantizable head", c.name);
+                    // and WHIRL_HEADQ=0 turns the listed item off again
+                    *ra.env.find("HEADQ") = std::string("0");
+                    NCHECK(!nu::plan(ra, t).on(Item::headq), "H4 {}: --fast=all WHIRL_HEADQ=0 keeps headq", c.name);
+                    // H5: the same cell without the requantizable head
+                    t.k_head_q4k = false;
+                    const nu::Plan n = pl(t, mode, "1");
+                    NCHECK(!n.on(Item::headq) && n.ignored.size() == 1 && n.ignored[0].rfind("WHIRL_HEADQ=1 ignored: ", 0) == 0,
+                           "H5 {}: k_head_q4k false: headq {} notes {}", c.name, n.on(Item::headq), n.ignored.size());
+                    t.k_head_q4k = true;
+                } else {
+                    // H3 / H5: plan untouched, exactly one note naming the switch
+                    NCHECK(o.bitsKey() == d.bitsKey() && nu::logLine(o) == nu::logLine(d) && o.overrides == d.overrides &&
+                               o.lossy_override == d.lossy_override,
+                           "H3/H5 {} {} {}: WHIRL_HEADQ=1 changed the plan", c.name, model, mode);
+                    NCHECK(o.ignored.size() == 1 && o.ignored[0].rfind("WHIRL_HEADQ=1 ignored: ", 0) == 0, "H3/H5 {} {} {}: refusal note ({} notes)", c.name,
+                           model, mode, o.ignored.size());
+                    if (!fast)
+                        NCHECK(o.ignored.size() == 1 && o.ignored[0].find("fast-only item") != std::string::npos, "H3 {} {} {}: note '{}'", c.name, model,
+                               mode, o.ignored.empty() ? std::string() : o.ignored[0]);
+                }
+            }
+    NCHECK(on_cells == 1, "headq: WHIRL_HEADQ=1 enables it in exactly one cell (8060S Swift fast), got {}", on_cells);
+}
+
 void testNumericsPlan(int& pass, int& fail) {
     testPlanTable();
     testApplyFrontEqualsPlan();  // arch025-N2b (replaces testUnwiredCallerUnchanged: no caller passes Target::gdn_strix now)
@@ -2726,6 +2820,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testRelaxDenseArm();  // v0252-b5 round 3 (e) (fails to build before the change: no dense arm)
     testGemvhGrpDefault();  // v0252-8sdec (fails to build before the change: no gemvh_grp)
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
+    testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     pass += g_p;
     fail += g_f;
 }

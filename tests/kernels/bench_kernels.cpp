@@ -35,6 +35,9 @@
 //   ws4s  in-object A/B of the gfx1151 balance / precise decode / verify attention split count (v0252-8sws): attn_ws4 /
 //         attn_ws4g<CG>[_q8] + attn_combine at 64 (today, ws4::kNs) vs the bench-only entries <name>_ns<S> (S 8 16 32 128);
 //         q8h and f16 KV, Ornith / Swift, keys 8k..128k, rows 1 / 2 / 3 / MTP draft row; tolerance check, ABBA, geometric mean
+//   headq in-object A/B of the decode / verify output head (v0252-headq, fast WHIRL_HEADQ): the Q6_K head vs its Q4_K copy
+//         (requant_q6k_q4k) at 4 / 5 / 6 rows, each through the entry ops::chooseGemvTile gives it; each side vs its own CPU
+//         reference, then ABBA pairs and a geometric mean with a 95 % interval
 // Weights: --mx (Swift-1.5 27B MXFP4-A) for gemv / gemvh / gemm / anchor, --moemx (Ornith-1.5-35B-A3B MXFP4) for moe;
 // without a model the cells use synthetic MXFP4 blocks of the same shapes (cell names start with "synthetic.").
 
@@ -55,6 +58,8 @@
 #include "kt_dq4s.h"  // v0252-8sq5: family dq4s cell table, geometric-mean judge line
 #include "kt_ws4s.h"  // v0252-8sws: family ws4s cell table (attn_ws4 / attn_ws4g split count)
 #include "kt_ggemv_widths.h"
+#include "whirl/device_profile.h"  // v0252-headq: the card's gemv_r row (family headq)
+#include "whirl/ops/matmul.h"      // v0252-headq: ops::chooseGemvTile picks both heads' entries
 
 #include <random>
 
@@ -2462,9 +2467,140 @@ void benchWs4s(Env& e) {
         }
 }
 
+// ---------------------------------------------------------------- headq (v0252-headq, PLAN V1-143)
+// In-object A/B of the decode / verify output head at the verify widths 4 / 5 / 6 (the 8060S fast cycle verifies 1 + 3..5
+// drafts): A = the Q6_K head through the entry the decode takes today, B = its Q4_K copy (requant_q6k_q4k, as the fast
+// plan with WHIRL_HEADQ=1 builds it at load) through the q4_k entry. Both picked by ops::chooseGemvTile with this card's
+// gemv_r row (device::Profile) and the default variant tables (config.cpp defaultGemvW / defaultGemvWHead; restated
+// here - a change there must change kHeadqW / kHeadqWh). Weights: Swift-1.5 27B MXFP4-A output.weight (--mx; no model:
+// a synthetic Q6_K head of the same shape). Checks before timing: A vs the CPU on the Q6_K rows, B vs the CPU on its own
+// Q4_K rows (the int8 GEMV rule, 1e-4 / 1e-6; B is NOT compared with A: a 4-bit head changes the logits by design, the
+// fast mode is judged by task accuracy). bytes = A's weight bytes + nt x ncols (B reads 144 / 210 of the weight bytes:
+// its printed GB/s uses A's bytes; the judged number is the paired ratio B / A).
+void benchHeadq(Env& e) {
+    namespace ops = whirl::ops;
+    using whirl::gguf::GgmlType;
+    Ctx& c = e.c;
+    c.rep.family = "headq";
+    if (!c.k.requant_q6k_q4k) {
+        c.rep.skip("headq", "bench headq", "requant_q6k_q4k not in this code object");
+        return;
+    }
+    HostMat m;
+    std::string label = "swift";
+    if (const whirl::gguf::File* f = c.open(c.models.mx); f && f->tensor("output.weight")) m = loadMat(*f, "output.weight");
+    if (m.type != QType::q6_k || m.ncols % 256 != 0) {
+        label = "synthetic";
+        m = randomMat(c, QType::q6_k, c.quick ? 8192 : 248320, 5120);
+    }
+    const int nrows = m.nrows, ncols = m.ncols, nsb = ncols / 256;
+    const std::uint64_t rb6 = m.row_bytes, rb4 = static_cast<std::uint64_t>(nsb) * 144;
+    const DevCopies w6 = upload(e, m.data);
+    std::vector<Buf> w4;
+    for (int i = 0; i < w6.n(); ++i) {
+        w4.emplace_back(static_cast<std::size_t>(nrows) * rb4);
+        hip::launch(c.k.requant_q6k_q4k, {static_cast<unsigned>(nrows), static_cast<unsigned>(nsb), 1}, {256, 1, 1}, 0, c.s, w6.at(static_cast<std::uint64_t>(i)),
+                    rb6, w4.back().p(), rb4);
+    }
+    c.sync();
+    const int crows = std::min(nrows, c.quick ? 64 : 256);
+    HostMat m4;
+    m4.type = QType::q4_k;
+    m4.ncols = ncols;
+    m4.nrows = crows;
+    m4.row_bytes = rb4;
+    m4.data = w4[0].down<std::uint8_t>(static_cast<std::size_t>(crows) * rb4);
+    const std::vector<float> wf6 = ref::dequantRows(m, 0, crows), wf4 = ref::dequantRows(m4, 0, crows);
+    // the decode's tables: gemv_r of this card, the default q4_k / q6_k-head variant rows (config.cpp)
+    const whirl::device::Profile& prof = whirl::device::profile(c.mod.arch());
+    ops::GemvR r = prof.gemv_r;
+    std::array<ops::GemvR, wk::kNTypes> w{};
+    ops::GemvR wh{};
+    for (std::uint32_t n = 2; n <= static_cast<std::uint32_t>(wk::kMaxSmallBatch); ++n) {
+        w[static_cast<std::size_t>(GgmlType::q4_k) % wk::kNTypes][n] = static_cast<std::uint8_t>(n >= 8 ? 5 : n >= 4 ? 6 : n >= 3 ? 1 : 0);  // kHeadqW
+        wh[n] = static_cast<std::uint8_t>(n >= 6 ? 2 : 0);  // kHeadqWh
+    }
+    const ops::GemvTune tn{&r, &w, &wh, 0, nullptr};
+    ops::MatShape s6, s4;
+    s6.ty = GgmlType::q6_k;
+    s4.ty = GgmlType::q4_k;
+    s6.nrows = s4.nrows = static_cast<std::uint32_t>(nrows);
+    s6.ncols = s4.ncols = static_cast<std::uint32_t>(ncols);
+    s6.row_bytes = rb6;
+    s4.row_bytes = rb4;
+    s6.head = s4.head = true;
+    const std::vector<int> nts = {4, 5, 6};
+    for (const int nt : nts) {
+        const ops::GemvPlan pa = ops::chooseGemvTile(&s6, 1, static_cast<std::uint32_t>(nt), c.k, tn);
+        const ops::GemvPlan pb = ops::chooseGemvTile(&s4, 1, static_cast<std::uint32_t>(nt), c.k, tn);
+        if (pa.f == nullptr || pb.f == nullptr || pa.grouped || pb.grouped) {
+            c.rep.skip("headq", "bench headq nt" + std::to_string(nt), "no plain q6_k / q4_k multi-token GEMV entry in this code object");
+            continue;
+        }
+        const std::vector<float> x = c.randn(static_cast<std::size_t>(nt) * ncols);
+        auto xq = std::make_shared<Buf>(static_cast<std::size_t>(nt) * ncols);
+        auto xd = std::make_shared<Buf>(static_cast<std::size_t>(nt) * ncols / 32 * 4);
+        auto ya = std::make_shared<Buf>(static_cast<std::size_t>(nt) * nrows * 4);
+        auto yb = std::make_shared<Buf>(static_cast<std::size_t>(nt) * nrows * 4);
+        {
+            Buf dx(x);
+            hip::launch(c.k.quantize_q8, {cdiv(static_cast<std::uint64_t>(nt) * ncols, 256), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), xq->p(), xd->p(),
+                        nt * ncols);
+            c.sync();
+        }
+        const auto hq = xq->down<std::int8_t>(static_cast<std::size_t>(nt) * ncols);
+        const auto hd = xd->down<float>(static_cast<std::size_t>(nt) * ncols / 32);
+        auto cpuCheck = [&, nt](const std::vector<float>& wf, const std::vector<float>& got, const std::string& what) {
+            std::vector<double> ry, rs;
+            ref::gemvQ8F64(wf, crows, ncols, hq.data(), hd.data(), nt, ry, rs);
+            std::vector<float> sub;
+            for (int t = 0; t < nt; ++t)
+                sub.insert(sub.end(), got.begin() + static_cast<std::ptrdiff_t>(t) * nrows, got.begin() + static_cast<std::ptrdiff_t>(t) * nrows + crows);
+            return cmpTol(what + " vs CPU (" + std::to_string(crows) + " rows)", sub, ry, rs, 1e-4, 1e-6);
+        };
+        const unsigned ga = cdiv(nrows, pa.rows_per_block), gb = cdiv(nrows, pb.rows_per_block);
+        const std::string na = "head_q6_k_nt" + std::to_string(nt) + "_rpb" + std::to_string(pa.rows_per_block);
+        const std::string nb = "head_q4_k_nt" + std::to_string(nt) + "_rpb" + std::to_string(pb.rows_per_block);
+        Cell k;
+        k.ci = e.info("headq", na, label + ".output.n" + std::to_string(nt), shapeStr(nrows, ncols));
+        k.ci.settings = e.settings(static_cast<std::uint64_t>(w6.n()) * m.data.size(), w6.n());
+        k.ci.bytes = static_cast<double>(m.data.size()) + static_cast<double>(nt) * ncols;
+        k.kernel = na;
+        k.fa = pa.f;
+        k.call = [&c, &w6, xq, xd, ya, ga, rb6, ncols, nrows](hip::Function f, std::uint64_t rr) {
+            hip::launch(f, {ga, 1, 1}, {256, 1, 1}, 0, c.s, w6.at(rr), rb6, xq->p(), xd->p(), ya->p(), ncols, nrows, 0, DevPtr{0});
+        };
+        k.run = [&k, &c, ya, nt, nrows](hip::Function f) {
+            ya->fill(0xff);
+            k.call(f, 0);
+            c.sync();
+            return ya->down<float>(static_cast<std::size_t>(nt) * nrows);
+        };
+        k.verify = [&wf6, cpuCheck](const std::vector<float>& got) { return cpuCheck(wf6, got, "Q6_K head"); };
+        k.kernel_b = nb;
+        const hip::Function fb = pb.f;
+        k.call_b = [&c, &w4, xq, xd, yb, gb, fb, rb4, ncols, nrows](std::uint64_t rr) {
+            hip::launch(fb, {gb, 1, 1}, {256, 1, 1}, 0, c.s, w4[static_cast<std::size_t>(rr % w4.size())].p(), rb4, xq->p(), xd->p(), yb->p(), ncols,
+                        nrows, 0, DevPtr{0});
+        };
+        k.bitwise_b = [&k, &c, &wf4, cpuCheck, yb, nt, nrows]() {
+            yb->fill(0xff);
+            k.call_b(0);
+            c.sync();
+            const Result rr = cpuCheck(wf4, yb->down<float>(static_cast<std::size_t>(nt) * nrows), "Q4_K head copy");
+            return std::pair<std::size_t, std::size_t>(rr.n, rr.pass ? 0 : std::max<std::size_t>(1, rr.mismatches));
+        };
+        k.b_rule = "== its own CPU reference (Q4_K copy; never compared with";
+        k.geo = true;  // the judge line: B / A geometric mean with its 95 % interval (kt_dq4s.h geoCi)
+        k.ab_extra.push_back({"b_head_bytes", std::to_string(static_cast<std::uint64_t>(nrows) * rb4)});
+        k.ab_extra.push_back({"a_head_bytes", std::to_string(m.data.size())});
+        runCell(e, k);
+    }
+}
+
 }  // namespace
 
-const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s"};
+const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "headq"};
 
 bool benchFamilyKnown(const std::string& f) {
     for (const char* n : kBenchFamilies)
@@ -2516,7 +2652,8 @@ void runBench(Ctx& c, const BenchOpts& o) {
     };
     const F fams[] = {{"gemv", benchGemv}, {"gemvh", benchGemvh}, {"gemm", benchGemm}, {"attn", benchAttnDecode}, {"moe", benchMoe}, {"gdn", benchGdn},
                       {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}, {"silu", benchSilu}, {"lsplit", benchLsplit},
-                      {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s}};
+                      {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s},
+                      {"headq", benchHeadq}};
     for (const F& f : fams) {
         if (!o.families.count(f.name)) continue;
         std::printf("== bench %s\n", f.name);

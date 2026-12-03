@@ -24,6 +24,7 @@
 
 #include "argmax_key.h"  // AM_WS_BYTES (v0252-f1arg multi-block argmax workspace)
 #include "cpu_ref.h"
+#include "requant_q4k_ref.h"  // v0252-headq: host requant_q6k_q4k / Q4_K / Q6_K reference
 #include "whirl/spec_sample.h"
 
 namespace kt {
@@ -813,7 +814,9 @@ void testMisc(Ctx& c) {
     }
 
     // ---------------- requantizers and the 2-bit draft head
-    if (const whirl::gguf::File* f = c.open(c.models.q4)) {
+    // v0252-headq: the Q4_K_M model when given, else the Swift MXFP4 file (its output head is the same Q6_K 248320 x 5120 shape and
+    // its MTP block is Q8_0): the headq kt job passes --mx only
+    if (const whirl::gguf::File* f = c.open(c.models.q4.empty() ? c.models.mx : c.models.q4)) {
         HostMat head = loadMat(*f, "output.weight", 0, c.quick ? 256 : 2048);  // Q6_K 5120 x 248320 (rows subset)
         if (head.type == QType::q6_k) {
             const int nr = head.nrows, ncols = head.ncols, nsb = ncols / 256;
@@ -825,53 +828,9 @@ void testMisc(Ctx& c) {
                         head.row_bytes, dst.p(), rb4);
             c.sync();
             // CPU emulation of the Q4_K requantizer (same fit, same rounding) for one row
-            auto q4kRow = [](const float* v, int nc, std::uint8_t* orow) {
-                const int nsbl = nc / 256;
-                for (int sb = 0; sb < nsbl; ++sb) {
-                    const float* x = v + 256 * sb;
-                    float scl[8], mnl[8];
-                    for (int j = 0; j < 8; ++j) {
-                        float mn = x[32 * j], mx = x[32 * j];
-                        for (int i = 0; i < 32; ++i) {
-                            mn = std::min(mn, x[32 * j + i]);
-                            mx = std::max(mx, x[32 * j + i]);
-                        }
-                        mn = std::min(0.f, mn);
-                        scl[j] = (mx - mn) / 15.f;
-                        mnl[j] = -mn;
-                    }
-                    float ms = 0, mm = 0;
-                    for (int j = 0; j < 8; ++j) {
-                        ms = std::max(ms, scl[j]);
-                        mm = std::max(mm, mnl[j]);
-                    }
-                    const std::uint16_t dh = f2h(ms / 63.f), dmh = f2h(mm / 63.f);
-                    const float df = h2f(dh), dmf = h2f(dmh);
-                    int scq[8], mq[8];
-                    std::uint8_t qv[256];
-                    for (int j = 0; j < 8; ++j) {
-                        scq[j] = df > 0.f ? std::min(63, static_cast<int>(std::ceil(scl[j] / df - 1e-4f))) : 0;
-                        mq[j] = dmf > 0.f ? std::min(63, static_cast<int>(std::ceil(mnl[j] / dmf - 1e-4f))) : 0;
-                        const float step = df * scq[j], off = dmf * mq[j];
-                        for (int i = 0; i < 32; ++i) {
-                            const int q = step > 0.f ? static_cast<int>(std::nearbyint((x[32 * j + i] + off) / step)) : 0;
-                            qv[32 * j + i] = static_cast<std::uint8_t>(std::max(0, std::min(15, q)));
-                        }
-                    }
-                    std::uint8_t* o = orow + static_cast<std::size_t>(sb) * 144;
-                    std::memcpy(o, &dh, 2);
-                    std::memcpy(o + 2, &dmh, 2);
-                    for (int i = 0; i < 4; ++i) {
-                        o[4 + i] = static_cast<std::uint8_t>(scq[i] | ((scq[i + 4] >> 4) << 6));
-                        o[8 + i] = static_cast<std::uint8_t>(mq[i] | ((mq[i + 4] >> 4) << 6));
-                    }
-                    for (int i = 4; i < 8; ++i) o[8 + i] = static_cast<std::uint8_t>((scq[i] & 0xF) | ((mq[i] & 0xF) << 4));
-                    for (int t = 0; t < 128; ++t) {
-                        const int j64 = t >> 5, l = t & 31;
-                        o[16 + t] = static_cast<std::uint8_t>(qv[64 * j64 + l] | (qv[64 * j64 + 32 + l] << 4));
-                    }
-                }
-            };
+            // CPU emulation of the Q4_K requantizer (same fit, same rounding): tests/kernels/requant_q4k_ref.h (v0252-headq: moved
+            // there verbatim from this lambda; whirl-headq-ref-tests checks its layout and error bound on the CPU)
+            auto q4kRow = [](const float* v, int nc, std::uint8_t* orow) { rq::requantQ4kRow(v, nc, orow); };
             std::vector<std::uint8_t> want(static_cast<std::size_t>(nr) * rb4);
             for (int r = 0; r < nr; ++r) {
                 std::vector<float> v(static_cast<std::size_t>(ncols));
@@ -902,6 +861,96 @@ void testMisc(Ctx& c) {
                 r.name = "requant_q80_q4k present";
                 r.pass = false;
                 c.rep.add(r);
+            }
+
+            // v0252-headq (PLAN V1-143): the fast output-head copy. (1) a synthetic Q6_K head (random blocks, both signs, real-head
+            // magnitudes): requant_q6k_q4k == the host reference BITWISE and every value within the stated bound of the f32 source
+            // (requant_q4k_ref.h boundQ4k); (2) the copy of this model's head rows through the q4_k GEMV entry the decode takes at the
+            // verify widths 4 / 5 / 6 (config.cpp defaultGemvW: gemvw variant 6 at 4..7 rows; else the plain multi-token entry) vs
+            // the CPU on the copy's own values - the existing rule of the int8 GEMV class (1e-4 / 1e-6), not equality with Q6_K.
+            {
+                const int snr = c.quick ? 16 : 128, snsb = 20;  // 5120 columns: the head's width
+                std::vector<std::uint8_t> sq6(static_cast<std::size_t>(snr) * snsb * rq::kQ6kBytes);
+                std::uniform_int_distribution<int> byte(0, 255), scd(-127, 127);
+                std::uniform_real_distribution<float> dd(2e-6f, 2e-5f);
+                for (std::size_t b = 0; b < sq6.size() / rq::kQ6kBytes; ++b) {
+                    std::uint8_t* q = sq6.data() + b * rq::kQ6kBytes;
+                    for (int i = 0; i < 192; ++i) q[i] = static_cast<std::uint8_t>(byte(c.rng));
+                    for (int i = 0; i < 16; ++i) q[192 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(scd(c.rng)));
+                    const std::uint16_t d = rq::f2h(dd(c.rng));
+                    std::memcpy(q + 208, &d, 2);
+                }
+                const std::uint64_t srb6 = static_cast<std::uint64_t>(snsb) * rq::kQ6kBytes, srb4 = static_cast<std::uint64_t>(snsb) * rq::kQ4kBytes;
+                Buf s6(sq6), s4(static_cast<std::size_t>(snr) * srb4);
+                hip::launch(c.k.requant_q6k_q4k, {static_cast<unsigned>(snr), static_cast<unsigned>(snsb), 1}, {256, 1, 1}, 0, c.s, s6.p(), srb6,
+                            s4.p(), srb4);
+                c.sync();
+                std::vector<std::uint8_t> sw(static_cast<std::size_t>(snr) * srb4);
+                std::size_t over = 0, nval = 0;
+                for (int r = 0; r < snr; ++r) {
+                    std::vector<float> v(static_cast<std::size_t>(snsb) * 256);
+                    ref::dequantRow(QType::q6_k, sq6.data() + static_cast<std::size_t>(r) * srb6, snsb * 256, v.data());
+                    rq::requantQ4kRow(v.data(), snsb * 256, sw.data() + static_cast<std::size_t>(r) * srb4);
+                    for (int sb = 0; sb < snsb; ++sb) {
+                        const float* x = v.data() + 256 * sb;
+                        const std::uint8_t* blk = sw.data() + static_cast<std::size_t>(r) * srb4 + static_cast<std::size_t>(sb) * rq::kQ4kBytes;
+                        const rq::Q4kFit f = rq::unpackQ4kBlock(blk);
+                        float y[256];
+                        rq::dequantQ4kBlock(blk, y);
+                        for (int i = 0; i < 256; ++i, ++nval) over += !(std::fabs(y[i] - x[i]) <= rq::boundQ4k(x, f, i / 32, x[i]));
+                    }
+                }
+                c.rep.add(cmpExact("requant_q6k_q4k synthetic head (" + std::to_string(snr) + " x 5120): == host reference", s4.down<std::uint8_t>(sw.size()),
+                                   sw));
+                Result rb;
+                rb.name = "requant_q6k_q4k synthetic head: every value within the stated Q4_K bound of its Q6_K source";
+                rb.n = nval;
+                rb.mismatches = over;
+                rb.pass = over == 0 && nval > 0;
+                c.rep.add(rb);
+                // (2) the copy of the real head rows (dst above) through the decode's q4_k entry
+                const int crows = std::min(nr, c.quick ? 64 : 256);
+                HostMat m4;
+                m4.type = QType::q4_k;
+                m4.ncols = ncols;
+                m4.nrows = nr;
+                m4.row_bytes = rb4;
+                m4.data = dst.down<std::uint8_t>(static_cast<std::size_t>(nr) * rb4);
+                const std::vector<float> wq = ref::dequantRows(m4, 0, crows);
+                for (const int nt : {4, 5, 6}) {
+                    const std::size_t qi = static_cast<std::size_t>(QType::q4_k), ni = static_cast<std::size_t>(nt - 2);
+                    hip::Function f = c.k.gemvw[6][ni][qi];
+                    int rows = wk::kGemvwRows[6];
+                    std::string kn = "gemvw_nt" + std::to_string(nt) + "v6_q4_k";
+                    if (f == nullptr) {
+                        f = c.k.gemvq_nt[ni][qi];
+                        rows = 8;
+                        kn = "gemvq_nt" + std::to_string(nt) + "_q4_k";
+                    }
+                    if (f == nullptr) {
+                        Result rs0;
+                        rs0.name = "headq q4_k head GEMV nt" + std::to_string(nt) + " present";
+                        rs0.pass = false;
+                        c.rep.add(rs0);
+                        continue;
+                    }
+                    const std::vector<float> x = c.randn(static_cast<std::size_t>(nt) * ncols);
+                    Buf dx(x), xq(static_cast<std::size_t>(nt) * ncols), xd(static_cast<std::size_t>(nt) * ncols / 32 * 4),
+                        y(static_cast<std::size_t>(nt) * nr * 4);
+                    hip::launch(c.k.quantize_q8, {cdiv(static_cast<std::uint64_t>(nt) * ncols, 256), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), xq.p(),
+                                xd.p(), nt * ncols);
+                    hip::launch(f, {cdiv(nr, rows), 1, 1}, {256, 1, 1}, 0, c.s, dst.p(), rb4, xq.p(), xd.p(), y.p(), ncols, nr, 0, DevPtr{0});
+                    c.sync();
+                    const auto hq = xq.down<std::int8_t>(static_cast<std::size_t>(nt) * ncols);
+                    const auto hd = xd.down<float>(static_cast<std::size_t>(nt) * ncols / 32);
+                    const auto got = y.down<float>(static_cast<std::size_t>(nt) * nr);
+                    std::vector<double> ry, rs;
+                    ref::gemvQ8F64(wq, crows, ncols, hq.data(), hd.data(), nt, ry, rs);
+                    std::vector<float> sub;
+                    for (int t = 0; t < nt; ++t)
+                        sub.insert(sub.end(), got.begin() + static_cast<std::ptrdiff_t>(t) * nr, got.begin() + static_cast<std::ptrdiff_t>(t) * nr + crows);
+                    c.rep.add(cmpTol("headq " + kn + " on the Q4_K head copy (" + std::to_string(crows) + " rows) vs CPU", sub, ry, rs, 1e-4, 1e-6));
+                }
             }
 
             // Q6_K -> D2 and the D2 GEMV

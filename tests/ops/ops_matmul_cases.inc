@@ -789,4 +789,68 @@ void testOpsGemmTail() {
     }
 }
 
+// v0252-headq (PLAN V1-143): the main-decode output head of a fast plan with the item headq. chooseHeadSrc gives the Q4_K
+// copy (requant_q6k_q4k at load) only when the plan has the item on AND the model's head is Q6_K with whole 256-value
+// superblocks AND the code object has the requantizer and the q4_k decode GEMV; every other input keeps the model's head
+// (precise / balance never reach here with on = true: numerics plan tests). Then the GEMV choice: the copy is a q4_k head
+// and takes the q4_k tuned table (gemv_w[q4_k]), never gemv_w_head (the q6_k head's); the q6_k head keeps its own table.
+// Fails to build before the change (no HeadqProblem / chooseHeadSrc / headQ4kBytes).
+void testHeadSrc() {
+    const kn::KernelTable k = fakeTable(true, true, false, false);
+    ops::HeadqProblem p;
+    p.on = true;
+    p.head_ty = GgmlType::q6_k;
+    p.ncols = 5120;
+    p.k_requant = true;
+    p.k_gemv_q4k = true;
+    CHECK(ops::chooseHeadSrc(p) == ops::HeadSrc::q4k_copy);
+    {
+        ops::HeadqProblem q = p;
+        q.on = false;  // the flag off (every default plan, precise, balance): the model's head
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+    }
+    for (GgmlType t : {GgmlType::q4_k, GgmlType::q8_0, GgmlType::mxfp4, GgmlType::f16, GgmlType::f32}) {
+        ops::HeadqProblem q = p;
+        q.head_ty = t;  // only a Q6_K head has a requantizer to Q4_K here (a Q4_K head is already 4-bit)
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+    }
+    {
+        ops::HeadqProblem q = p;
+        q.ncols = 5120 + 32;  // a partial superblock: requant_q6k_q4k walks whole 256-value superblocks
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+        q = p;
+        q.k_requant = false;
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+        q = p;
+        q.k_gemv_q4k = false;
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+    }
+    // bytes of the copy: Swift head 248320 x 5120 -> 20 superblocks x 144 B per row = 715.1 MB (the C file's output.weight)
+    CHECK(ops::headQ4kBytes(248320, 5120) == 248320ull * 20 * 144);
+    CHECK(ops::headQ4kBytes(248320, 5120) == 715161600ull);
+
+    // the GEMV entry of the head at the verify widths 4 / 5 / 6: the Q4_K copy takes the q4_k tuned variant, the Q6_K head its
+    // own row (here: none -> the plain multi-token / multi-row entry)
+    ops::GemvR r{};
+    r.fill(1);
+    for (int n = 6; n <= 16; ++n) r[n] = 2;
+    std::array<ops::GemvR, kn::kNTypes> w{};
+    for (int n = 4; n <= 7; ++n) w[ti(GgmlType::q4_k)][n] = 1;  // the fake object has gemvw v1 for q4_k only
+    ops::GemvR wh{};
+    const ops::GemvTune tn{&r, &w, &wh, 0};
+    const std::string q4 = std::to_string(static_cast<int>(GgmlType::q4_k)), q6 = std::to_string(static_cast<int>(GgmlType::q6_k));
+    const ops::MatShape h6 = mat(GgmlType::q6_k, 248320, 5120, true), h4 = mat(GgmlType::q4_k, 248320, 5120, true);
+    for (std::uint32_t n : {4u, 5u, 6u}) {
+        const ops::GemvPlan p6 = ops::chooseGemvTile(&h6, 1, n, k, tn);
+        const ops::GemvPlan p4 = ops::chooseGemvTile(&h4, 1, n, k, tn);
+        const std::string want6 = "gemvq_nt" + std::to_string(n) + (n >= 6 ? "r2_" : "_") + q6;
+        CHECK(nameOf(p6.f) == want6);
+        CHECK(nameOf(p4.f) == "gemvw_nt" + std::to_string(n) + "v1_" + q4 && !p4.grouped);
+        CHECK(p4.bits == ops::BitClass::q8_row && p6.bits == ops::BitClass::q8_row);  // the int8-activation class of both heads
+    }
+    // the q4_k table row is what moves the copy (wh is the q6_k head's only): a q6_k head row does not touch the copy
+    wh[4] = 1;
+    CHECK(nameOf(ops::chooseGemvTile(&h4, 1, 4, k, tn).f) == "gemvw_nt4v1_" + q4);
+}
+
 }  // namespace

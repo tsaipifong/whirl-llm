@@ -81,6 +81,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GPU_RESTRICT",  // src/hip/gpu_restrict.cpp
     "WHIRL_GV_GROUP",  // src/common/numerics.cpp
     "WHIRL_GV_NMAX",  // src/common/numerics.cpp
+    "WHIRL_HEADQ",  // src/common/numerics.cpp (v0252-headq: Q4_K copy of the output head in fast, other logits)
     "WHIRL_HEAD_CHUNK",  // src/common/numerics.cpp
     "WHIRL_HEAD_GEMVX",  // src/config/env_snapshot.cpp
     "WHIRL_HIP_DEVICE",  // src/cli/build_model.cpp

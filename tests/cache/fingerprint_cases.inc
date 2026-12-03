@@ -538,6 +538,7 @@ static void testFingerprintCoversBitsKey() {
         t.relax_moe_arm = nu::relaxMoeDefaultName(s8060);
         t.k_relax_rank = true;  // v0252-f1flip: the one-pass check on both GPUs (device::Profile::relax_rank_check)
         t.k_moe_skip = true;  // v0252-f5: both code objects have the moeskip entry points (WHIRL_MOESKIP changes bitsKey in fast)
+        t.k_head_q4k = true;  // v0252-headq: Q6_K head + requant_q6k_q4k (WHIRL_HEADQ changes bitsKey in fast, 8060S dense)
         return t;
     };
     std::vector<std::string> names;

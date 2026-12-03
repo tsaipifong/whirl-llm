@@ -187,6 +187,9 @@ void testProfiles() {
     // (screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05); the gfx1201 row is off because its shipping
     // entries replay in every mode anyway (Caps::gdn_replay, not this field)
     CHECK(!a.gdn_replay_dense_fast && b.gdn_replay_dense_fast);
+    // v0252-gdnrepbd (PLAN V1-136): BALANCE too for DENSE models on the 8060S (screen gdnrep-sb 12-01 13:18 KEEP, Swift balance
+    // tg8192 +3.04 % +-2.40; evidence speed_defaults gdn-replay-dense-balance-gfx1151); off on gfx1201 for the same reason
+    CHECK(!a.gdn_replay_dense_balance && b.gdn_replay_dense_balance);
     CHECK(!a.attn_i4qk_fast && b.attn_i4qk_fast);  // v0252-8sfp: the fast int4 Q.K^T prefill attention on the 8060S only
     // v0252-8sattn3 (PLAN V1-148): the fast int4 prefill attention with Q codes in LDS + K / V prefetch (same bits as the int4
     // kernel) on the 8060S by default since round 3; the gfx1201 object has no such kernel (WHIRL_ATTN_I4PF=0 = the old one)
