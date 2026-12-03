@@ -310,4 +310,59 @@ std::unique_ptr<DFlashW> WeightLoader::dflash(const DFlashConfig& dc) {
     return d;
 }
 
+std::unique_ptr<DSpineW> WeightLoader::dspine(const DSpineConfig& dc) {
+    auto d = std::make_unique<DSpineW>();
+    d->cfg = dc;
+    d->fc = mat("fc.weight");
+    d->enc_norm = vec("enc.output_norm.weight");
+    d->out_norm = vec("output_norm.weight");
+    d->layers.resize(dc.n_layer);
+    for (u32 il = 0; il < dc.n_layer; ++il) {
+        DSpineLayerW& w = d->layers[il];
+        auto n = [&](const char* s) { return bn(il, s); };
+        w.attn_norm = vec(n("attn_norm.weight"));
+        w.ffn_norm = vec(n("ffn_norm.weight"));
+        w.q_norm = vec(n("attn_q_norm.weight"));
+        w.k_norm = vec(n("attn_k_norm.weight"));
+        w.q = mat(n("attn_q.weight"));
+        w.k = mat(n("attn_k.weight"));
+        w.v = mat(n("attn_v.weight"));
+        w.o = mat(n("attn_output.weight"));
+        w.gate = mat(n("ffn_gate.weight"));
+        w.up = mat(n("ffn_up.weight"));
+        w.down = mat(n("ffn_down.weight"));
+        w.read = mat(n("spine_read.weight"));
+        w.write = mat(n("spine_write.weight"));
+    }
+    // [G_q; G_p; A]: one [3 rank x code_size] matrix, so the per-layer code -> (gate, predecessor gate, value) is one
+    // matmul (PORT_SPEC 1.3 "packed"); the three tensors keep their bytes, back to back
+    const char* const parts[3] = {"spine.gate_q.weight", "spine.gate_p.weight", "spine.prev.weight"};
+    const gguf::TensorInfo* tp[3];
+    for (int i = 0; i < 3; ++i) {
+        tp[i] = f_.tensor(parts[i]);
+        if (!tp[i]) throw ModelError("MissingTensor", parts[i]);
+        if (tp[i]->type != tp[0]->type || tp[i]->ne[0] != tp[0]->ne[0] || tp[i]->rows() != tp[0]->rows() || tp[i]->nbytes() == 0)
+            throw ModelError("UnsupportedTensorType", std::string(parts[i]) + ": the three spine gate matrices need one type and shape");
+    }
+    if (tp[0]->type == GgmlType::mxfp4 || k_.gemv1[ti(tp[0]->type) % n_types] == nullptr)
+        throw ModelError("UnsupportedTensorType", std::string(parts[0]) + ": no kernel for type " + gguf::typeName(tp[0]->type));
+    const u64 pb = tp[0]->nbytes();
+    const DevPtr gp = dev_.alloc(3 * pb);
+    for (int i = 0; i < 3; ++i) uploadTo(*tp[i], gp + static_cast<u64>(i) * pb);
+    d->gate_pack.ptr = gp;
+    d->gate_pack.ty = tp[0]->type;
+    d->gate_pack.ncols = static_cast<u32>(tp[0]->ne[0]);
+    d->gate_pack.nrows = static_cast<u32>(3 * tp[0]->rows());
+    d->gate_pack.row_bytes = tp[0]->rowBytes();
+    d->gate_bias = vec("spine.gate_q.bias");
+    const gguf::TensorInfo* cb = f_.tensor("spine.codebook.weight");
+    if (!cb) throw ModelError("MissingTensor", "spine.codebook.weight");
+    d->codebook.ptr = upload(*cb);
+    d->codebook.ty = cb->type;
+    d->codebook.ncols = static_cast<u32>(cb->ne[0]);
+    d->codebook.nrows = static_cast<u32>(cb->rows());
+    d->codebook.row_bytes = cb->rowBytes();
+    return d;
+}
+
 }  // namespace whirl::qwen35

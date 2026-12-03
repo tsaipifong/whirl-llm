@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 
 namespace whirl {
@@ -492,9 +493,176 @@ void DFlashConfig::validate(const Config& t, const gguf::File& f) const {
             "; the drafter lattice needs both f32 or both Q8_0");
 }
 
+// ---- DSpine drafter (v0252-dspine-p1, PLAN V1-151 U2): arch "dspine" written by tools/dspine/convert_dspine.py
+
+std::string drafterArch(const gguf::File& f) { return std::string(f.getStringOr("general.architecture", "")); }
+
+DSpineConfig DSpineConfig::fromGguf(const gguf::File& f) {
+    const std::string arch = drafterArch(f);
+    if (arch != "dspine") throw ModelError("UnsupportedArch", "draft model general.architecture = '" + arch + "' (expected dspine)");
+    auto K = [&](const char* s) { return arch + "." + s; };
+    auto need = [&](const std::string& key) {
+        if (!f.has(key)) throw ModelError("MissingKey", key);
+    };
+    auto u32 = [&](const char* s) {
+        need(K(s));
+        return static_cast<std::uint32_t>(f.getUint(K(s)));
+    };
+    auto f32 = [&](const char* s) {
+        need(K(s));
+        return static_cast<float>(f.getFloat(K(s)));
+    };
+    DSpineConfig c;
+    c.n_layer = u32("block_count");
+    c.n_embd = u32("embedding_length");
+    c.n_ff = u32("feed_forward_length");
+    c.n_head = u32("attention.head_count");
+    c.n_head_kv = u32("attention.head_count_kv");
+    c.head_dim = u32("attention.key_length");
+    c.window = u32("attention.sliding_window");
+    c.block = u32("block_size");
+    c.rope_base = f32("rope.freq_base");
+    c.eps = f32("attention.layer_norm_rms_epsilon");
+    c.code_size = u32("spine.code_size");
+    c.rank = u32("spine.rank");
+    c.spine_eps = f32("spine.eps");
+    c.head_topk = u32("spine.head_topk");
+    c.block_causal = u32("spine.block_causal");
+    for (int i = 0; i < 4; ++i) c.versions[i] = u32(kVersionKeys[i]);
+    need("tokenizer.ggml.mask_token_id");
+    c.mask_id = static_cast<std::uint32_t>(f.getUint("tokenizer.ggml.mask_token_id"));
+    need(K("target_layers"));
+    for (const std::int64_t v : f.intArray(K("target_layers"))) {
+        if (v < 0) throw ModelError("BadKey", K("target_layers"));
+        c.target_layers.push_back(static_cast<std::uint32_t>(v));
+    }
+    return c;
+}
+
+namespace {
+
+// The DSpine tensor set (PORT_SPEC section 4 names): every tensor present with exactly the shape the metadata gives,
+// matrices a type with whole blocks per row, vectors f32, and nothing else in the file (a DFlash2 selector /
+// convolution tensor or any unknown tensor is refused: the file is not the drafter the metadata describes).
+void validateDSpineTensors(const DSpineConfig& c, const Config& t, const gguf::File& f) {
+    using u64 = std::uint64_t;
+    using Shape = std::array<u64, 4>;
+    auto bad = [](const std::string& what) { throw ModelError("DraftModelMismatch", "DSpine drafter: " + what); };
+    auto fmt = [](const Shape& s) {
+        std::uint32_t nd = 4;
+        while (nd > 1 && s[nd - 1] == 1) --nd;
+        std::string r = "[";
+        for (std::uint32_t d = 0; d < nd; ++d) r += (d ? ", " : "") + std::to_string(s[d]);
+        return r + "]";
+    };
+    std::set<std::string> want;
+    auto shape = [&](const std::string& name, Shape s) -> const gguf::TensorInfo& {
+        want.insert(name);
+        const gguf::TensorInfo* ti = f.tensor(name);
+        if (!ti) bad("missing tensor " + name);
+        const Shape got = {ti->ne[0], ti->ne[1], ti->ne[2], ti->ne[3]};
+        if (got != s) bad(name + " is " + fmt(got) + ", expected " + fmt(s) + " from the drafter's metadata");
+        return *ti;
+    };
+    auto mat = [&](const std::string& name, u64 ncols, u64 nrows) -> const gguf::TensorInfo& {
+        const gguf::TensorInfo& ti = shape(name, {ncols, nrows, 1, 1});
+        if (ti.nbytes() == 0) bad(name + ": type " + gguf::typeName(ti.type) + " with row length " + std::to_string(ncols));
+        return ti;
+    };
+    auto vec = [&](const std::string& name, u64 n) {
+        const gguf::TensorInfo& ti = shape(name, {n, 1, 1, 1});
+        if (ti.type != GgmlType::f32) bad(name + ": type " + gguf::typeName(ti.type) + " (f32 expected)");
+    };
+    const u64 E = c.n_embd, HD = c.head_dim, QW = static_cast<u64>(c.n_head) * HD, KW = static_cast<u64>(c.n_head_kv) * HD;
+    const u64 F = c.n_ff, C = c.code_size, R = c.rank, NT = c.target_layers.size();
+    // fc is split into NT column blocks of E values by the ingest (shared with DFlash2, Model::dflashIngest)
+    const gguf::TensorInfo& fc = mat("fc.weight", NT * E, E);
+    if (fc.type == GgmlType::mxfp4) bad("fc.weight is MXFP4 (the drafter splits fc into column blocks; use Q8_0 / f16 / f32)");
+    if (const gguf::TypeTraits* tt = gguf::typeTraits(fc.type); !tt || E % tt->block_size != 0)
+        bad("fc.weight: type " + gguf::typeName(fc.type) + " cannot be split into column blocks of " + std::to_string(E));
+    vec("enc.output_norm.weight", E);
+    vec("output_norm.weight", E);
+    for (std::uint32_t il = 0; il < c.n_layer; ++il) {
+        auto n = [il](const char* s) { return "blk." + std::to_string(il) + "." + s; };
+        vec(n("attn_norm.weight"), E);
+        vec(n("ffn_norm.weight"), E);
+        vec(n("attn_q_norm.weight"), HD);
+        vec(n("attn_k_norm.weight"), HD);
+        mat(n("attn_q.weight"), E, QW);
+        mat(n("attn_k.weight"), E, KW);
+        mat(n("attn_v.weight"), E, KW);
+        mat(n("attn_output.weight"), QW, E);
+        mat(n("ffn_gate.weight"), E, F);
+        mat(n("ffn_up.weight"), E, F);
+        mat(n("ffn_down.weight"), F, E);
+        mat(n("spine_read.weight"), E, C);   // R_l: hidden -> code
+        mat(n("spine_write.weight"), R, E);  // W_l: rank -> hidden
+    }
+    // the three gate matrices are packed into one [3 rank x code_size] matrix at load (WeightLoader::dspine)
+    const gguf::TensorInfo& gq = mat("spine.gate_q.weight", C, R);
+    for (const char* name : {"spine.gate_p.weight", "spine.prev.weight"}) {
+        const gguf::TensorInfo& g = mat(name, C, R);
+        if (g.type != gq.type)
+            bad(std::string(name) + " is " + gguf::typeName(g.type) + ", spine.gate_q.weight " + gguf::typeName(gq.type) +
+                " (the three gate matrices are packed into one: one type)");
+    }
+    if (gq.type == GgmlType::mxfp4) bad("spine gate matrices are MXFP4 (packed rows: use f16 / f32 / Q8_0)");
+    vec("spine.gate_q.bias", R);
+    // codebook rows are read by token id (get_rows): one row per target vocabulary entry
+    const gguf::TensorInfo& cb = mat("spine.codebook.weight", C, t.n_vocab);
+    if (cb.type != GgmlType::f32 && cb.type != GgmlType::f16 && cb.type != GgmlType::q8_0)
+        bad("spine.codebook.weight is " + gguf::typeName(cb.type) + " (f32, f16 or Q8_0 expected)");
+    for (const gguf::TensorInfo& ti : f.tensors()) {
+        const std::string name(ti.name);
+        if (want.count(name)) continue;
+        if (name.rfind("selector_", 0) == 0 || name.find("conv_") != std::string::npos)
+            bad("DFlash2 tensor " + name + " in a DSpine drafter (convert the DFlash2 drafter as arch dflash)");
+        bad("unexpected tensor " + name);
+    }
+}
+
+}  // namespace
+
+void DSpineConfig::validate(const Config& t, const gguf::File& f) const {
+    auto bad = [](const std::string& what) { throw ModelError("DraftModelMismatch", "DSpine drafter: " + what); };
+    for (int i = 0; i < 4; ++i)
+        if (versions[i] != kDSpineVersion)
+            bad(std::string("dspine.") + kVersionKeys[i] + " = " + std::to_string(versions[i]) + " (this build implements version " +
+                std::to_string(kDSpineVersion) + ")");
+    if (block_causal != 1) bad("spine.block_causal = " + std::to_string(block_causal) + " (DSpine attention is block-causal: 1)");
+    if (n_embd != t.n_embd) bad("hidden size " + std::to_string(n_embd) + " != target " + std::to_string(t.n_embd));
+    if (n_layer == 0 || n_layer > kDFlashMaxLayers)
+        bad("block_count " + std::to_string(n_layer) + " (1.." + std::to_string(kDFlashMaxLayers) + " supported)");
+    if (target_layers.empty()) bad("no target layers");
+    for (const std::uint32_t l : target_layers)
+        if (l == 0 || l > t.n_layer) bad("target layer id " + std::to_string(l) + " outside 1.." + std::to_string(t.n_layer));
+    if (block < 2 || block > 16) bad("block size " + std::to_string(block) + " (2..16 supported)");
+    if (n_head == 0 || n_head_kv == 0 || n_head % n_head_kv != 0 || head_dim == 0) bad("attention heads");
+    if (head_dim % 2 != 0) bad("head_dim " + std::to_string(head_dim) + " is odd (RoPE rotates pairs)");
+    if (head_dim > 256) bad("head_dim " + std::to_string(head_dim) + " > 256 (one thread per dimension)");
+    if (n_ff == 0) bad("feed_forward_length 0");
+    if (mask_id >= t.n_vocab) bad("mask token " + std::to_string(mask_id) + " >= vocabulary " + std::to_string(t.n_vocab));
+    if (code_size == 0 || rank == 0) bad("spine.code_size / spine.rank 0");
+    // the refinement keeps head_topk candidates per row (dflash_topk: k <= 64; tencent/dspine config.py: power of two)
+    if (head_topk < 2 || head_topk > 64 || (head_topk & (head_topk - 1)) != 0)
+        bad("spine.head_topk " + std::to_string(head_topk) + " (a power of two in 2..64)");
+    // attention keys = the sliding window (DSpine: 8192, always the chunked dflash_attn_long_bc) + block
+    const std::uint64_t keys = static_cast<std::uint64_t>(window > 0 ? window : 2048) + block;
+    if (keys > static_cast<std::uint64_t>(kernels::kDFlashMaxKeys))
+        bad("attention window " + std::to_string(window) + " + block " + std::to_string(block) + " = " + std::to_string(keys) +
+            " keys > the drafter attention limit " + std::to_string(kernels::kDFlashMaxKeys));
+    validateDSpineTensors(*this, t, f);
+}
+
 std::string dflashIncompatible(const gguf::File& target, const gguf::File& draft) {
     try {
         const Config t = Config::fromGguf(target);
+        // v0252-dspine-p1: a DSpine GGUF on the --draft dflash path is recognised by its arch, checked in full and,
+        // until the DSpine forward exists, refused with what is missing (the caller warns and keeps the MTP drafts)
+        if (drafterArch(draft) == "dspine") {
+            DSpineConfig::fromGguf(draft).validate(t, draft);
+            return kDSpineForwardMissing;
+        }
         DFlashConfig::fromGguf(draft).validate(t, draft);
     } catch (const std::exception& ex) {
         return ex.what();

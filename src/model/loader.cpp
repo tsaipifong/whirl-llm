@@ -342,6 +342,12 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
 // pendLayerBytes / pendSsmOff / pendPtr, selectSeq, restoreSeqSnapshot: src/model/qwen35/kv.cpp)
 
 u64 Model::loadDrafter(const gguf::File& f, LoadStats& stats) {
+    // v0252-dspine-p1 (PLAN V1-151 U3): a DSpine drafter is dispatched by arch, validated in full (a clear error for a
+    // malformed file) and, until its forward exists (parts 2-3), refused before any VRAM is taken
+    if (drafterArch(f) == "dspine") {
+        DSpineConfig::fromGguf(f).validate(cfg, f);
+        throw ModelError("DraftModelMismatch", kDSpineForwardMissing);
+    }
     DFlashConfig dc = DFlashConfig::fromGguf(f);
     dc.validate(cfg, f);
     const std::size_t staging_len = 64u << 20;

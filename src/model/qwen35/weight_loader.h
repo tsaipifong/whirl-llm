@@ -90,6 +90,11 @@ public:
     std::optional<MtpW> mtpBlock();
     // ---- Model::loadDrafter: the DFlash2 drafter's tensors (cfg = the drafter's config, validated)
     std::unique_ptr<DFlashW> dflash(const DFlashConfig& dc);
+    // ---- the DSpine drafter's tensors (dc validated; v0252-dspine-p1 U3): the backbone like dflash() without the
+    // convolution / selector, the per-layer spine read / write, the three [rank x code_size] gate matrices packed into
+    // one allocation (gate_q, gate_p, prev rows; same type and row layout, checked by DSpineConfig::validate), the
+    // gate bias and the codebook (rows read by get_rows: no GEMV kernel needed for its type)
+    std::unique_ptr<DSpineW> dspine(const DSpineConfig& dc);
 
 private:
     const gguf::File& f_;

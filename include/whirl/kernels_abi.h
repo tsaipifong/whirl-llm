@@ -173,6 +173,8 @@
 //   dflash_attn(q, kb, vb, kc, vc, const int* cpos, int W, int B, int nh, int nkv, int hd, int qpos, int window,
 //               float scale, out)                                    (grid (nh, B), block hd; W + B <= kDFlashAttnKeys)
 //   dflash_attn_long(same arguments)                                  (W + B > kDFlashAttnKeys: chunked, online softmax)
+//   dflash_attn_bc / dflash_attn_long_bc(same arguments, int causal)  (v0252-dspine-p1: causal 0 == the two above bit
+//            for bit; causal != 0: block key j visible to query row t iff j <= t, the DSpine drafter's block-causal mask)
 //  mixture of experts:
 //   moe_logits_f32(W, x, out, R, C, n, skip)
 //   moe_topk(logits, ld, h, shw, ids, w, sg, R, K, E)
@@ -904,6 +906,7 @@ struct MiscKernels {
     F requant_q6k_q4k{}, requant_q6k_d2{}, requant_q80_q4k{};
     F copy_rows_map{};  // optional
     F dflash_conv{}, dflash_topk{}, dflash_lattice{}, dflash_walk{}, dflash_attn{}, dflash_attn_long{};  // optional (DFlash2 drafter)
+    F dflash_attn_bc{}, dflash_attn_long_bc{};  // optional (DSpine drafter: the two above + int causal, v0252-dspine-p1 U4)
     F set_tokens{}, argmax_rows{}, argmax_prob{}, draft_pick{};
     F set_rows{}, rmsnorm_q8_rows{}, argmax_rows_to{}, draft_pick_rows{};
     F draft_sample_rows{};  // optional (null: specsample skipped)
