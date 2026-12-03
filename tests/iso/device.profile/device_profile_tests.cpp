@@ -47,6 +47,9 @@ void testProfiles() {
     // the 8060S (numerics::Target::w4a4_dense_fast_profile; WHIRL_W4A4=0 = the int8-activation GEMM); the gfx1201 object has
     // no w4q kernels (0 = off)
     CHECK(a.w4a4_dense_fast == 0 && b.w4a4_dense_fast == 3);
+    // v0252-w4a4vram (PLAN V1-144): the copy form (WHIRL_W4A4=1) is the 8060S default when the carve-out holds the weight copy
+    // after the model and the KV pool (numerics::w4a4CopyPick); the gfx1201 row never takes it
+    CHECK(a.w4a4_dense_fast_copy == 0 && b.w4a4_dense_fast_copy == 1);
     CHECK(!a.attn_i4qk_fast && b.attn_i4qk_fast);  // v0252-8sfp: the fast int4 Q.K^T prefill attention on the 8060S only
     // v0252-8sattn3 (PLAN V1-148): the fast int4 prefill attention with Q codes in LDS + K / V prefetch (same bits as the int4
     // kernel) on the 8060S by default since round 3; the gfx1201 object has no such kernel (WHIRL_ATTN_I4PF=0 = the old one)

@@ -20,6 +20,7 @@
 #include <cstdlib>  // v0251-a7pol: std::strtoul (testMoepCombMode)
 #include <format>
 #include <map>
+#include <optional>  // v0252-w4a4vram: Target::w4a4_copy_room (testW4a4VramForm)
 #include <set>
 #include <sstream>
 #include <string>
@@ -92,6 +93,9 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.attn_i4qk_profile = c.prof.attn_i4qk_fast;  // v0252-8sfp (tune.cpp numericsTarget)
     t.attn_i4pf_profile = c.prof.attn_i4_qlds_pf;  // v0252-8sattn3 (tune.cpp numericsTarget)
     t.w4a4_dense_fast_profile = c.prof.w4a4_dense_fast;  // v0252-w4a4def (tune.cpp numericsTarget)
+    // v0252-w4a4vram (tune.cpp numericsTarget): the copy-form digit of the row; copy bytes / room left unknown here (= no
+    // copy), so every older table keeps the LUT default; testW4a4VramForm sets them
+    t.w4a4_copy_profile = c.prof.w4a4_dense_fast_copy;
     t.attn_pfx_profile = c.prof.attn_pfx_f16r;  // v0252-attnlat (tune.cpp numericsTarget)
     t.attn_sxn_profile = c.prof.attn_sx_nosel;  // v0252-attnsx (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
@@ -2249,6 +2253,116 @@ static void testW4a4Default() {
     NCHECK(pl(tq, "fast", {}).flags.w4a4_sim == 0u, "w4a4 default: a model without MXFP4 tensors -> off");
 }
 
+// v0252-w4a4vram (PLAN V1-144): the FORM of the fast dense MXFP4 W4A4 iu4 default by memory. numerics::w4a4CopyPick(copy
+// bytes, room) is the one rule: the copy form (WHIRL_W4A4=1: int4 weights converted once per matrix, ~0.625 B / weight) iff
+// the room is KNOWN and room >= copy bytes + w4a4_copy_margin (exactly at the margin = copy); unknown room, a short room or
+// no copy bytes = the LUT form (WHIRL_W4A4=3, the default since c8511116). The room is the GPU carve-out left after the model,
+// the KV pool and the 1.5 GiB desktop reserve (server UMA estimate); the CLI and every other load pass none. Plan cells: the
+// 8060S fast Swift plan takes parseW4a4(row copy digit 1) with room, parseW4a4(3) without; every other cell (precise /
+// balance, the R9700, the MoE model) is the plan without any room at all (flags / bitsKey / notes / log line / overrides);
+// an explicit WHIRL_W4A4 (0 / 1 / 3 / ...) and a WHIRL_W4A4_SIM value win whatever the room. Copy bytes: the Swift-1.5 27B
+// trunk shapes of the copy run's 400 "converted matrix" lines (w4a4p-pp2 sf_r1_B) sum to its measured 15204352000 B.
+// Fails to build before the change (no w4a4CopyPick / w4a4CopyBytesOf / w4a4_copy_margin / Target::w4a4_copy_* /
+// Profile::w4a4_dense_fast_copy).
+static void testW4a4VramForm() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    // the rows: the gfx1151 row takes the copy form (digit 1) when it fits; the gfx1201 row never (no w4q kernels)
+    NCHECK(dev::k_profile_gfx1151.w4a4_dense_fast_copy == 1 && dev::k_profile_gfx1201.w4a4_dense_fast_copy == 0,
+           "w4a4 copy rows: gfx1151 {} (want 1), gfx1201 {} (want 0)", dev::k_profile_gfx1151.w4a4_dense_fast_copy,
+           dev::k_profile_gfx1201.w4a4_dense_fast_copy);
+    // copy bytes per matrix = the w4qMatOf allocation (int4 codes nrows x ncols / 2 + f32 scale per 32): the log's numbers
+    NCHECK(nu::w4a4CopyBytesOf(5120, 17408) == 55705600ull && nu::w4a4CopyBytesOf(17408, 5120) == 55705600ull &&
+               nu::w4a4CopyBytesOf(1024, 5120) == 3276800ull && nu::w4a4CopyBytesOf(10240, 5120) == 32768000ull,
+           "w4a4 copy bytes per matrix");
+    const struct {
+        std::uint32_t n, rows, cols;
+    } swift[] = {{48, 10240, 5120}, {32, 1024, 5120}, {16, 12288, 5120}, {128, 17408, 5120}, {64, 5120, 17408}, {64, 5120, 6144}, {48, 6144, 5120}};
+    std::uint64_t cb = 0;
+    std::uint32_t nm = 0;
+    for (const auto& s : swift) {
+        cb += s.n * nu::w4a4CopyBytesOf(s.rows, s.cols);
+        nm += s.n;
+    }
+    NCHECK(nm == 400 && cb == 15204352000ull, "w4a4 copy bytes Swift: {} matrices {} B (want 400, 15204352000)", nm, cb);
+    const std::uint64_t M = nu::w4a4_copy_margin, G = 1ull << 30;
+    NCHECK(M == 2 * G, "w4a4 copy margin {} (want 2 GiB: 1 GiB fit margin + 1 GiB for what the carve-out estimate leaves out)", M);
+    // the pure rule, a table of budgets
+    const struct {
+        const char* name;
+        std::uint64_t bytes;
+        std::optional<std::uint64_t> room;
+        bool copy;
+    } rows[] = {
+        {"64 GB carve-out, default 262144-token pool (33.15 GiB left)", cb, static_cast<std::uint64_t>(33.15 * G), true},
+        {"exactly at the margin", cb, cb + M, true},
+        {"one byte short of the margin", cb, cb + M - 1, false},
+        {"room = the copy alone (no margin)", cb, cb, false},
+        {"32 GB carve-out, default pool (1.15 GiB left)", cb, static_cast<std::uint64_t>(1.15 * G), false},
+        {"known room 0", cb, 0ull, false},
+        {"unknown room (CLI, discrete GPU, no carve-out read)", cb, std::nullopt, false},
+        {"no copy bytes (no matrix takes the copy)", 0, 64 * G, false},
+    };
+    for (const auto& c : rows) {
+        const nu::W4a4CopyPick p = nu::w4a4CopyPick(c.bytes, c.room);
+        NCHECK(p.copy == c.copy, "w4a4 copy pick '{}': copy {} (want {})", c.name, p.copy, c.copy);
+        NCHECK(p.known == c.room.has_value() && p.margin == M && p.need == c.bytes + M && p.room == c.room.value_or(0),
+               "w4a4 copy pick '{}': known {} need {} room {} margin {}", c.name, p.known, p.need, p.room, p.margin);
+        const std::string line = nu::w4a4CopyPickLine(p, 1, 3);
+        NCHECK(line.find(c.copy ? "copy form (WHIRL_W4A4=1" : "LUT form (WHIRL_W4A4=3") != std::string::npos,
+               "w4a4 copy pick '{}': log line names the form: {}", c.name, line);
+        NCHECK(line.find("margin") != std::string::npos && line.find(std::format("{:.2f} GiB", static_cast<double>(p.need) / G)) != std::string::npos &&
+                   line.find(std::format("{:.2f} GiB", static_cast<double>(M) / G)) != std::string::npos &&
+                   (c.room ? line.find(std::format("free {:.2f} GiB", static_cast<double>(*c.room) / G)) != std::string::npos
+                           : line.find("free memory unknown") != std::string::npos),
+               "w4a4 copy pick '{}': log line has needed / free / margin: {}", c.name, line);
+    }
+    // the plan
+    const std::uint32_t v1 = *nu::parseW4a4("1"), v3 = *nu::parseW4a4("3");
+    std::size_t copy_cells = 0;
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Target t0 = target(c, model, false);  // no room: the plan before this item
+                nu::Target tr = t0, ts = t0;
+                tr.w4a4_copy_bytes = ts.w4a4_copy_bytes = cb;
+                tr.w4a4_copy_room = cb + M;      // fits (at the margin)
+                ts.w4a4_copy_room = cb + M - 1;  // short by one byte
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan d0 = pl(t0, mode, {}), dr = pl(tr, mode, {}), ds = pl(ts, mode, {});
+                NCHECK(d0.flags.w4a4_sim == (can ? v3 : 0u) && ds.flags.w4a4_sim == d0.flags.w4a4_sim,
+                       "w4a4 form {} {} {}: no / short room -> {:#x} / {:#x} (want the LUT default {:#x})", c.name, model, mode, d0.flags.w4a4_sim,
+                       ds.flags.w4a4_sim, can ? v3 : 0u);
+                NCHECK(dr.flags.w4a4_sim == (can ? v1 : 0u), "w4a4 form {} {} {}: room -> {:#x} (want {:#x})", c.name, model, mode, dr.flags.w4a4_sim,
+                       can ? v1 : 0u);
+                copy_cells += can && dr.flags.w4a4_sim == v1;
+                // nothing but w4a4_sim moves; where the default is not taken nothing at all
+                nu::Flags a = dr.flags;
+                a.w4a4_sim = d0.flags.w4a4_sim;
+                NCHECK(a == d0.flags && dr.ignored == d0.ignored && dr.overrides == d0.overrides && dr.lossy_override == d0.lossy_override &&
+                           nu::logLine(dr) == nu::logLine(d0) && ds.bitsKey() == d0.bitsKey(),
+                       "w4a4 form {} {} {}: only w4a4_sim moves with the room", c.name, model, mode);
+                NCHECK((dr.bitsKey() != d0.bitsKey()) == can, "w4a4 form {} {} {}: bitsKey changes exactly where the copy is taken", c.name, model, mode);
+                // explicit values win over the room: the plan of the same value without any room
+                for (const char* v : {"0", "", "1", "2", "3", "5", "6"}) {
+                    const nu::Plan o = pl(tr, mode, {{"W4A4", v}}), o0 = pl(t0, mode, {{"W4A4", v}});
+                    NCHECK(o.flags == o0.flags && o.bitsKey() == o0.bitsKey() && o.ignored == o0.ignored, "w4a4 form {} {} {}: explicit '{}' ignores the room",
+                           c.name, model, mode, v);
+                }
+                const nu::Plan s = pl(tr, mode, {{"W4A4_SIM", "w1dram"}}), s0 = pl(t0, mode, {{"W4A4_SIM", "w1dram"}});
+                NCHECK(s.flags == s0.flags && s.ignored == s0.ignored, "w4a4 form {} {} {}: WHIRL_W4A4_SIM wins over the room", c.name, model, mode);
+                // a row without a copy digit never takes the copy, whatever the room
+                nu::Target tn = tr;
+                tn.w4a4_copy_profile = 0;
+                NCHECK(pl(tn, mode, {}).flags == d0.flags, "w4a4 form {} {} {}: copy digit 0 -> the LUT default", c.name, model, mode);
+            }
+    NCHECK(copy_cells == 1, "w4a4 copy form taken in {} cells (want 1: 8060S fast swift)", copy_cells);
+}
+
 // v0252-8sattn3 (PLAN V1-148): the plan flag attn_i4pf picks the second int4 form of the fast gfx1151 prefill attention
 // (attn_prefill_wmma_i4p / _s_i4p: int4 Q codes in LDS + K / V register prefetch, bit-identical to attn_prefill_wmma_i4 /
 // _s_i4). It can only be on where attn_i4qk is on (fast, 8060S, MXFP4). Round 3 (default flip): device::Profile::
@@ -2969,6 +3083,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testW4a4Flag();  // v0252-w4a4p (fails to build before the change: no parseW4a4 / w4a4_iu4 / EnvValues::w4a4)
     testW4a4Variants();  // v0252-w4a4p round 2 (fails to build before the change: no w4a4_iu4_lut / w4a4_iu4_xreuse)
     testW4a4Default();  // v0252-w4a4def (fails to build before the change: no Target::w4a4_dense_fast_profile; then red while the rule is missing)
+    testW4a4VramForm();  // v0252-w4a4vram (fails to build before the change: no w4a4CopyPick / Target::w4a4_copy_room / Profile::w4a4_dense_fast_copy)
     testAttnSxnFlag();  // v0252-attnsx (fails to build before the change: no Flags::attn_sxn / Target::attn_sxn_profile)
     testAttnPfxFlag();  // v0252-attnlat (fails to build before the change: no Flags::attn_pfx / Target::attn_pfx_profile)
     testAttnI4pfFlag();  // v0252-8sattn3 (port: fails without the flag; round 3: fails while the gfx1151 row is off)
