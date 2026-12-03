@@ -278,6 +278,17 @@ void testDSpinePolicy() {
     CHECK_EQ(d::blockRows(3, 16), 4u);
     CHECK_EQ(d::blockRows(1, 16), 2u);
     CHECK_EQ(d::blockRows(0, 1), 1u);
+    // v0252-dspine-p6: the tiled attention kernel only with the kernel present, head size 128 and no WHIRL_DSPINE_ATTN_OLD;
+    // its grid covers the block rows in groups of 16
+    CHECK(d::tileAttn(true, 128, false));
+    CHECK(!d::tileAttn(true, 128, true));
+    CHECK(!d::tileAttn(false, 128, false));
+    CHECK(!d::tileAttn(true, 256, false));
+    CHECK(!d::tileAttn(true, 64, false));
+    CHECK_EQ(d::tileAttnRowBlocks(16), 1u);
+    CHECK_EQ(d::tileAttnRowBlocks(2), 1u);
+    CHECK_EQ(d::tileAttnRowBlocks(17), 2u);
+    CHECK_EQ(d::tileAttnRowBlocks(32), 2u);
     // candidate ordering: ascending ids per row (key order in, as dflash_topk writes it), senders = anchor row, then rows i-1
     {
         const int n = 3, K = 4;

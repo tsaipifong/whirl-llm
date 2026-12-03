@@ -139,7 +139,7 @@ void testDflash(Ctx& c) {
     // causal: -1 = the DFlash2 kernels (no causal argument); 0 / 1 = the U4 kernels dflash_attn_bc / dflash_attn_long_bc
     // (v0252-dspine-p1) with that flag; with 1 the CPU reference hides block key j from row t when j > t
     auto attnCase = [&](const char* what, const auto& fn, int B, int W, int window, int qpos, auto cposOf, std::vector<float>* got_out,
-                        int causal = -1) {
+                        int causal = -1, bool tile = false) {
         const int nh = 32, nkv = 8, hd = 128;
         const std::vector<float> q = c.randn(static_cast<std::size_t>(B) * nh * hd), kb = c.randn(static_cast<std::size_t>(B) * nkv * hd),
                                  vb = c.randn(static_cast<std::size_t>(B) * nkv * hd), kc = c.randn(static_cast<std::size_t>(W) * nkv * hd),
@@ -148,7 +148,10 @@ void testDflash(Ctx& c) {
         for (int i = 0; i < W; ++i) cpos[static_cast<std::size_t>(i)] = cposOf(i);
         Buf dq(q), dkb(kb), dvb(vb), dkc(kc), dvc(vc), dcp(cpos), dout(q.size() * 4);
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        if (causal < 0)
+        if (tile)  // v0252-dspine-p6 dflash_attn_tile_bc / _pf_bc: grid (nh, ceil(B / 16)), block 256 (dspine_policy.h tileAttn)
+            hip::launch(fn, {static_cast<unsigned>(nh), static_cast<unsigned>((B + 15) / 16), 1}, {256, 1, 1}, 0, c.s, dq.p(), dkb.p(),
+                        dvb.p(), dkc.p(), dvc.p(), dcp.p(), W, B, nh, nkv, hd, qpos, window, scale, dout.p(), causal);
+        else if (causal < 0)
             hip::launch(fn, {static_cast<unsigned>(nh), static_cast<unsigned>(B), 1}, {static_cast<unsigned>(hd), 1, 1}, 0, c.s, dq.p(),
                         dkb.p(), dvb.p(), dkc.p(), dvc.p(), dcp.p(), W, B, nh, nkv, hd, qpos, window, scale, dout.p());
         else
@@ -263,6 +266,54 @@ void testDflash(Ctx& c) {
         // DSpine's shape: window 8192 + block 16 = 8208 keys (4 chunks), context rows partly outside the window
         attnCase("dflash_attn_long_bc causal 1 vs CPU block-causal loop (DSpine: ring 8192, window 8192, block 16, 4 chunks)",
                  c.k.dflash_attn_long_bc, 16, 8192, 8192, 9000, [](int i) { return i % 31 == 7 ? -1 : 700 + i; }, nullptr, 1);
+    }
+    // ---- v0252-dspine-p6: the tiled DSpine attention (dflash_attn_tile_bc, and its prefetch twin dflash_attn_tile_pf_bc) vs the
+    // CPU on the shapes above: DSpine's 8192 ring (rows empty / in the window), a window that cuts between the block's rows
+    // (ring 256, window 200), causal 0, a first part with no visible key (tiles skipped), a ring only partly filled (ring 8192,
+    // 2048 rows: the production state below 8k of context), and block widths 3 / 8 / 16 (DSpine runs width + 1 rows; a row past B
+    // must not be written). Both kernels on the same inputs must agree bit for bit (same arithmetic, only the load timing differs).
+    {
+        struct TK {
+            const char* name;
+            hip::Function fn;
+        };
+        const TK tks[] = {{"dflash_attn_tile_bc", c.k.dflash_attn_tile_bc}, {"dflash_attn_tile_pf_bc", c.k.dflash_attn_tile_pf_bc}};
+        auto cpos256t = [](int i) { return i % 17 == 3 ? -1 : (i < 250 ? 50 + i : 300 + i - 250); };
+        auto cpos4096t = [](int i) { return i % 29 == 5 ? -1 : (i < 4090 ? 950 + i : 5000 + i); };
+        auto cpos0t = [](int i) { return i < 2304 ? -1 : 4000 + i; };
+        auto cposDs = [](int i) { return i % 31 == 7 ? -1 : 700 + i; };
+        auto cposFill = [](int i) { return i < 2048 ? i : -1; };
+        std::vector<float> out[2][7];
+        for (int v = 0; v < 2; ++v) {
+            const TK& tk = tks[v];
+            if (!tk.fn) {
+                c.rep.add(passFail(std::string(tk.name) + " present in the code object", !static_cast<bool>(c.k.dflash_attn_long_bc), 1,
+                                   std::string(tk.name) + " missing while dflash_attn_long_bc is present"));
+                continue;
+            }
+            const std::string n = tk.name;
+            c.rng.seed(95);
+            attnCase((n + " causal 1 vs CPU (DSpine: ring 8192, window 8192, block 16)").c_str(), tk.fn, 16, 8192, 8192, 9000, cposDs, &out[v][0], 1, true);
+            c.rng.seed(96);
+            attnCase((n + " causal 1 vs CPU (ring 256 with empty / future / out-of-window rows, window 200, block 8)").c_str(), tk.fn, 8, 256, 200,
+                     300, cpos256t, &out[v][1], 1, true);
+            c.rng.seed(97);
+            attnCase((n + " causal 0 vs CPU (ring 4096, window 4096, block 16)").c_str(), tk.fn, 16, 4096, 4096, 5000, cpos4096t, &out[v][2], 0, true);
+            c.rng.seed(98);
+            attnCase((n + " causal 1 vs CPU (ring 4096, first 2304 rows empty, no window)").c_str(), tk.fn, 16, 4096, 0, 9000, cpos0t, &out[v][3], 1,
+                     true);
+            c.rng.seed(99);
+            attnCase((n + " causal 1 vs CPU (ring 8192 filled to 2048, block 16)").c_str(), tk.fn, 16, 8192, 8192, 2048, cposFill, &out[v][4], 1, true);
+            c.rng.seed(100);
+            attnCase((n + " causal 1 vs CPU (ring 8192 filled to 2048, block 3)").c_str(), tk.fn, 3, 8192, 8192, 2048, cposFill, &out[v][5], 1, true);
+            c.rng.seed(101);
+            attnCase((n + " causal 1 vs CPU (ring 256, window 200, block 16, window cuts between rows)").c_str(), tk.fn, 16, 256, 200, 300, cpos256t,
+                     &out[v][6], 1, true);
+        }
+        if (c.k.dflash_attn_tile_bc && c.k.dflash_attn_tile_pf_bc)
+            for (int i = 0; i < 7; ++i)
+                c.rep.add(cmpExact("dflash_attn_tile_pf_bc == dflash_attn_tile_bc bitwise (case " + std::to_string(i) + ")", out[1][i], out[0][i],
+                                   Kind::invariant));
     }
     // ---- selector lattice (f32 and Q8_0 codebooks) and the walk
     {

@@ -1338,23 +1338,39 @@ void benchDfattn(Env& e) {
     };
     const Shape shapes[] = {{ring, 0},    {ring, 512},  {ring, 1024}, {ring, 2048}, {ring, 3072},
                             {ring, 4096}, {ring, 8192}, {2048, 2048}, {3072, 3072}, {4096, 4096}};
+    // v0252-dspine-p6: the same cells for the tiled kernels (grid (nh, ceil(B / 16)), block 256; absent from an older object:
+    // no row). The cell name carries the kernel: dspine.ring<W>.fill<F> = dflash_attn_long_bc (the p5 names, unchanged),
+    // tile.ring<W>.fill<F> = dflash_attn_tile_bc, tilepf.ring<W>.fill<F> = dflash_attn_tile_pf_bc.
+    struct Kern {
+        const char *name, *tag;
+        hip::Function fn;
+        bool tile;
+    };
+    const Kern kerns[] = {{"dflash_attn_long_bc", "dspine", c.k.dflash_attn_long_bc, false},
+                          {"dflash_attn_tile_bc", "tile", c.k.dflash_attn_tile_bc, true},
+                          {"dflash_attn_tile_pf_bc", "tilepf", c.k.dflash_attn_tile_pf_bc, true}};
+    for (const Kern& kn : kerns)
     for (const Shape sh : shapes) {
+        if (!kn.fn) continue;
         const int W = sh.W, fill = sh.fill, qpos = fill;
         std::vector<int> cpos(static_cast<std::size_t>(W), -1);
         for (int p = 0; p < fill; ++p) cpos[static_cast<std::size_t>(p % W)] = p;
         auto dcp = std::make_shared<Buf>(cpos);
         Cell k;
-        k.ci = e.info("dfattn", "dflash_attn_long_bc", "dspine.ring" + std::to_string(W) + ".fill" + std::to_string(fill),
+        k.ci = e.info("dfattn", kn.name, std::string(kn.tag) + ".ring" + std::to_string(W) + ".fill" + std::to_string(fill),
                       "nh32_nkv8_hd128_B16_W" + std::to_string(W) + "_fill" + std::to_string(fill) + "_causal1");
         k.ci.settings = e.settings(ring_bytes * static_cast<std::uint64_t>(R), R) + ";window=" + std::to_string(window);
         // unique bytes per launch: the visible context K / V rows of the 8 KV groups + the block's K / V, q, out
         k.ci.bytes = 2.0 * fill * kvw * 4 + 2.0 * B * kvw * 4 + 2.0 * q.size() * 4;
         k.ci.flops = 4.0 * nh * B * (fill + B) * hd;
-        k.kernel = "dflash_attn_long_bc";
-        k.fa = c.k.dflash_attn_long_bc;
-        k.call = [&c, dq, dkb, dvb, out, kcs, vcs, dcp, W, qpos, scale](hip::Function f, std::uint64_t r) {
+        k.kernel = kn.name;
+        k.fa = kn.fn;
+        const bool tile = kn.tile;
+        k.call = [&c, dq, dkb, dvb, out, kcs, vcs, dcp, W, qpos, scale, tile](hip::Function f, std::uint64_t r) {
             const std::size_t i = static_cast<std::size_t>(r % kcs->size());
-            hip::launch(f, {static_cast<unsigned>(nh), static_cast<unsigned>(B), 1}, {static_cast<unsigned>(hd), 1, 1}, 0, c.s, dq->p(), dkb->p(),
+            const hip::Dim3 grid{static_cast<unsigned>(nh), static_cast<unsigned>(tile ? (B + 15) / 16 : B), 1};
+            const hip::Dim3 block{tile ? 256u : static_cast<unsigned>(hd), 1, 1};
+            hip::launch(f, grid, block, 0, c.s, dq->p(), dkb->p(),
                         dvb->p(), (*kcs)[i].p(), (*vcs)[i].p(), dcp->p(), W, B, nh, nkv, hd, qpos, window, scale, out->p(), 1);
         };
         k.run = [&c, &k, out, &q](hip::Function f) {
@@ -1407,7 +1423,7 @@ void benchDfattn(Env& e) {
                         sc[(static_cast<std::size_t>(t) * nh + h) * hd + d] = a / l;
                     }
                 }
-            return cmpTol("dflash_attn_long_bc vs CPU block-causal attention", got, ref, sc, 1e-4, 1e-6);
+            return cmpTol("vs CPU block-causal attention", got, ref, sc, 1e-4, 1e-6);
         };
         runCell(e, k);
     }
