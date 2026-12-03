@@ -141,6 +141,29 @@ void testDflashPolicy() {
         w.clear();
         envm = {{"DFLASH_PMIN", "0.1.2"}};
         CHECK(d::parseParams(env, w).p_min == 0.0f && w.size() == 1);
+        w.clear();
+        // v0252-dspine-p7: WHIRL_DFLASH_WIDTH = the most drafts per cycle (0 / unset = no cap; 0 or a non-number is refused)
+        // (the map still held DFLASH_PMIN=0.1.2 from the case above: every call added its warning - start from an empty map)
+        envm.clear();
+        CHECK(d::parseParams(env, w).width == 0 && w.empty());
+        envm = {{"DFLASH_WIDTH", "6"}};
+        CHECK(d::parseParams(env, w).width == 6 && !d::parseParams(env, w).width_auto && w.empty());
+        envm = {{"DFLASH_WIDTH", "auto"}};
+        CHECK(d::parseParams(env, w).width_auto && d::parseParams(env, w).width == 0 && w.empty());
+        envm.clear();
+        CHECK(!d::parseParams(env, w).width_auto);
+        for (const char* bad : {"0", "-2", "x", ""}) {
+            envm = {{"DFLASH_WIDTH", bad}};
+            CHECK(d::parseParams(env, w).width == 0);
+            CHECK(w.size() == 1 && w[0].find("WHIRL_DFLASH_WIDTH") != std::string::npos);
+            w.clear();
+        }
+        // the cap on the engine's per-slot draft limit
+        CHECK_EQ(d::capDraftWidth(15, 0), 15u);
+        CHECK_EQ(d::capDraftWidth(15, 6), 6u);
+        CHECK_EQ(d::capDraftWidth(4, 6), 4u);
+        CHECK_EQ(d::capDraftWidth(0, 6), 0u);
+        CHECK_EQ(d::capDraftWidth(15, 1), 1u);
     }
     // capture rows / ring: the window (2048 without one), the batch caps the capture
     {

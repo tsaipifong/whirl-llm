@@ -35,6 +35,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_DFLASH_NMIN",  // include/whirl/dflash_policy.h
     "WHIRL_DFLASH_PMIN",  // include/whirl/dflash_policy.h
     "WHIRL_DFLASH_WARM",  // include/whirl/dflash_policy.h
+    "WHIRL_DFLASH_WIDTH",  // include/whirl/dflash_policy.h (v0252-dspine-p7: most drafts per cycle; drafts only, hashed like WHIRL_DFLASH_PMIN)
     "WHIRL_DQ4_DYN",  // src/common/numerics.cpp
     "WHIRL_DQ4_MINKEYS",  // src/common/numerics.cpp (v0252-8sq4 F8 split: another q4 decode partition in fast; hashed like FD_SPLITS)
     "WHIRL_DQ4_ORDER",  // src/common/numerics.cpp (v0252-8sq4 F8 order: attn_dq4o, same partials; hashed like DQ4_DYN)

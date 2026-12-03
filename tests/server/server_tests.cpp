@@ -2599,6 +2599,87 @@ void testDSpineGreedy() {
     }
 }
 
+// v0252-dspine-p7 (PLAN V1-153, dspine_width_cap): WHIRL_DFLASH_WIDTH=N (EngineOptions::dfl_width) caps the drafts per cycle,
+// so a DSpine drafter runs at most N + 1 rows and the verify at most N + 1 rows. Correctness check of speculative
+// verification, not a mode-quality bar: the output equals the plain decode (the mock's greedy reference) at every width.
+void testDSpineWidthCap() {
+    for (std::uint32_t cap : {1u, 4u, 8u, 15u, 40u}) {
+        for (double miss : {0.0, 0.3}) {
+            ServerSetup su = dflashSetup(false);
+            su.mc.dfl_block = 16;
+            su.mc.dfl_causal = true;
+            su.mc.dfl_miss = miss;
+            su.eo.dfl_width = cap;
+            TestServer srv(su);
+            for (std::uint32_t n : {5u, 700u}) {
+                const auto p = makePrompt(n, 90 + n + cap);
+                const auto ref = srv.model().greedyReference(p, 100, true);
+                auto r = srv.post("/v1/completions", completionBody(p, 100, n == 700));
+                CHECK_EQ(r.status, 200);
+                CHECK_EQ(n == 700 ? streamText(r, false) : completionText(r), decode(ref));
+            }
+            const Engine::Stats st = srv.engine().stats();
+            const std::uint32_t eff = std::min(cap, 15u);  // block 16: at most 15 drafts whatever the cap
+            CHECK(st.dfl_cycles > 0);
+            CHECK(st.dfl_drafted <= st.dfl_cycles * eff);
+            CHECK_EQ(srv.model().dflWidthZero(), 0u);
+            CHECK_EQ(srv.model().dflWidthOver(), 0u);
+            CHECK(srv.model().dflWidthMax() >= 1 && srv.model().dflWidthMax() <= eff);
+            if (miss == 0.0) CHECK_EQ(srv.model().dflWidthMax(), eff);  // the cap is reached (room for a whole block)
+            CHECK_EQ(srv.model().poison(), 0u);
+            CHECK_EQ(srv.model().dflBad(), 0u);
+        }
+    }
+}
+
+// v0252-dspine-p7 (PLAN V1-153, dspine_width_auto): WHIRL_DFLASH_WIDTH=auto (EngineOptions::dfl_width_auto) picks each
+// slot's drafts per cycle with spec::pickDrafts on its DFlash acceptance and the measured DFlash cycle times.
+// (a) the rule itself on DSpine-like numbers: acceptance 0.8 per position; a cycle cost that doubles from 1 to 15 drafts
+//     picks a middle width, a flat cost picks the whole block, a steep one a short width.
+// (b) the engine: output equals the plain decode (greedy reference) - a correctness check of speculative verification, not a
+//     mode-quality bar - and every width stays in 1 .. 15.
+void testDSpineWidthAuto() {
+    {
+        qwen35::DraftAccept acc;
+        for (auto& a : acc.alpha) a = 0.8f;
+        const qwen35::DraftAccept* accs[1] = {&acc};
+        auto pickWith = [&](float slope) {
+            qwen35::DraftTiming tm;
+            for (std::uint32_t w = 1; w <= 15; ++w) tm.update(w, 80.0f + slope * static_cast<float>(w));
+            return qwen35::pickDrafts(accs, tm, 15, 0, 0);
+        };
+        const std::uint32_t mid = pickWith(84.0f / 15.0f), flat = pickWith(0.0f), steep = pickWith(40.0f);
+        CHECK(mid >= 5 && mid <= 10);
+        CHECK_EQ(flat, 15u);
+        CHECK(steep >= 1 && steep < mid);
+        if (g_verbose) std::printf("  dspine_width_auto: picks mid %u flat %u steep %u\n", mid, flat, steep);
+    }
+    for (double miss : {0.0, 0.3}) {
+        ServerSetup su = dflashSetup(false);
+        su.mc.dfl_block = 16;
+        su.mc.dfl_causal = true;
+        su.mc.dfl_miss = miss;
+        su.eo.dfl_width_auto = true;
+        TestServer srv(su);
+        for (std::uint32_t n : {5u, 700u, 1500u}) {
+            const auto p = makePrompt(n, 130 + n);
+            const auto ref = srv.model().greedyReference(p, 120, true);
+            auto r = srv.post("/v1/completions", completionBody(p, 120, n == 700));
+            CHECK_EQ(r.status, 200);
+            CHECK_EQ(n == 700 ? streamText(r, false) : completionText(r), decode(ref));
+        }
+        const Engine::Stats st = srv.engine().stats();
+        CHECK(st.dfl_cycles > 0);
+        CHECK(st.dfl_drafted > 0);
+        CHECK_EQ(srv.model().dflWidthZero(), 0u);
+        CHECK_EQ(srv.model().dflWidthOver(), 0u);
+        CHECK(srv.model().dflWidthMax() >= 1 && srv.model().dflWidthMax() <= 15);
+        CHECK_EQ(srv.model().poison(), 0u);
+        CHECK_EQ(srv.model().dflBad(), 0u);
+        CHECK_EQ(srv.model().dflStale(), 0u);
+    }
+}
+
 // DFlash2 drafts: outputs == the greedy reference, the drafter context only ever holds the
 // sequence's own rows, drafts are used and mostly accepted
 void testDFlashGreedy() {
@@ -9990,6 +10071,8 @@ int main(int argc, char** argv) {
         {"seg_join_min", testSegJoinMin},  // v0252-precfix
         {"dflash_greedy", testDFlashGreedy},
         {"dspine_greedy", testDSpineGreedy},  // v0252-dspine-p3
+        {"dspine_width_cap", testDSpineWidthCap},  // v0252-dspine-p7
+        {"dspine_width_auto", testDSpineWidthAuto},  // v0252-dspine-p7
         {"dflash_relax_exact", testDFlashRelaxExact},
         {"relax_mtp_runner_up", testRelaxMtpRunnerUp},  // arch025-mutgap2
         {"relax_one_pass", testRelaxOnePass},  // v0252-f1
