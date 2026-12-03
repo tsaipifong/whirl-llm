@@ -277,6 +277,20 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
             }
         }
         for (int ci = 0; ci < static_cast<int>(kGemmCfgs.size()); ++ci) k.gemmc[ci][i] = L.opt(gemmcName(t, ci));
+        // v0252-w4a4k2: the W4A4 fake-quant arm (gfx1151 object only; null elsewhere: the numerics flag is gfx1151-only too)
+        for (std::size_t g = 0; g < k.w4s_dq.size(); ++g) k.w4s_dq[g] = L.opt(kW4sDqNames[g]);
+        for (std::size_t g = 0; g < k.w4s_dqg.size(); ++g) k.w4s_dqg[g] = L.opt(kW4sDqgNames[g]);  // round 3
+        k.w4s_gterms = L.opt("w4s_gain_terms");
+        k.w4s_qx = L.opt("w4s_quant_x16");
+        // v0252-w4a4p: the product W4A4 iu4 GEMM (gfx1151 object only)
+        k.w4q_wc = L.opt("w4q_wconv_mxfp4");
+        k.w4q_qx = L.opt("w4q_quant_x");
+        k.w4q_gemm = L.opt("w4q_gemm");
+        k.w4q_qxm = L.opt("w4q_quant_xm");  // round 2: the LUT form
+        k.w4q_gemm_m = L.opt("w4q_gemm_m");
+        k.w4q_gemm_m2 = L.opt("w4q_gemm_m2");  // round 2b: the 256-token tile
+        k.w4q_gemm_m8 = L.opt("w4q_gemm_m8");  // round 3: the 192-VGPR LUT GEMM
+        k.w4q_gemm_mp = L.opt("w4q_gemm_mp");  // v0252-w4a4lut: the remap in the compute phase
         k.gemvq[i] = L.opt("gemvq_mxfp4");
         for (int nt = 2; nt <= kMaxSmallBatch; ++nt) {
             k.gemvq_nt[nt - 2][i] = L.opt(gemvqNtName(t, nt, false));

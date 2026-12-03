@@ -167,6 +167,12 @@ struct EnvValues {
     // v0252-8sq5 (PLAN V1-109; fast only): dq4_splits (WHIRL_DQ4_SPLITS: the q4 decode / verify split count; "auto" = the
     // device profile's measured table, "0" / "" = today's rule, 1..256 = that count; class F: another partition)
     Raw dq4_splits;
+    // v0252-w4a4k2 (PLAN V1-144 K2): w4a4_sim (WHIRL_W4A4_SIM, the W4A4 fake-quant research arm of the fast gfx1151 dense prefill
+    // GEMM; parseW4a4Sim; fast only, gfx1151, dense MXFP4 models; default off; Plan::ignored notes it where it is not taken)
+    Raw w4a4_sim;
+    // v0252-w4a4p (PLAN V1-144 round 1): w4a4 (WHIRL_W4A4=1: the PRODUCT W4A4 iu4 GEMM of the fast gfx1151 dense prefill =
+    // Flags::w4a4_sim = wga | w4a4_iu4; parseW4a4; fast only, gfx1151, dense MXFP4 models; default off)
+    Raw w4a4;
     // v0252-headq (PLAN V1-143): headq (WHIRL_HEADQ: "0" / "" off, any other value requests the fast item headq, the Q4_K copy
     // of the output head; fast-only through applyFastOnlyOverride - precise / balance: plan untouched, one Plan::ignored note)
     Raw headq;
@@ -177,7 +183,7 @@ struct EnvValues {
         const char* name;  // without the WHIRL_ prefix
         Raw EnvValues::* field;
     };
-    static constexpr std::size_t n_fields = 53;  // v0252-headq: + headq (52 -> 53)  // v0252-attnsx: + attn_sxn (51 -> 52)  // v0252-attnlat: + attn_pfx (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 55;  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -284,6 +290,17 @@ struct Target {
     bool attn_i4qk_profile = false;
     // v0252-8sattn3 (PLAN V1-148): device::Profile::attn_i4_qlds_pf (opt-in on both rows): the int4 Q-in-LDS + prefetch form
     bool attn_i4pf_profile = false;
+    // v0252-w4a4def (PLAN V1-144): device::Profile::w4a4_dense_fast - the WHIRL_W4A4 digit a fast dense MXFP4 plan takes when
+    // WHIRL_W4A4 is unset (0 = off; the gfx1151 row 3)
+    std::uint32_t w4a4_dense_fast_profile = 0;
+    // v0252-w4a4vram (PLAN V1-144): the form of that default by memory (w4a4CopyPick). w4a4_copy_profile = device::Profile::
+    // w4a4_dense_fast_copy (the digit taken instead when the copy fits; 0 = never, the gfx1151 row 1); w4a4_copy_bytes = the
+    // converted copies this model would add (w4a4CopyBytesOf over the matrices the copy form takes, Context::w4qCopyBytes);
+    // w4a4_copy_room = the GPU memory left after the model, the KV pool and every other load-time allocation, as the load
+    // estimated it (the server on an integrated GPU: carve-out minus its UMA estimate; nullopt = unknown -> the LUT form)
+    std::uint32_t w4a4_copy_profile = 0;
+    std::uint64_t w4a4_copy_bytes = 0;
+    std::optional<std::uint64_t> w4a4_copy_room;
     // v0252-attnlat (PLAN V1-148): device::Profile::attn_pfx_f16r (opt-in, off on both rows): the one-clause f16 prefill attention
     bool attn_pfx_profile = false;
     // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (on in the gfx1151 row, round 5): attn_sxn<NP> for attn_sx<NP>
@@ -477,7 +494,67 @@ struct ItemState {
     X(B, attn_i4pf, false, "")                                       X(B, attn_pfx, false, "")                                    \
     X(B, attn_sxn, false, "")                                    \
     X(U, moep_guw, 0, "")                                            X(B, moep_dhs, false, "")                                        X(U, moep_dna, 0, "")                                            X(B, moep_fq, false, "")                                         X(B, dq4_order, false, "")                                       X(U, dq4_min_keys, 0, "")                                    \
-    X(U, dq4_splits, 0, "")
+    X(U, dq4_splits, 0, "")                                          X(U, w4a4_sim, 0, "")
+
+// v0252-w4a4k2 (PLAN V1-144 K2): Flags::w4a4_sim bits (WHIRL_W4A4_SIM): w = the weights re-quantized per 32 to the int4 grid
+// (MatmulKernels::w4s_dq), a = the activations round-tripped per 32 through int4 with step amax / 7, am = the same with the
+// MSE-best step (w4s_quant_x16 mse 1). kernels/shared/gemm_w4a4_sim.h has the math.
+inline constexpr std::uint32_t w4a4_sim_w = 1, w4a4_sim_a = 2, w4a4_sim_am = 4;
+// round 2 (2026-11-26): the weight grid of the w half in bits 8..10 (w4a4_sim >> w4a4_sim_grid_shift & 7): 0 = w (the 6/7 grid),
+// 1 = w1 (step one e2m1 unit, halves up), 2 = w1e (halves to even), 3 = w1d (halves dithered by K parity), 4 = wb (per block
+// the better of w and w1); kernels/shared/gemm_w4a4_sim.h, MatmulKernels::w4s_dq[grid]
+inline constexpr std::uint32_t w4a4_sim_grid_shift = 8;
+// round 3 (2026-11-27): least-squares gain of the w half: g = one gain per weight tensor (bit 11), r = one per output row
+// (bit 12); written right after the weight token (wg, w1dr, wbra, ...); at most one; never without a weight token
+inline constexpr std::uint32_t w4a4_sim_g = 0x800, w4a4_sim_r = 0x1000;
+// value = [weight token][activation token] or "1" (= "wa"); weight token w | w1 | w1e | w1d | wb (with w set and the grid
+// above), activation token a | am; e.g. "w1", "w1ea", "wbam", "a", "am"; "0" / "" -> 0 (off); anything else -> nullopt (invalid)
+std::optional<std::uint32_t> parseW4a4Sim(std::string_view s);
+// v0252-w4a4p (PLAN V1-144 round 1): bit w4a4_iu4 of Flags::w4a4_sim = run the PRODUCT W4A4 iu4 GEMM (kernels/gfx1151/gemm_w4a4q.hip,
+// math kernels/shared/gemm_w4a4_prod.h) wherever ops::w4a4Takes accepts the matrix; every other matrix of the arm keeps the
+// sim path of the same value. Set only by WHIRL_W4A4=1, always together with its reference arm wga (w4a4_sim_wga).
+inline constexpr std::uint32_t w4a4_iu4 = 0x10000;
+// round 2 (v0252-w4a4p r2): variants of the product GEMM, each with its own WHIRL_W4A4 value (screen arms on one exe):
+// w4a4_iu4_lut = the LUT form (MatmulKernels::w4q_qxm / w4q_gemm_m read the MXFP4 matrix in the loop: no converted weight
+// copy; ops::w4a4LutTakes), w4a4_iu4_xreuse = the packed activations of the LUT form reused inside one matmulGroup. Both
+// keep round 1's codes, scales and fold order: the outputs are bitwise WHIRL_W4A4=1's (kt rows, unit test_w4q_m_fold).
+inline constexpr std::uint32_t w4a4_iu4_lut = 0x20000, w4a4_iu4_xreuse = 0x40000;
+// round 2b: w4a4_iu4_wide = the LUT GEMM on the 256-token tile (MatmulKernels::w4q_gemm_m2: 512 threads; each remapped weight
+// stage serves twice the tokens); the same bits as w4q_gemm_m (kt rows)
+inline constexpr std::uint32_t w4a4_iu4_wide = 0x80000;
+// round 3 (v0252-w4a4r3): w4a4_iu4_occ8 = the LUT GEMM with its per-32-block loop kept rolled (MatmulKernels::w4q_gemm_m8:
+// 191 VGPRs -> 8 waves per SIMD, 4 blocks per WGP instead of 3); the same fold order, so the same bits as w4q_gemm_m (kt rows)
+inline constexpr std::uint32_t w4a4_iu4_occ8 = 0x100000;
+// v0252-w4a4lut: w4a4_iu4_rpipe = the LUT GEMM with the MXFP4 -> int4 level remap in the compute phase instead of the
+// barrier-serialized store phase (MatmulKernels::w4q_gemm_mp); the same LDS bytes and fold order, so the same bits as
+// w4q_gemm_m (kt rows)
+inline constexpr std::uint32_t w4a4_iu4_rpipe = 0x200000;
+inline constexpr std::uint32_t w4a4_sim_wga = w4a4_sim_w | w4a4_sim_g | w4a4_sim_a;  // grid w (0), tensor gain, absmax activations
+// WHIRL_W4A4 values: "1" -> w4a4_sim_wga | w4a4_iu4; "2" -> + w4a4_iu4_lut; "3" -> + w4a4_iu4_lut | w4a4_iu4_xreuse (round 2); "4" -> "3" + w4a4_iu4_wide (round 2b);
+// "5" -> "3" + w4a4_iu4_occ8 (round 3); "6" -> "3" + w4a4_iu4_rpipe (v0252-w4a4lut);
+// "0" / "" -> 0 (off); anything else -> nullopt (invalid)
+std::optional<std::uint32_t> parseW4a4(std::string_view s);
+
+// v0252-w4a4vram (PLAN V1-144): the copy form or the LUT form of the fast dense MXFP4 W4A4 iu4 DEFAULT (WHIRL_W4A4 unset; an
+// explicit value is never overridden). Bytes of one matrix's converted copy (Context::w4qMatOf: int4 codes nrows x ncols / 2 +
+// one f32 scale per 32 weights; 55705600 for 5120 x 17408):
+constexpr std::uint64_t w4a4CopyBytesOf(std::uint64_t nrows, std::uint64_t ncols) { return nrows * ncols / 2 + nrows * (ncols / 32) * 4; }
+// Margin kept free besides the copy: 1 GiB (the fit margin of qwen35::dqCopyFits and llama.cpp common_fit_params) + 1 GiB for
+// what the carve-out estimate leaves out (the prefill attention f16 KV copy, <= 0.5 GiB at 262144 keys on Swift; the copy form's
+// own overhead beyond these bytes, measured 0.05 GiB: 14.21 GiB over the LUT form for 14.16 GiB of copies, w4a4p-pp2).
+inline constexpr std::uint64_t w4a4_copy_margin = 2ull << 30;
+struct W4a4CopyPick {
+    bool copy = false;         // take the copy form
+    bool known = false;        // the room was known
+    std::uint64_t need = 0;    // copy bytes + margin
+    std::uint64_t room = 0;    // the room given (0 when unknown)
+    std::uint64_t margin = 0;  // w4a4_copy_margin
+};
+// The one rule: copy iff the room is known, there are copy bytes and room >= copy bytes + w4a4_copy_margin.
+W4a4CopyPick w4a4CopyPick(std::uint64_t copy_bytes, std::optional<std::uint64_t> room);
+// The load-log line of a pick ("w4a4 iu4 form: ..." with needed / free / margin in GiB); copy_digit / lut_digit = the
+// WHIRL_W4A4 values of the two forms (the row's w4a4_dense_fast_copy / w4a4_dense_fast).
+std::string w4a4CopyPickLine(const W4a4CopyPick& p, std::uint32_t copy_digit, std::uint32_t lut_digit);
 
 struct Flags {
 #define WHIRL_NF_B bool

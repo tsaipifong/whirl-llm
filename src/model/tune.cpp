@@ -901,6 +901,18 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.attn_sxn_profile = prof.attn_sx_nosel;  // v0252-attnsx: attn_sxn<NP> for attn_sx<NP> (flag attn_sxn; the 8060S default since round 5)
     t.attn_pfx_profile = prof.attn_pfx_f16r;  // v0252-attnlat: the one-clause f16 prefill attention (flag attn_pfx, opt-in)
     t.attn_i4pf_profile = prof.attn_i4_qlds_pf;  // v0252-8sattn3: its Q-in-LDS + prefetch form (flag attn_i4pf, opt-in)
+    t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
+    // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
+    // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)
+    t.w4a4_copy_profile = prof.w4a4_dense_fast_copy;
+    if (t.w4a4_copy_profile != 0 && t.gfx1151 && !t.moe && t.has_mxfp4)
+        for (const Layer& L : m.layers) {
+            const MatList lm = m.layerMats(L);  // copies of the layer's Mats: used inside this iteration only
+            std::vector<const Mat*> mats;
+            for (const Mat& w : lm.slice()) mats.push_back(&w);
+            t.w4a4_copy_bytes += m.w4qCopyBytes(mats);
+        }
+    t.w4a4_copy_room = m.w4a4_copy_room;
     t.moep_comb_fast_skip_profile = prof.moep_comb_fast_skip;  // v0252-8smoe (A): the fast moeskip MoE prefill combine
     t.moep_guw_profile = prof.moep_guw;  // v0252-8smoe (B): the routing-aware wide moep gate + up tile (flag moep_guw)
     t.moep_dhs_profile = prof.moep_dhs;  // v0252-8smoe2 (C): coalesced f16 down epilogue (flag moep_dhs)
@@ -944,6 +956,35 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log);
 // (WHIRL_DUMP_EXEC, --dump-only, whirl/dump.h) run after it, on every path that returns normally
 void loadOrTune(Model& m, const std::string& model_path, std::string& log) {
     loadOrTuneImpl(m, model_path, log);
+    // v0252-w4a4vram (PLAN V1-144): the copy form taken by the fast dense W4A4 default's memory rule (WHIRL_W4A4 unset,
+    // numerics::w4a4CopyPick) converts every trunk matrix now; an allocation that fails frees the copies and falls back to
+    // the row's LUT form (one line). An explicit WHIRL_W4A4=1 keeps its first-use conversion.
+    {
+        namespace nu = whirl::numerics;
+        const std::uint32_t s = m.num_plan.flags.w4a4_sim;
+        const auto env_p = whirl::config::snapshotOf(m);
+        if ((s & nu::w4a4_iu4) != 0 && (s & nu::w4a4_iu4_lut) == 0 && !env_p->w4a4) {
+            bool ok = true;
+            std::uint64_t bytes = 0;
+            for (const Layer& L : m.layers) {
+                const MatList lm = m.layerMats(L);  // copies of the layer's Mats (w4qMatOf keys the copy by Mat::ptr)
+                std::vector<const Mat*> mats;
+                for (const Mat& w : lm.slice()) mats.push_back(&w);
+                bytes += m.w4qCopyBytes(mats);
+                if (!m.w4qConvertAtLoad(mats)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                log += fmt("  w4a4 iu4 form: %llu bytes of weight copies converted at load\n", static_cast<unsigned long long>(bytes));
+            } else {
+                const std::uint32_t lut = device::profile(m.arch).w4a4_dense_fast;
+                m.num_plan.flags.w4a4_sim = nu::parseW4a4(std::to_string(lut)).value_or(0u);
+                log += fmt("  w4a4 iu4 form: the weight copies did not fit at load: LUT form (WHIRL_W4A4=%u: no weight copy) instead\n", lut);
+            }
+        }
+    }
     // v0252-headq: after the tune (it read / tuned the Q6_K head's tables): the fast item headq swaps the decode head for its
     // Q4_K copy (no-op unless the plan has headq on; the draft head is built later from the kept Q6_K head)
     m.applyHeadq(log);
@@ -1018,6 +1059,32 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log) {
     log += "  " + nu::logLine(p) + "\n";
     // bug-fastonly: WHIRL_RELAX / WHIRL_KV=q4 refused by precise / balance (fast-only items; the plan is untouched)
     for (const std::string& ign : p.ignored) log += "  " + ign + "\n";
+    // v0252-w4a4p (PLAN V1-144 round 1): one load-log line where WHIRL_W4A4=1 is taken (fast, gfx1151, dense MXFP4)
+    // round 2: WHIRL_W4A4=2 / 3 (the LUT form; 3 also reuses the packed activations per matmul group) have their own lines
+    // v0252-w4a4vram: the copy form taken by the default's memory rule (WHIRL_W4A4 unset) converts at load (loadOrTune)
+    const bool w4a4_default_copy = (f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_lut) == 0 && !env.w4a4;
+    if (w4a4_default_copy)
+        log += "  w4a4 iu4: WHIRL_W4A4=1 runs the product W4A4 iu4 prefill GEMM (reference arm WHIRL_W4A4_SIM=wga; weights converted once per matrix at load)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_lut) == 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=1 runs the product W4A4 iu4 prefill GEMM (reference arm WHIRL_W4A4_SIM=wga; weights converted once per matrix at its first use)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_xreuse) == 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=2 runs the product W4A4 iu4 prefill GEMM, LUT form (reference arm WHIRL_W4A4_SIM=wga; MXFP4 weights read in the loop, no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_occ8) != 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=5 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 192-VGPR kernel (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_rpipe) != 0)  // v0252-w4a4lut
+        log += "  w4a4 iu4: WHIRL_W4A4=6 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, "
+               "remap in the compute phase (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_wide) != 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=4 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 256-token tile (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=3 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    // v0252-w4a4def: the line above is printed in the default case too (the screen specs match it); this one says the device
+    // default took it (WHIRL_W4A4 not set)
+    if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && !env.w4a4)
+        log += "  w4a4 iu4 default: WHIRL_W4A4 not set, fast-mode default of this GPU for dense MXFP4 models (device::Profile::w4a4_dense_fast; WHIRL_W4A4=0 turns it off)\n";
+    // v0252-w4a4vram: which form the default took and why (needed / free / margin), wherever the row has a copy digit
+    if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && !env.w4a4 && t.w4a4_copy_profile != 0)
+        log += "  " + nu::w4a4CopyPickLine(nu::w4a4CopyPick(t.w4a4_copy_bytes, t.w4a4_copy_room), t.w4a4_copy_profile, t.w4a4_dense_fast_profile) + "\n";
     if (!m.load_note.empty()) log += "  " + m.load_note;
 
     // PATH-256 (v0.2.5.1 PLAN V1-22, pathlen256.DISCOVERY.md v3.1 2b-1): the tune5 file (at most 61 characters, keyed by

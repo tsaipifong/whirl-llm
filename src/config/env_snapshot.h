@@ -52,6 +52,10 @@ public:
     Value attn_sx;
     // numerics::loadFlags (v0252-8sfp): WHIRL_ATTN_I4QK=0 turns the gfx1151 fast int4 Q.K^T prefill attention off
     Value attn_i4qk;
+    // numerics::loadFlags (v0252-w4a4k2): WHIRL_W4A4_SIM, the fast gfx1151 W4A4 fake-quant research arm (default off)
+    Value w4a4_sim;
+    // numerics::loadFlags (v0252-w4a4p): WHIRL_W4A4=1, the fast gfx1151 product W4A4 iu4 GEMM (default off)
+    Value w4a4;
     // numerics::loadFlags (v0252-8sattn3): WHIRL_ATTN_I4PF, the int4 Q-in-LDS + prefetch form of that kernel (opt-in)
     Value attn_i4pf;
     // numerics::loadFlags (v0252-attnlat): WHIRL_ATTN_PFX, the one-clause f16 prefill attention attn_pfx_f16r (opt-in, same bits)
@@ -78,7 +82,7 @@ public:
         const char* name;  // without the WHIRL_ prefix
         Value EnvSnapshot::* field;
     };
-    static constexpr std::size_t n_names = 85;  // v0252-headq: + headq (84 -> 85)  // v0252-attnsx: + attn_sxn (83 -> 84)  // v0252-attnlat: + attn_pfx (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
+    static constexpr std::size_t n_names = 87;  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
     // every field, once; the reflection test checks the count against sizeof(EnvSnapshot)
     static const std::array<Entry, n_names>& names();
 

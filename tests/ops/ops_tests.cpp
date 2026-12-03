@@ -234,6 +234,10 @@ int main() {
     testGemvhF32();   // v0252-c3port (fails before the port: gemvhF32 is a stub)
     testGemvhGroup();  // v0252-8sdec (fails to build before the change: no chooseGemvhGroup)
     testOpsGemmTail();  // v0252-pp2k2 (fails to build before F1: no planGemmF16 / GemmFlags::gemm_tail)
+    testOpsGemmW4s();  // v0252-w4a4k2 (fails to build before the change: no GemmFlags::w4s_w / MatmulKernels::w4s_dq)
+    testOpsW4sGains();  // v0252-w4a4k2 round 3 (fails to build before the change: no ops::w4sGains)
+    testOpsW4a4Takes();  // v0252-w4a4p (fails to build before the change: no ops::w4a4Takes / MatmulKernels::w4q_*)
+    testOpsW4a4LutTakes();  // v0252-w4a4p round 2 (fails to build before the change: no ops::w4a4LutTakes / MatmulKernels::w4q_gemm_m)
     testHeadSrc();  // v0252-headq (fails to build before the change: no chooseHeadSrc / headQ4kBytes)
     testAttnDecode();
     testAttnDecodeWs4r();  // v0252-ws4r97b (fails before phase 2: stub profile rows 0, chooseAttnDecode never swaps)

@@ -5,6 +5,7 @@
 #include "whirl/ops/matmul.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace whirl::ops {
@@ -203,7 +204,12 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     const std::size_t G = kernels::kGemmCfgs.size();
     GemmPlan p;
     const bool precise_rows = preciseRows(f.prec_dec, n, f.gv_max);
-    if (precise_rows && n <= 32 && w.ncols % 256 == 0 && !f.out_h16) {
+    // v0252-w4a4k2 (K2): the W4A4 fake-quant weight half - an MXFP4 matrix takes the dequant path through w4s_dq whatever the
+    // tuned choice (GemmFlags::w4s_w); every kernel that decodes the original MXFP4 values is skipped below
+    const std::array<Function, 5>& w4s_tab = f.w4s_gain != 0 ? k.w4s_dqg : k.w4s_dq;  // round 3: the gain twins
+    const Function w4s_fn = f.w4s_w > 0 && f.w4s_w <= w4s_tab.size() ? w4s_tab[f.w4s_w - 1u] : nullptr;
+    const bool w4s = w4s_fn != nullptr && w.ty == GgmlType::mxfp4 && w.ncols % 256 == 0 && w.row_bytes % 8 == 0;
+    if (precise_rows && n <= 32 && w.ncols % 256 == 0 && !f.out_h16 && !w4s) {
         // precise decode / verify: the decode-shaped f16 GEMM (bitwise == every choice below)
         const Function hv = n <= 16 ? k.gemvh[t] : k.gemvh2[t];
         if (f.prec_gemvh && hv != nullptr) {
@@ -214,7 +220,8 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
             return p;
         }
     }
-    std::uint32_t choice = precise_rows ? precChoice(w, n, tuned, f, k) : tuned;
+    std::uint32_t choice = precise_rows && !w4s ? precChoice(w, n, tuned, f, k) : tuned;
+    if (w4s && (choice < G || choice >= 2 * G)) choice = static_cast<std::uint32_t>(G + (choice < G ? choice : 0));
     // h16_dq: a fused quantized choice cannot write f16; its dequant twin (same bits) can
     if (f.out_h16 && f.h16_dq && choice < G && w.ty != GgmlType::f16) choice += static_cast<std::uint32_t>(G);
     const std::size_t gcfg = choice % G;
@@ -232,7 +239,7 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     }
     const bool hq_h16 = f.out_h16 && k.gemmch[gcfg] != nullptr;
     const Function hq = hq_h16 ? k.gemmhqh[t] : k.gemmhq[t];
-    if (choice >= G && w.ty != GgmlType::f16 && f.gemmh_on && f.gemmhq_on && hq != nullptr && n >= gemmh_min && w.ncols % 32 == 0) {
+    if (choice >= G && w.ty != GgmlType::f16 && f.gemmh_on && f.gemmhq_on && hq != nullptr && n >= gemmh_min && w.ncols % 32 == 0 && !w4s) {
         // dequant fused into the fragment-order f16 GEMM (bitwise == dequant_f16 + gemm_cN_f16)
         p.kind = GemmKind::gemmhq;
         p.f = hq;
@@ -242,7 +249,7 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     }
     // v0251-a3fix: from fdq_big_min rows the slot is fdq_big (-1 = fdq): gfx1151 c2 there, t2 below (GemmFlags)
     const int fs = n >= f.fdq_big_min && f.fdq_big >= 0 ? f.fdq_big : f.fdq;
-    if (choice >= G && w.ty == GgmlType::mxfp4 && fs > 0 && static_cast<std::size_t>(fs) <= k.gemmfq.size() && !f.out_h16 &&
+    if (choice >= G && w.ty == GgmlType::mxfp4 && fs > 0 && static_cast<std::size_t>(fs) <= k.gemmfq.size() && !f.out_h16 && !w4s &&
         n >= f.fdq_min && w.ncols % 256 == 0 && w.row_bytes % 8 == 0 && k.gemmfq[static_cast<std::size_t>(fs - 1)] != nullptr) {
         // v0251-a3port (feat026-fdq): the MXFP4 dequant fused into the f16 GEMM, gfx1151 gemmfq (bitwise == dequant_f16 +
         // gemm_c<i>_f16 for every i: same f16 weights in LDS, same WMMA chain over k)
@@ -261,7 +268,8 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     if (choice >= G && w.ty != GgmlType::f16) {
         const std::uint64_t groups = static_cast<std::uint64_t>(w.ncols / 8) * w.nrows;
         p.dequant = true;
-        p.dq = k.dequant_f16[t];
+        p.dq = w4s ? w4s_fn : k.dequant_f16[t];  // v0252-w4a4k2: the re-quantized grid under the arm
+        p.dq_gain = w4s && f.w4s_gain != 0;
         p.dq_grid = D(std::min<std::uint64_t>((groups + 255) / 256, 65535));
         wrb = static_cast<std::uint64_t>(w.ncols) * 2;
         wty = GgmlType::f16;
@@ -284,6 +292,53 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     return p;
 }
 
+// v0252-w4a4p (matmul.h): the product W4A4 iu4 GEMM selection
+bool w4a4Takes(const MatShape& w, bool iu4, const kernels::MatmulKernels& k) {
+    return iu4 && w.ty == GgmlType::mxfp4 && !w.head && w.ncols % 256 == 0 && w.nrows % 128 == 0 && w.nrows > 0 && k.w4q_wc != nullptr &&
+           k.w4q_qx != nullptr && k.w4q_gemm != nullptr && k.w4s_gterms != nullptr;
+}
+
+// v0252-w4a4p round 2 (ops/matmul.h)
+bool w4a4LutTakes(const MatShape& w, bool lut, const kernels::MatmulKernels& k) {
+    return lut && w4a4Takes(w, true, k) && k.w4q_qxm != nullptr && k.w4q_gemm_m != nullptr && w.row_bytes % 8 == 0;
+}
+
+// round 2b (ops/matmul.h)
+bool w4a4WideTakes(const MatShape& w, bool wide, const kernels::MatmulKernels& k) {
+    return wide && w4a4LutTakes(w, true, k) && k.w4q_gemm_m2 != nullptr;
+}
+
+// round 3 (ops/matmul.h)
+bool w4a4Occ8Takes(const MatShape& w, bool occ8, const kernels::MatmulKernels& k) {
+    return occ8 && w4a4LutTakes(w, true, k) && k.w4q_gemm_m8 != nullptr;
+}
+
+// v0252-w4a4lut (ops/matmul.h)
+bool w4a4RpipeTakes(const MatShape& w, bool rpipe, const kernels::MatmulKernels& k) {
+    return rpipe && w4a4LutTakes(w, true, k) && k.w4q_gemm_mp != nullptr;
+}
+
+// v0252-w4a4k2 round 3 (matmul.h): the least-squares gains of the W4A4 fake-quant weight grids
+void w4sGains(const double* num, const double* den, std::uint32_t nrows, int mode, float* out) {
+    auto gain = [](double n, double d) {
+        if (!(d > 0.0) || !std::isfinite(n) || !std::isfinite(d)) return 1.0f;
+        const double q = n / d;
+        const float g = static_cast<float>(q);
+        return std::isfinite(q) && std::isfinite(g) ? g : 1.0f;
+    };
+    if (mode == 1) {
+        double n = 0.0, d = 0.0;
+        for (std::uint32_t r = 0; r < nrows; ++r) {
+            n += num[r];
+            d += den[r];
+        }
+        const float g = gain(n, d);
+        for (std::uint32_t r = 0; r < nrows; ++r) out[r] = g;
+        return;
+    }
+    for (std::uint32_t r = 0; r < nrows; ++r) out[r] = mode == 2 ? gain(num[r], den[r]) : 1.0f;
+}
+
 // v0252-pp2k2 (F1 GEMM tail split; rule and bits in matmul.h). Prior art: progress/v0252-pp2k.PRIOR_ART.md (llama.cpp picks
 // one tile width per call, hipfire splits a partial grid into an interior and one guarded tail launch; here the tail goes
 // to the narrower gemms kernel because the loss is the work of a 256-wide tile for <= the widest gemms tile of tokens).
@@ -293,6 +348,7 @@ GemmPieces planGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     out.p[0] = GemmPiece{0, n, p};
     out.n = 1;
     if (!f.gemm_tail || (p.kind != GemmKind::gemmh && p.kind != GemmKind::gemmhq)) return out;
+    if (p.dequant && p.dq != nullptr && (p.dq_gain || std::find(k.w4s_dq.begin(), k.w4s_dq.end(), p.dq) != k.w4s_dq.end())) return out;  // v0252-w4a4k2: the gemms tail would read the original MXFP4 bytes
     const std::uint32_t r = n % gemmh_bn;
     if (r == 0 || n < gemmh_bn) return out;
     // the tail's slot: precChoice for r rows (raw quantized bytes; none for f16 / f32 weights or ncols % 256 != 0)

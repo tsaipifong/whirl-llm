@@ -240,6 +240,18 @@ struct Profile {
     // replay WINS over its select mode: E1 keeps running on replay rows (qwen35::gdnReplayDefault; screen gdnrep-sb arm B).
     // Precise keeps snapshot sets + E1 select in every row. gfx1201 false for the reason above.
     bool gdn_replay_dense_balance;
+    // v0252-w4a4def (PLAN V1-144): the WHIRL_W4A4 value a FAST plan of a DENSE model with MXFP4 tensors takes when WHIRL_W4A4
+    // is not set (numerics::Target::w4a4_dense_fast_profile; numerics.cpp w4a4DefaultTaken): 0 = off (the int8-activation
+    // prefill GEMM), 3 = the copy-free W4A4 iu4 GEMM (LUT form + activation reuse per matmul group; the w4q kernels are in the
+    // gfx1151 object only). Not bitwise: fast only (4-bit-level quality). WHIRL_W4A4=0 turns it off, 1..5 pick a form as before;
+    // a set WHIRL_W4A4_SIM research value wins over this default. speed_defaults row w4a4-iu4-dense-fast-gfx1151
+    std::uint8_t w4a4_dense_fast;
+    // v0252-w4a4vram (PLAN V1-144): the WHIRL_W4A4 value the same default takes INSTEAD of w4a4_dense_fast when the load knows
+    // the GPU memory left after the model and the KV pool holds the converted weight copy plus a margin
+    // (numerics::w4a4CopyPick; numerics::Target::w4a4_copy_profile / _bytes / _room): 0 = never, 1 = the copy form (int4 weights
+    // converted once per matrix, at load; ~0.625 B per weight, 14.16 GiB on Swift-1.5 27B). Same int4 codes as the LUT form;
+    // fast only. An explicit WHIRL_W4A4 or WHIRL_W4A4_SIM wins. speed_defaults row w4a4-iu4-copy-when-fits-gfx1151
+    std::uint8_t w4a4_dense_fast_copy;
     // v0252-pp2k2 (PLAN V1-139, F1): ops::GemmFlags::gemm_tail default - a gemmh / gemmhq f16 GEMM whose rows are just past a
     // 256 multiple runs its tail rows on the narrowest gemms tile (ops::planGemmF16; same bits). WHIRL_GEMM_TAIL=0 / 1
     // overrides it. gfx1201 only: the gfx1151 prefill GEMMs are gemmfq with other grids (physical-isolation rule)
@@ -352,6 +364,8 @@ inline constexpr Profile k_profile_gfx1201{
     .e1_ctx_max_dense = 0,
     .gdn_replay_dense_fast = false,  // v0252-gdnrep: the shipping entries replay in every mode here (Caps::gdn_replay)
     .gdn_replay_dense_balance = false,  // v0252-gdnrepbd: same reason
+    .w4a4_dense_fast = 0,  // v0252-w4a4def: no w4q kernels in the gfx1201 object
+    .w4a4_dense_fast_copy = 0,  // v0252-w4a4vram: no w4q kernels in the gfx1201 object
     // v0252-pp2k2: the 2k cell's 2058-row forward ran a 9th 256-token tile for 10 rows (+10.4 % time for +0.8 % rows,
     // KB v0252-pp2k:r97-precise-pp2k-tile-tail); screen progress/pp2k-gemmtail.json decides it
     .gemm_tail = true,
@@ -492,6 +506,14 @@ inline constexpr Profile k_profile_gfx1151{
     .e1_ctx_max_dense = 33025,  // v0252-swe1 round 2: 32768 + 256 + 1, the largest measured length with a gain (swe1-bal cycd32768 +1.00 % +-0.78)
     .gdn_replay_dense_fast = true,  // v0252-gdnrep: screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05 (speed_defaults gdn-replay-dense-fast-gfx1151)
     .gdn_replay_dense_balance = true,  // v0252-gdnrepbd: screen gdnrep-sb 12-01 13:18 KEEP, Swift balance tg8192 +3.04 % +-2.40 (speed_defaults gdn-replay-dense-balance-gfx1151)
+    // v0252-w4a4def: WHIRL_W4A4=3 against the fast default, screen w4a4p-pp2 (11-27): pp2048 +1.64 % +-1.57, pp8192 +5.35 % +-1.53
+    // (speed_defaults w4a4-iu4-dense-fast-gfx1151; the 2k / 32k / 98k default screens w4a4def-pp / -long and the task-accuracy
+    // run w4a4c-taskacc are the acceptance). =5 (w4q_gemm_m8) ended OPEN (v0252-w4a4r3), so the default is 3
+    .w4a4_dense_fast = 3,
+    // v0252-w4a4vram: the copy form (=1) where the carve-out holds its 14.16 GiB + margin after the model and the KV pool: screen
+    // w4a4p-pp2 (11-27) against the old fast default =1 pp8192 +10.79 % +-1.61 vs =3 +5.35 % +-1.53; the copy-vs-LUT cells are
+    // the screens w4a4vram-pp / w4a4vram-long (speed_defaults w4a4-iu4-copy-when-fits-gfx1151)
+    .w4a4_dense_fast_copy = 1,
     .gemm_tail = false,  // v0252-pp2k2: the 8060S keeps the 0.2.5.1 GEMM plans (object compare only)
     // v0252-8smoe (A): COMB 5 for Ornith fast (moeskip on). Shipped exe ef5652c, WHIRL_MOEP_COMB=5 against the shipped fast
     // default (KB v0252-retest:comb5-8s-ship, 4 rounds): pp 8192 +1.08 % +-1.07, pp 32768 +1.31 % +-0.83; the long band

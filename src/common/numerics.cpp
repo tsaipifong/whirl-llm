@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <format>
 #include <stdexcept>
+#include <utility>
 
 namespace whirl::numerics {
 
@@ -244,6 +245,8 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"DQ4_ORDER", &S::dq4_order},  // v0252-8sq4 (F8 order)
         {"DQ4_MINKEYS", &S::dq4_min_keys},  // v0252-8sq4 (F8 split)
         {"DQ4_SPLITS", &S::dq4_splits},  // v0252-8sq5 (measured split table)
+        {"W4A4_SIM", &S::w4a4_sim},  // v0252-w4a4k2 (W4A4 fake-quant research arm)
+        {"W4A4", &S::w4a4},          // v0252-w4a4p (product W4A4 iu4 GEMM, fast opt-in)
         {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
     }};
     return t;
@@ -319,7 +322,79 @@ std::string Plan::bitsKey() const {
     return k;
 }
 
+// v0252-w4a4k2: WHIRL_W4A4_SIM values (numerics.h)
+std::optional<std::uint32_t> parseW4a4Sim(std::string_view s) {
+    if (s.empty() || s == "0") return 0u;
+    if (s == "1") return w4a4_sim_w | w4a4_sim_a;
+    // round 2: the weight token (longest first), then the activation token
+    static constexpr std::pair<std::string_view, std::uint32_t> kW[] = {{"w1e", 2u}, {"w1d", 3u}, {"w1", 1u}, {"wb", 4u}, {"w", 0u}};
+    std::uint32_t v = 0;
+    for (const auto& [tok, grid] : kW)
+        if (s.substr(0, tok.size()) == tok) {
+            v = w4a4_sim_w | (grid << w4a4_sim_grid_shift);
+            s.remove_prefix(tok.size());
+            break;
+        }
+    // round 3: the gain modifier (only after a weight token): g = per tensor, r = per output row
+    if (v != 0 && !s.empty() && (s.front() == 'g' || s.front() == 'r')) {
+        v |= s.front() == 'g' ? w4a4_sim_g : w4a4_sim_r;
+        s.remove_prefix(1);
+    }
+    if (s.empty()) return v != 0 ? std::optional<std::uint32_t>(v) : std::nullopt;
+    if (s == "a") return v | w4a4_sim_a;
+    if (s == "am") return v | w4a4_sim_am;
+    return std::nullopt;
+}
+
+// v0252-w4a4p: WHIRL_W4A4 values (numerics.h)
+std::optional<std::uint32_t> parseW4a4(std::string_view s) {
+    if (s.empty() || s == "0") return 0u;
+    if (s == "1") return w4a4_sim_wga | w4a4_iu4;
+    if (s == "2") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut;  // round 2: the LUT form
+    if (s == "3") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse;  // round 2: + activation reuse per group
+    if (s == "4") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_wide;  // round 2b: + 256-token tile
+    if (s == "5") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_occ8;  // round 3: + 192-VGPR kernel
+    if (s == "6") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_rpipe;  // w4a4lut: + remap in the compute phase
+    return std::nullopt;
+}
+
+// v0252-w4a4vram (numerics.h)
+W4a4CopyPick w4a4CopyPick(std::uint64_t copy_bytes, std::optional<std::uint64_t> room) {
+    W4a4CopyPick p;
+    p.known = room.has_value();
+    p.room = room.value_or(0);
+    p.margin = w4a4_copy_margin;
+    p.need = copy_bytes + w4a4_copy_margin;
+    p.copy = p.known && copy_bytes != 0 && p.room >= p.need;
+    return p;
+}
+
+std::string w4a4CopyPickLine(const W4a4CopyPick& p, std::uint32_t copy_digit, std::uint32_t lut_digit) {
+    constexpr double g = 1024.0 * 1024.0 * 1024.0;
+    const double copy = static_cast<double>(p.need - p.margin) / g, margin = static_cast<double>(p.margin) / g, need = static_cast<double>(p.need) / g;
+    const std::string room_txt = p.known ? std::format("free {:.2f} GiB in GPU memory after the model and the KV pool", static_cast<double>(p.room) / g)
+                                         : std::string("free memory unknown (only the server on an integrated GPU with a known carve-out measures it)");
+    if (p.copy)
+        return std::format("w4a4 iu4 form: copy form (WHIRL_W4A4={}: int4 weights converted once per matrix at load) - needed {:.2f} GiB of weight "
+                           "copies + {:.2f} GiB margin = {:.2f} GiB, {}",
+                           copy_digit, copy, margin, need, room_txt);
+    return std::format("w4a4 iu4 form: LUT form (WHIRL_W4A4={}: no weight copy) - the copy form needs {:.2f} GiB of weight copies + {:.2f} GiB "
+                       "margin = {:.2f} GiB, {}",
+                       lut_digit, copy, margin, need, room_txt);
+}
+
 namespace {
+
+// v0252-w4a4k2: where the W4A4 fake-quant arm may run: fast, the gfx1151 object (its kernels), a dense model with MXFP4 tensors
+bool w4a4SimTaken(const Request& r, const Target& t) { return r.mode == Mode::fast && t.gfx1151 && !t.moe && t.has_mxfp4; }
+
+// v0252-w4a4def: where the device row's WHIRL_W4A4 default applies - the same place as an explicit value, WHIRL_W4A4 not set,
+// no WHIRL_W4A4_SIM research value ("0" / "" count as unset there), and a row value other than 0
+bool w4a4DefaultTaken(const Request& r, const Target& t) {
+    const Raw& sim = r.env.w4a4_sim;
+    const bool sim_set = sim && !sim->empty() && *sim != "0";
+    return w4a4SimTaken(r, t) && !r.env.w4a4 && !sim_set && t.w4a4_dense_fast_profile != 0;
+}
 
 // v0252-headq (PLAN V1-143): why the fast item headq does not apply to this target ("" = it applies). The Radeon 8060S and
 // dense models only: the copy is screened there (8060S fast decode, Swift); the R9700 and MoE models keep the Q6_K head
@@ -580,6 +655,26 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // balance and the R9700 never take it. The card's row (device::Profile::attn_i4_qlds_pf, opt-in), then WHIRL_ATTN_I4PF
     // ("0" / "" off, any other value on: the WHIRL_DQ4_ORDER rule). ops::chooseAttnPrefill still needs both i4p kernels.
     if (F.attn_i4qk) F.attn_i4pf = e.attn_i4pf ? !e.attn_i4pf->empty() && *e.attn_i4pf != "0" : t.attn_i4pf_profile;
+    // v0252-w4a4k2 (PLAN V1-144, kill-screen K2): the W4A4 fake-quant research arm of the dense prefill GEMM (WHIRL_W4A4_SIM,
+    // parseW4a4Sim): changes the output at 4-bit level, so fast only; only the gfx1151 object has its kernels (8060S) and only
+    // the dense MXFP4 path is simulated (no MoE expert path): precise / balance / the R9700 / MoE models never take it
+    // (loadOverrides notes it). Default off everywhere.
+    if (w4a4SimTaken(r, t) && e.w4a4_sim)
+        if (const std::optional<std::uint32_t> v = parseW4a4Sim(*e.w4a4_sim)) F.w4a4_sim = *v;
+    // v0252-w4a4p (PLAN V1-144 round 1): WHIRL_W4A4=1, the PRODUCT W4A4 iu4 GEMM, where the arm may run (same rule: fast,
+    // gfx1151, dense MXFP4); it replaces any WHIRL_W4A4_SIM value by its reference arm wga + the iu4 bit (loadOverrides notes it)
+    if (w4a4SimTaken(r, t) && e.w4a4)
+        if (const std::optional<std::uint32_t> v = parseW4a4(*e.w4a4); v && *v != 0) F.w4a4_sim = *v;
+    // v0252-w4a4def (PLAN V1-144): WHIRL_W4A4 UNSET -> the device row's value (device::Profile::w4a4_dense_fast; the gfx1151
+    // row 3 = the copy-free LUT form + activation reuse), under exactly the rule of an explicit value (fast, gfx1151, dense
+    // MXFP4) and only when no WHIRL_W4A4_SIM research value is set (an explicit arm wins over a default). "0" / "" = off.
+    // v0252-w4a4vram (PLAN V1-144): the row's copy-form digit instead (device::Profile::w4a4_dense_fast_copy, the gfx1151 row 1 =
+    // the converted int4 copy) when the load measured room for the copy and its margin (w4a4CopyPick); else the row value above.
+    if (w4a4DefaultTaken(r, t)) {
+        std::uint32_t digit = t.w4a4_dense_fast_profile;
+        if (t.w4a4_copy_profile != 0 && w4a4CopyPick(t.w4a4_copy_bytes, t.w4a4_copy_room).copy) digit = t.w4a4_copy_profile;
+        if (const std::optional<std::uint32_t> v = parseW4a4(std::to_string(digit))) F.w4a4_sim = *v;
+    }
     // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in one clause
     // (attn_pfx_f16r, bit-identical to attn_prefill_wmma), in EVERY mode (same bits: precise reads the f16 cache, balance /
     // fast the one-range KG-3 copy). The card's row (device::Profile::attn_pfx_f16r, opt-in: off on both rows), then
@@ -766,6 +861,28 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
         if (const Raw& v = e.attn_i4qk; v && *v != "0" && p.mode != Mode::fast)
             p.ignored.push_back(std::format("WHIRL_ATTN_I4QK={} ignored: the int4 Q.K^T prefill attention is fast-only ({} never takes it)", *v,
                                             modeName(p.mode)));
+    // v0252-w4a4k2: WHIRL_W4A4_SIM other than "0" / "" where it is not taken (not fast, not the 8060S, a MoE model, no MXFP4
+    // tensors) or with an invalid value is noted once (the flag stays 0)
+    if (items)
+        if (const Raw& v = e.w4a4_sim; v && !v->empty() && *v != "0") {
+            if (!parseW4a4Sim(*v))
+                p.ignored.push_back(std::format("WHIRL_W4A4_SIM={} ignored: not [w|w1|w1e|w1d|wb][g|r][a|am], a, am or 1 (the W4A4 fake-quant arm stays off)", *v));
+            else if (!w4a4SimTaken(r, t))
+                p.ignored.push_back(std::format("WHIRL_W4A4_SIM={} ignored: the W4A4 fake-quant arm is fast-only, 8060S dense MXFP4 models ({} never takes it here)",
+                                                *v, modeName(p.mode)));
+        }
+    // v0252-w4a4p: WHIRL_W4A4 other than "0" / "" where it is not taken or with an invalid value is noted once; a
+    // WHIRL_W4A4_SIM value that WHIRL_W4A4=1 replaces is noted too
+    if (items)
+        if (const Raw& v = e.w4a4; v && !v->empty() && *v != "0") {
+            if (!parseW4a4(*v))
+                p.ignored.push_back(std::format("WHIRL_W4A4={} ignored: not 1, 2, 3, 4 or 0 (the W4A4 iu4 GEMM stays off)", *v));
+            else if (!w4a4SimTaken(r, t))
+                p.ignored.push_back(std::format("WHIRL_W4A4={} ignored: the W4A4 iu4 GEMM is fast-only, 8060S dense MXFP4 models ({} never takes it here)",
+                                                *v, modeName(p.mode)));
+            else if (const Raw& s = e.w4a4_sim; s && !s->empty() && *s != "0")
+                p.ignored.push_back(std::format("WHIRL_W4A4_SIM={} ignored: WHIRL_W4A4={} runs the product kernel with its reference arm wga", *s, *v));
+        }
     // v0252-8sattn3: WHIRL_ATTN_I4PF other than "0" in precise / balance is noted once (it rides on the fast-only int4 form)
     if (items)
         if (const Raw& v = e.attn_i4pf; v && *v != "0" && p.mode != Mode::fast)

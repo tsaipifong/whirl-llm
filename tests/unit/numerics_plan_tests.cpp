@@ -20,6 +20,7 @@
 #include <cstdlib>  // v0251-a7pol: std::strtoul (testMoepCombMode)
 #include <format>
 #include <map>
+#include <optional>  // v0252-w4a4vram: Target::w4a4_copy_room (testW4a4VramForm)
 #include <set>
 #include <sstream>
 #include <string>
@@ -91,6 +92,10 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.attn_sx_dense_profile = c.prof.attn_sx_dense;  // v0252-swattn (tune.cpp numericsTarget)
     t.attn_i4qk_profile = c.prof.attn_i4qk_fast;  // v0252-8sfp (tune.cpp numericsTarget)
     t.attn_i4pf_profile = c.prof.attn_i4_qlds_pf;  // v0252-8sattn3 (tune.cpp numericsTarget)
+    t.w4a4_dense_fast_profile = c.prof.w4a4_dense_fast;  // v0252-w4a4def (tune.cpp numericsTarget)
+    // v0252-w4a4vram (tune.cpp numericsTarget): the copy-form digit of the row; copy bytes / room left unknown here (= no
+    // copy), so every older table keeps the LUT default; testW4a4VramForm sets them
+    t.w4a4_copy_profile = c.prof.w4a4_dense_fast_copy;
     t.attn_pfx_profile = c.prof.attn_pfx_f16r;  // v0252-attnlat (tune.cpp numericsTarget)
     t.attn_sxn_profile = c.prof.attn_sx_nosel;  // v0252-attnsx (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
@@ -892,6 +897,8 @@ void testFastOnlyOverrides() {
         {"MOESKIP", 'F'},     // v0252-f5: moeskip, fast-only (applyFastOnlyOverride; drops routed experts)
         {"ATTN_SX", 'L'},  // v0252-strixc2: attn_sx<NP> (strix fattn-rdna35), not bitwise: balance only (testAttnSxFlag)
         {"ATTN_I4QK", 'F'},  // v0252-8sfp: int4 Q.K^T prefill attention, not bitwise: fast only (testAttnI4qkFlag)
+        {"W4A4_SIM", 'F'},  // v0252-w4a4k2: W4A4 fake-quant prefill GEMM arm (research), output changes: fast only (testW4a4SimFlag)
+        {"W4A4", 'F'},  // v0252-w4a4p: the product W4A4 iu4 prefill GEMM (= arm wga), output changes: fast only (testW4a4Flag)
         // v0252-8sq4 (F8): q4 KV decode attention switches, fast only (q4 KV exists only there; testDq4F8Flags). ORDER keeps the
         // partials (attn_dq4o), MINKEYS changes the partition (another combine order)
         {"DQ4_ORDER", 'F'}, {"DQ4_MINKEYS", 'F'},
@@ -2005,6 +2012,369 @@ static void testAttnI4qkFlag() {
     }
 }
 
+// v0252-w4a4k2 (PLAN V1-144, kill-screen K2): WHIRL_W4A4_SIM, the W4A4 fake-quant research arm of the fast gfx1151 dense
+// prefill GEMM (numerics flag w4a4_sim, bits nu::w4a4_sim_w / _a / _am). OFF by default in every plan. Honoured only in fast,
+// on the 8060S card (gfx1151 object: the only one with the w4s kernels), on a DENSE model with MXFP4 tensors (Swift; the
+// MoE expert path is not simulated); precise / balance never take it (one Plan::ignored note each, plan and bitsKey
+// untouched), nor the R9700, nor a MoE model (one note). Values: "w" weights, "a" activations (absmax / 7), "am" activations
+// (MSE-best step), "wa" / "1" both, "wam" both with the MSE step; "0" / "" off without a note; anything else off with one
+// note. A value that turns it on changes exactly w4a4_sim (bitsKey differs, every other flag equal). Fails to build before the
+// change (no EnvValues::w4a4_sim / Flags::w4a4_sim / parseW4a4Sim).
+static void testW4a4SimFlag() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::w4a4_sim_w == 1u && nu::w4a4_sim_a == 2u && nu::w4a4_sim_am == 4u && nu::w4a4_sim_grid_shift == 8u, "w4a4_sim bits 1 / 2 / 4, grid << 8");
+    NCHECK(nu::w4a4_sim_g == 0x800u && nu::w4a4_sim_r == 0x1000u, "w4a4_sim gain bits g 0x800 / r 0x1000 (round 3)");
+    // round 2: weight grids w (0) / w1 (1) / w1e (2) / w1d (3) / wb (4) in bits 8..10, combinable with a / am
+    const std::pair<const char*, std::uint32_t> vals[] = {{"w", 1u},         {"a", 2u},         {"am", 4u},       {"wa", 3u},
+                                                           {"1", 3u},         {"wam", 5u},       {"w1", 0x101u},   {"w1e", 0x201u},
+                                                           {"w1d", 0x301u},   {"wb", 0x401u},    {"w1a", 0x103u},  {"w1ea", 0x203u},
+                                                           {"w1dam", 0x305u}, {"wbam", 0x405u},
+                                                           // round 3: gain modifier g (tensor, bit 11) / r (row, bit 12) after the weight token
+                                                           {"wg", 0x801u},    {"wr", 0x1001u},   {"w1dg", 0xB01u}, {"w1dr", 0x1301u},
+                                                           {"wbr", 0x1401u},  {"w1eg", 0xA01u},  {"wra", 0x1003u}, {"w1dra", 0x1303u},
+                                                           {"wgam", 0x805u},  {"w1g", 0x901u}};
+    for (const auto& [s, b] : vals) NCHECK(nu::parseW4a4Sim(s) == std::optional<std::uint32_t>(b), "parseW4a4Sim({}) = {}", s, b);
+    for (const char* s : {"0", ""}) NCHECK(nu::parseW4a4Sim(s) == std::optional<std::uint32_t>(0u), "parseW4a4Sim('{}') = 0", s);
+    for (const char* s : {"2", "x", "aw", "W", "m", "wm", " w", "wa ", "w1x", "w1em", "w2", "wbw", "aw1", "1a", "wgr", "wrg", "ag", "gw", "w1dgr",
+                          "rw", "1g", "wgg", "g", "r", "amg", "wag"})
+        NCHECK(!nu::parseW4a4Sim(s), "parseW4a4Sim('{}') = invalid", s);
+    std::size_t on_cells = 0;
+    for (const char* mode : {"precise", "balance", "fast"})
+        for (const CardFake& c : k_cards)
+            for (const char* model : {"swift", "moe"}) {
+                nu::Target t = target(c, model, false);
+                t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
+                const nu::Plan d = pl(t, mode, {});
+                NCHECK(d.flags.w4a4_sim == 0u, "w4a4_sim {} {} {}: off by default ({})", c.name, model, mode, d.flags.w4a4_sim);
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                for (const auto& [s, b] : vals) {
+                    const nu::Plan o = pl(t, mode, {{"W4A4_SIM", s}});
+                    nu::Flags a = o.flags;
+                    a.w4a4_sim = 0;
+                    NCHECK(o.flags.w4a4_sim == (can ? b : 0u) && a == d.flags && o.lossy_override == d.lossy_override && o.overrides == d.overrides,
+                           "w4a4_sim {} {} {}: '{}' -> {} (want {}), nothing else moves", c.name, model, mode, s, o.flags.w4a4_sim, can ? b : 0u);
+                    NCHECK((o.bitsKey() != d.bitsKey()) == can, "w4a4_sim {} {} {}: '{}' changes bitsKey exactly where it is taken", c.name, model, mode, s);
+                    std::size_t notes = 0;
+                    for (const std::string& n : o.ignored) notes += n.rfind(std::string("WHIRL_W4A4_SIM=") + s + " ignored", 0) == 0;
+                    NCHECK(notes == (can ? 0u : 1u) && o.ignored.size() == d.ignored.size() + notes, "w4a4_sim {} {} {}: '{}': {} notes (want {})", c.name,
+                           model, mode, s, notes, can ? 0 : 1);
+                    on_cells += o.flags.w4a4_sim == b && can;
+                }
+                for (const char* s : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, {{"W4A4_SIM", s}});
+                    NCHECK(z.flags == d.flags && z.bitsKey() == d.bitsKey() && z.ignored == d.ignored, "w4a4_sim {} {} {}: '{}' = off, no note", c.name,
+                           model, mode, s);
+                }
+                const nu::Plan bad = pl(t, mode, {{"W4A4_SIM", "bogus"}});
+                std::size_t bn = 0;
+                for (const std::string& n : bad.ignored) bn += n.rfind("WHIRL_W4A4_SIM=bogus ignored", 0) == 0;
+                NCHECK(bad.flags == d.flags && bn == 1, "w4a4_sim {} {} {}: an invalid value = off + one note", c.name, model, mode);
+            }
+    NCHECK(on_cells == std::size(vals), "w4a4_sim taken in {} value-cells (want {}: 8060S fast swift x every value)", on_cells, std::size(vals));
+    nu::Target tq = target(card("8060s"), "swift", false);
+    tq.has_mxfp4 = false;
+    NCHECK(pl(tq, "fast", {{"W4A4_SIM", "1"}}).flags.w4a4_sim == 0u, "w4a4_sim: a model without MXFP4 tensors -> off");
+}
+
+// v0252-w4a4p (PLAN V1-144 round 1): WHIRL_W4A4=1 = the PRODUCT W4A4 iu4 GEMM. Where the sim arm may run (fast, the 8060S,
+// a dense MXFP4 model) it sets Flags::w4a4_sim = w4a4_sim_wga | w4a4_iu4 (its reference arm + the kernel bit) and replaces any
+// WHIRL_W4A4_SIM value (one note); elsewhere off with one note; "0" / "" off without a note; anything else off with one note.
+// Exactly w4a4_sim moves (bitsKey differs where taken). Fails to build before the change (no parseW4a4 / w4a4_iu4 / EnvValues::w4a4).
+static void testW4a4Flag() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::w4a4_iu4 == 0x10000u && nu::w4a4_sim_wga == 0x803u, "w4a4_iu4 bit 0x10000, reference arm wga = 0x803");
+    NCHECK(nu::parseW4a4Sim("wga") == std::optional<std::uint32_t>(nu::w4a4_sim_wga), "w4a4_sim_wga == parseW4a4Sim(wga)");
+    NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(nu::w4a4_sim_wga | nu::w4a4_iu4), "parseW4a4(1) = wga | iu4");
+    for (const char* v : {"0", ""}) NCHECK(nu::parseW4a4(v) == std::optional<std::uint32_t>(0u), "parseW4a4('{}') = 0", v);
+    for (const char* v : {"7", "on", "wga", " 1", "1 ", "true", "a", "12"}) NCHECK(!nu::parseW4a4(v), "parseW4a4('{}') = invalid", v);  // "2" to "6" are variants (rounds 2 / 3, w4a4lut)
+    const std::uint32_t want_on = nu::w4a4_sim_wga | nu::w4a4_iu4;
+    std::size_t on_cells = 0;
+    for (const char* mode : {"precise", "balance", "fast"})
+        for (const CardFake& c : k_cards)
+            for (const char* model : {"swift", "moe"}) {
+                nu::Target t = target(c, model, false);
+                t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
+                const nu::Plan d = pl(t, mode, {});
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan o = pl(t, mode, {{"W4A4", "1"}});
+                nu::Flags a = o.flags;
+                a.w4a4_sim = 0;
+                NCHECK(o.flags.w4a4_sim == (can ? want_on : 0u) && a == d.flags && o.lossy_override == d.lossy_override && o.overrides == d.overrides,
+                       "w4a4 {} {} {}: '1' -> {} (want {}), nothing else moves", c.name, model, mode, o.flags.w4a4_sim, can ? want_on : 0u);
+                NCHECK((o.bitsKey() != d.bitsKey()) == can, "w4a4 {} {} {}: changes bitsKey exactly where it is taken", c.name, model, mode);
+                std::size_t notes = 0;
+                for (const std::string& n : o.ignored) notes += n.rfind("WHIRL_W4A4=1 ignored", 0) == 0;
+                NCHECK(notes == (can ? 0u : 1u) && o.ignored.size() == d.ignored.size() + notes, "w4a4 {} {} {}: {} notes (want {})", c.name, model, mode,
+                       notes, can ? 0 : 1);
+                on_cells += can && o.flags.w4a4_sim == want_on;
+                // the product replaces a sim value (one note), never stacks with it
+                const nu::Plan both = pl(t, mode, {{"W4A4", "1"}, {"W4A4_SIM", "w1dram"}});
+                std::size_t sn = 0;
+                for (const std::string& n : both.ignored) sn += n.rfind("WHIRL_W4A4_SIM=w1dram ignored", 0) == 0;
+                NCHECK(both.flags.w4a4_sim == (can ? want_on : 0u) && sn == 1, "w4a4 {} {} {}: with WHIRL_W4A4_SIM=w1dram -> {} and one sim note ({})", c.name,
+                       model, mode, both.flags.w4a4_sim, sn);
+                for (const char* v : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, {{"W4A4", v}});
+                    NCHECK(z.flags == d.flags && z.bitsKey() == d.bitsKey() && z.ignored == d.ignored, "w4a4 {} {} {}: '{}' = off, no note", c.name, model,
+                           mode, v);
+                }
+                const nu::Plan bad = pl(t, mode, {{"W4A4", "on"}});
+                std::size_t bn = 0;
+                for (const std::string& n : bad.ignored) bn += n.rfind("WHIRL_W4A4=on ignored", 0) == 0;
+                NCHECK(bad.flags == d.flags && bn == 1, "w4a4 {} {} {}: an invalid value = off + one note", c.name, model, mode);
+                // the switch off keeps today's sim values (WHIRL_W4A4=0 + a sim value == the sim value alone)
+                const nu::Plan so = pl(t, mode, {{"W4A4", "0"}, {"W4A4_SIM", "wga"}}), sa = pl(t, mode, {{"W4A4_SIM", "wga"}});
+                NCHECK(so.flags == sa.flags && so.bitsKey() == sa.bitsKey(), "w4a4 {} {} {}: '0' leaves WHIRL_W4A4_SIM alone", c.name, model, mode);
+            }
+    NCHECK(on_cells == 1, "w4a4 taken in {} cells (want 1: 8060S fast swift)", on_cells);
+    nu::Target tq = target(card("8060s"), "swift", false);
+    tq.has_mxfp4 = false;
+    NCHECK(pl(tq, "fast", {{"W4A4", "1"}}).flags.w4a4_sim == 0u, "w4a4: a model without MXFP4 tensors -> off");
+}
+
+// v0252-w4a4p round 2: WHIRL_W4A4=2 / 3 = the round-2 variants of the product W4A4 iu4 GEMM on the same exe: "2" = round 1's
+// bits + w4a4_iu4_lut (0x20000: the LUT form, no weight copy), "3" = "2" + w4a4_iu4_xreuse (0x40000: the packed activations
+// reused inside one matmulGroup). Same rule as "1" (fast, 8060S, dense MXFP4; elsewhere off with one note naming the value);
+// each variant has its own bitsKey (they are separate screen arms); "1" stays exactly round 1's value. Fails to build before
+// the change (no w4a4_iu4_lut / w4a4_iu4_xreuse).
+static void testW4a4Variants() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::w4a4_iu4_lut == 0x20000u && nu::w4a4_iu4_xreuse == 0x40000u && nu::w4a4_iu4_wide == 0x80000u,
+           "w4a4_iu4_lut 0x20000, w4a4_iu4_xreuse 0x40000, w4a4_iu4_wide 0x80000");
+    // round 3 (v0252-w4a4r3): "5" = "3" + w4a4_iu4_occ8 (0x100000: w4q_gemm_m8, the LUT GEMM at 192 VGPRs); fails to build
+    // before the change (no w4a4_iu4_occ8)
+    NCHECK(nu::w4a4_iu4_occ8 == 0x100000u, "w4a4_iu4_occ8 0x100000");
+    const std::uint32_t v1 = nu::w4a4_sim_wga | nu::w4a4_iu4, v2 = v1 | nu::w4a4_iu4_lut, v3 = v2 | nu::w4a4_iu4_xreuse, v4 = v3 | nu::w4a4_iu4_wide;
+    const std::uint32_t v5 = v3 | nu::w4a4_iu4_occ8;
+    // v0252-w4a4lut: "6" = "3" + w4a4_iu4_rpipe (0x200000: w4q_gemm_mp, the level remap in the compute phase); fails to build
+    // before the change (no w4a4_iu4_rpipe)
+    NCHECK(nu::w4a4_iu4_rpipe == 0x200000u, "w4a4_iu4_rpipe 0x200000");
+    const std::uint32_t v6 = v3 | nu::w4a4_iu4_rpipe;
+    NCHECK(nu::parseW4a4("1") == std::optional<std::uint32_t>(v1), "parseW4a4(1) unchanged (round 1)");
+    NCHECK(nu::parseW4a4("2") == std::optional<std::uint32_t>(v2), "parseW4a4(2) = wga | iu4 | lut");
+    NCHECK(nu::parseW4a4("3") == std::optional<std::uint32_t>(v3), "parseW4a4(3) = wga | iu4 | lut | xreuse");
+    NCHECK(nu::parseW4a4("4") == std::optional<std::uint32_t>(v4), "parseW4a4(4) = wga | iu4 | lut | xreuse | wide (round 2b)");
+    NCHECK(nu::parseW4a4("5") == std::optional<std::uint32_t>(v5), "parseW4a4(5) = wga | iu4 | lut | xreuse | occ8 (round 3)");
+    NCHECK(nu::parseW4a4("6") == std::optional<std::uint32_t>(v6), "parseW4a4(6) = wga | iu4 | lut | xreuse | rpipe (w4a4lut)");
+    NCHECK(!nu::parseW4a4("7").has_value(), "parseW4a4(7) invalid");
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                nu::Target t = target(c, model, false);
+                t.w4a4_dense_fast_profile = 0;  // v0252-w4a4def: the opt-in plan (testW4a4Default covers the default)
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan d = pl(t, mode, {}), p1 = pl(t, mode, {{"W4A4", "1"}});
+                for (const auto& [v, want] : {std::pair<const char*, std::uint32_t>{"2", v2}, {"3", v3}, {"4", v4}, {"5", v5}, {"6", v6}}) {
+                    const nu::Plan o = pl(t, mode, {{"W4A4", v}});
+                    nu::Flags a = o.flags;
+                    a.w4a4_sim = 0;
+                    NCHECK(o.flags.w4a4_sim == (can ? want : 0u) && a == d.flags, "w4a4 {} {} {}: '{}' -> {} (want {}), nothing else moves", c.name, model, mode, v,
+                           o.flags.w4a4_sim, can ? want : 0u);
+                    NCHECK((o.bitsKey() != p1.bitsKey()) == can && (o.bitsKey() != d.bitsKey()) == can, "w4a4 {} {} {}: '{}' has its own bitsKey where taken",
+                           c.name, model, mode, v);
+                    std::size_t notes = 0;
+                    for (const std::string& n : o.ignored) notes += n.rfind(std::string("WHIRL_W4A4=") + v + " ignored", 0) == 0;
+                    NCHECK(notes == (can ? 0u : 1u), "w4a4 {} {} {}: '{}' {} notes (want {})", c.name, model, mode, v, notes, can ? 0 : 1);
+                    const nu::Plan both = pl(t, mode, {{"W4A4", v}, {"W4A4_SIM", "w1dram"}});
+                    std::size_t sn = 0;
+                    for (const std::string& n : both.ignored) sn += n.rfind("WHIRL_W4A4_SIM=w1dram ignored", 0) == 0;
+                    NCHECK(both.flags.w4a4_sim == (can ? want : 0u) && sn == 1, "w4a4 {} {} {}: '{}' replaces a sim value with one note", c.name, model, mode, v);
+                }
+            }
+}
+
+// v0252-w4a4def (PLAN V1-144): the copy-free W4A4 iu4 prefill GEMM (WHIRL_W4A4=3: LUT form + activation reuse per matmul
+// group) is the DEFAULT of the fast mode for dense MXFP4 models on the 8060S: device::Profile::w4a4_dense_fast (gfx1151 row 3,
+// gfx1201 row 0) -> numerics::Target::w4a4_dense_fast_profile, taken when WHIRL_W4A4 is UNSET under exactly the rule of an
+// explicit value (fast, the gfx1151 object, a dense model with MXFP4 tensors) and no WHIRL_W4A4_SIM research value is set (an
+// explicit research arm wins over a default). "0" / "" = off (the int8-activation GEMM, the A/B reference), "1".."5" as
+// before, an invalid value off with one note (as before). Precise / balance on the 8060S, every mode on the R9700 and the MoE
+// model in fast keep EXACTLY the plan of the row off (flags, bitsKey, notes, log line, overrides): the change is proven on the
+// plan, not on outputs. Fails to build before the change (no Target::w4a4_dense_fast_profile / Profile::w4a4_dense_fast);
+// with the field but without the default rule the default cell stays 0 (red).
+static void testW4a4Default() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    const std::uint32_t v3 = *nu::parseW4a4("3");
+    NCHECK(dev::k_profile_gfx1151.w4a4_dense_fast == 3 && dev::k_profile_gfx1201.w4a4_dense_fast == 0,
+           "w4a4 default rows: gfx1151 {} (want 3), gfx1201 {} (want 0)", dev::k_profile_gfx1151.w4a4_dense_fast, dev::k_profile_gfx1201.w4a4_dense_fast);
+    std::size_t on_cells = 0;
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Target t = target(c, model, false);
+                nu::Target t0 = t;
+                t0.w4a4_dense_fast_profile = 0;  // the plan before the default (today's)
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan d = pl(t, mode, {}), d0 = pl(t0, mode, {});
+                NCHECK(d.flags.w4a4_sim == (can ? v3 : 0u), "w4a4 default {} {} {}: unset -> {} (want {})", c.name, model, mode, d.flags.w4a4_sim,
+                       can ? v3 : 0u);
+                on_cells += can && d.flags.w4a4_sim == v3;
+                // nothing but w4a4_sim moves against the plan without the default; and nothing at all where it is not taken
+                nu::Flags a = d.flags;
+                a.w4a4_sim = d0.flags.w4a4_sim;
+                NCHECK(a == d0.flags && d.ignored == d0.ignored && d.overrides == d0.overrides && d.lossy_override == d0.lossy_override &&
+                           nu::logLine(d) == nu::logLine(d0),
+                       "w4a4 default {} {} {}: only w4a4_sim moves (no note, same log line / overrides)", c.name, model, mode);
+                NCHECK((d.bitsKey() != d0.bitsKey()) == can, "w4a4 default {} {} {}: bitsKey changes exactly where the default is taken", c.name, model,
+                       mode);
+                // the opt-out: "0" / "" = the plan without the default, no note
+                for (const char* v : {"0", ""}) {
+                    const nu::Plan z = pl(t, mode, {{"W4A4", v}});
+                    NCHECK(z.flags == d0.flags && z.bitsKey() == d0.bitsKey() && z.ignored == d0.ignored, "w4a4 default {} {} {}: '{}' = off, no note",
+                           c.name, model, mode, v);
+                }
+                // explicit values: exactly as on the row-off plan (as before the default)
+                for (const char* v : {"1", "2", "3", "4", "5", "6", "on"}) {
+                    const nu::Plan o = pl(t, mode, {{"W4A4", v}}), o0 = pl(t0, mode, {{"W4A4", v}});
+                    NCHECK(o.flags == o0.flags && o.bitsKey() == o0.bitsKey() && o.ignored == o0.ignored, "w4a4 default {} {} {}: explicit '{}' as before",
+                           c.name, model, mode, v);
+                }
+                // an explicit research arm wins over the default (W4A4 unset): the sim value alone, as before
+                const nu::Plan s = pl(t, mode, {{"W4A4_SIM", "w1dram"}}), s0 = pl(t0, mode, {{"W4A4_SIM", "w1dram"}});
+                NCHECK(s.flags == s0.flags && s.ignored == s0.ignored, "w4a4 default {} {} {}: WHIRL_W4A4_SIM set -> the sim arm, not the default", c.name,
+                       model, mode);
+                // the row value is the WHIRL_W4A4 digit it stands for (e.g. a row of 5 = the round-3 kernel)
+                nu::Target t5 = t;
+                t5.w4a4_dense_fast_profile = 5;
+                NCHECK(pl(t5, mode, {}).flags.w4a4_sim == (can ? *nu::parseW4a4("5") : 0u), "w4a4 default {} {} {}: a row of 5 -> parseW4a4(5)", c.name,
+                       model, mode);
+            }
+    NCHECK(on_cells == 1, "w4a4 default taken in {} cells (want 1: 8060S fast swift)", on_cells);
+    nu::Target tq = target(card("8060s"), "swift", false);
+    tq.has_mxfp4 = false;
+    NCHECK(pl(tq, "fast", {}).flags.w4a4_sim == 0u, "w4a4 default: a model without MXFP4 tensors -> off");
+}
+
+// v0252-w4a4vram (PLAN V1-144): the FORM of the fast dense MXFP4 W4A4 iu4 default by memory. numerics::w4a4CopyPick(copy
+// bytes, room) is the one rule: the copy form (WHIRL_W4A4=1: int4 weights converted once per matrix, ~0.625 B / weight) iff
+// the room is KNOWN and room >= copy bytes + w4a4_copy_margin (exactly at the margin = copy); unknown room, a short room or
+// no copy bytes = the LUT form (WHIRL_W4A4=3, the default since c8511116). The room is the GPU carve-out left after the model,
+// the KV pool and the 1.5 GiB desktop reserve (server UMA estimate); the CLI and every other load pass none. Plan cells: the
+// 8060S fast Swift plan takes parseW4a4(row copy digit 1) with room, parseW4a4(3) without; every other cell (precise /
+// balance, the R9700, the MoE model) is the plan without any room at all (flags / bitsKey / notes / log line / overrides);
+// an explicit WHIRL_W4A4 (0 / 1 / 3 / ...) and a WHIRL_W4A4_SIM value win whatever the room. Copy bytes: the Swift-1.5 27B
+// trunk shapes of the copy run's 400 "converted matrix" lines (w4a4p-pp2 sf_r1_B) sum to its measured 15204352000 B.
+// Fails to build before the change (no w4a4CopyPick / w4a4CopyBytesOf / w4a4_copy_margin / Target::w4a4_copy_* /
+// Profile::w4a4_dense_fast_copy).
+static void testW4a4VramForm() {
+    auto pl = [&](const nu::Target& t, const char* mode, std::vector<std::pair<const char*, const char*>> vals) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        for (const auto& [n, v] : vals) *r.env.find(n) = std::string(v);
+        return nu::plan(r, t);
+    };
+    // the rows: the gfx1151 row takes the copy form (digit 1) when it fits; the gfx1201 row never (no w4q kernels)
+    NCHECK(dev::k_profile_gfx1151.w4a4_dense_fast_copy == 1 && dev::k_profile_gfx1201.w4a4_dense_fast_copy == 0,
+           "w4a4 copy rows: gfx1151 {} (want 1), gfx1201 {} (want 0)", dev::k_profile_gfx1151.w4a4_dense_fast_copy,
+           dev::k_profile_gfx1201.w4a4_dense_fast_copy);
+    // copy bytes per matrix = the w4qMatOf allocation (int4 codes nrows x ncols / 2 + f32 scale per 32): the log's numbers
+    NCHECK(nu::w4a4CopyBytesOf(5120, 17408) == 55705600ull && nu::w4a4CopyBytesOf(17408, 5120) == 55705600ull &&
+               nu::w4a4CopyBytesOf(1024, 5120) == 3276800ull && nu::w4a4CopyBytesOf(10240, 5120) == 32768000ull,
+           "w4a4 copy bytes per matrix");
+    const struct {
+        std::uint32_t n, rows, cols;
+    } swift[] = {{48, 10240, 5120}, {32, 1024, 5120}, {16, 12288, 5120}, {128, 17408, 5120}, {64, 5120, 17408}, {64, 5120, 6144}, {48, 6144, 5120}};
+    std::uint64_t cb = 0;
+    std::uint32_t nm = 0;
+    for (const auto& s : swift) {
+        cb += s.n * nu::w4a4CopyBytesOf(s.rows, s.cols);
+        nm += s.n;
+    }
+    NCHECK(nm == 400 && cb == 15204352000ull, "w4a4 copy bytes Swift: {} matrices {} B (want 400, 15204352000)", nm, cb);
+    const std::uint64_t M = nu::w4a4_copy_margin, G = 1ull << 30;
+    NCHECK(M == 2 * G, "w4a4 copy margin {} (want 2 GiB: 1 GiB fit margin + 1 GiB for what the carve-out estimate leaves out)", M);
+    // the pure rule, a table of budgets
+    const struct {
+        const char* name;
+        std::uint64_t bytes;
+        std::optional<std::uint64_t> room;
+        bool copy;
+    } rows[] = {
+        {"64 GB carve-out, default 262144-token pool (33.15 GiB left)", cb, static_cast<std::uint64_t>(33.15 * G), true},
+        {"exactly at the margin", cb, cb + M, true},
+        {"one byte short of the margin", cb, cb + M - 1, false},
+        {"room = the copy alone (no margin)", cb, cb, false},
+        {"32 GB carve-out, default pool (1.15 GiB left)", cb, static_cast<std::uint64_t>(1.15 * G), false},
+        {"known room 0", cb, 0ull, false},
+        {"unknown room (CLI, discrete GPU, no carve-out read)", cb, std::nullopt, false},
+        {"no copy bytes (no matrix takes the copy)", 0, 64 * G, false},
+    };
+    for (const auto& c : rows) {
+        const nu::W4a4CopyPick p = nu::w4a4CopyPick(c.bytes, c.room);
+        NCHECK(p.copy == c.copy, "w4a4 copy pick '{}': copy {} (want {})", c.name, p.copy, c.copy);
+        NCHECK(p.known == c.room.has_value() && p.margin == M && p.need == c.bytes + M && p.room == c.room.value_or(0),
+               "w4a4 copy pick '{}': known {} need {} room {} margin {}", c.name, p.known, p.need, p.room, p.margin);
+        const std::string line = nu::w4a4CopyPickLine(p, 1, 3);
+        NCHECK(line.find(c.copy ? "copy form (WHIRL_W4A4=1" : "LUT form (WHIRL_W4A4=3") != std::string::npos,
+               "w4a4 copy pick '{}': log line names the form: {}", c.name, line);
+        NCHECK(line.find("margin") != std::string::npos && line.find(std::format("{:.2f} GiB", static_cast<double>(p.need) / G)) != std::string::npos &&
+                   line.find(std::format("{:.2f} GiB", static_cast<double>(M) / G)) != std::string::npos &&
+                   (c.room ? line.find(std::format("free {:.2f} GiB", static_cast<double>(*c.room) / G)) != std::string::npos
+                           : line.find("free memory unknown") != std::string::npos),
+               "w4a4 copy pick '{}': log line has needed / free / margin: {}", c.name, line);
+    }
+    // the plan
+    const std::uint32_t v1 = *nu::parseW4a4("1"), v3 = *nu::parseW4a4("3");
+    std::size_t copy_cells = 0;
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Target t0 = target(c, model, false);  // no room: the plan before this item
+                nu::Target tr = t0, ts = t0;
+                tr.w4a4_copy_bytes = ts.w4a4_copy_bytes = cb;
+                tr.w4a4_copy_room = cb + M;      // fits (at the margin)
+                ts.w4a4_copy_room = cb + M - 1;  // short by one byte
+                const bool can = std::string_view(mode) == "fast" && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const nu::Plan d0 = pl(t0, mode, {}), dr = pl(tr, mode, {}), ds = pl(ts, mode, {});
+                NCHECK(d0.flags.w4a4_sim == (can ? v3 : 0u) && ds.flags.w4a4_sim == d0.flags.w4a4_sim,
+                       "w4a4 form {} {} {}: no / short room -> {:#x} / {:#x} (want the LUT default {:#x})", c.name, model, mode, d0.flags.w4a4_sim,
+                       ds.flags.w4a4_sim, can ? v3 : 0u);
+                NCHECK(dr.flags.w4a4_sim == (can ? v1 : 0u), "w4a4 form {} {} {}: room -> {:#x} (want {:#x})", c.name, model, mode, dr.flags.w4a4_sim,
+                       can ? v1 : 0u);
+                copy_cells += can && dr.flags.w4a4_sim == v1;
+                // nothing but w4a4_sim moves; where the default is not taken nothing at all
+                nu::Flags a = dr.flags;
+                a.w4a4_sim = d0.flags.w4a4_sim;
+                NCHECK(a == d0.flags && dr.ignored == d0.ignored && dr.overrides == d0.overrides && dr.lossy_override == d0.lossy_override &&
+                           nu::logLine(dr) == nu::logLine(d0) && ds.bitsKey() == d0.bitsKey(),
+                       "w4a4 form {} {} {}: only w4a4_sim moves with the room", c.name, model, mode);
+                NCHECK((dr.bitsKey() != d0.bitsKey()) == can, "w4a4 form {} {} {}: bitsKey changes exactly where the copy is taken", c.name, model, mode);
+                // explicit values win over the room: the plan of the same value without any room
+                for (const char* v : {"0", "", "1", "2", "3", "5", "6"}) {
+                    const nu::Plan o = pl(tr, mode, {{"W4A4", v}}), o0 = pl(t0, mode, {{"W4A4", v}});
+                    NCHECK(o.flags == o0.flags && o.bitsKey() == o0.bitsKey() && o.ignored == o0.ignored, "w4a4 form {} {} {}: explicit '{}' ignores the room",
+                           c.name, model, mode, v);
+                }
+                const nu::Plan s = pl(tr, mode, {{"W4A4_SIM", "w1dram"}}), s0 = pl(t0, mode, {{"W4A4_SIM", "w1dram"}});
+                NCHECK(s.flags == s0.flags && s.ignored == s0.ignored, "w4a4 form {} {} {}: WHIRL_W4A4_SIM wins over the room", c.name, model, mode);
+                // a row without a copy digit never takes the copy, whatever the room
+                nu::Target tn = tr;
+                tn.w4a4_copy_profile = 0;
+                NCHECK(pl(tn, mode, {}).flags == d0.flags, "w4a4 form {} {} {}: copy digit 0 -> the LUT default", c.name, model, mode);
+            }
+    NCHECK(copy_cells == 1, "w4a4 copy form taken in {} cells (want 1: 8060S fast swift)", copy_cells);
+}
+
 // v0252-8sattn3 (PLAN V1-148): the plan flag attn_i4pf picks the second int4 form of the fast gfx1151 prefill attention
 // (attn_prefill_wmma_i4p / _s_i4p: int4 Q codes in LDS + K / V register prefetch, bit-identical to attn_prefill_wmma_i4 /
 // _s_i4). It can only be on where attn_i4qk is on (fast, 8060S, MXFP4). Round 3 (default flip): device::Profile::
@@ -2803,6 +3173,11 @@ void testNumericsPlan(int& pass, int& fail) {
     testLsplitFlag();  // v0252-l2split (fails to build before the change: no attn_lsplit / parseLsplit)
     testAttnSxFlag();  // v0252-strixc2 (fails before the port: loadFlags never sets attn_sx)
     testAttnI4qkFlag();  // v0252-8sfp (fails before the port: loadFlags never sets attn_i4qk)
+    testW4a4SimFlag();  // v0252-w4a4k2 (fails to build before the change: no Flags::w4a4_sim / parseW4a4Sim)
+    testW4a4Flag();  // v0252-w4a4p (fails to build before the change: no parseW4a4 / w4a4_iu4 / EnvValues::w4a4)
+    testW4a4Variants();  // v0252-w4a4p round 2 (fails to build before the change: no w4a4_iu4_lut / w4a4_iu4_xreuse)
+    testW4a4Default();  // v0252-w4a4def (fails to build before the change: no Target::w4a4_dense_fast_profile; then red while the rule is missing)
+    testW4a4VramForm();  // v0252-w4a4vram (fails to build before the change: no w4a4CopyPick / Target::w4a4_copy_room / Profile::w4a4_dense_fast_copy)
     testAttnSxnFlag();  // v0252-attnsx (fails to build before the change: no Flags::attn_sxn / Target::attn_sxn_profile)
     testAttnPfxFlag();  // v0252-attnlat (fails to build before the change: no Flags::attn_pfx / Target::attn_pfx_profile)
     testAttnI4pfFlag();  // v0252-8sattn3 (port: fails without the flag; round 3: fails while the gfx1151 row is off)

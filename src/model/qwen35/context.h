@@ -517,6 +517,13 @@ public:
     DevPtr allocZero(std::uint64_t bytes);
     void freeAlloc(DevPtr p);
 
+    // v0252-w4a4vram (PLAN V1-144, dispatch.cpp): the bytes the W4A4 copy form (WHIRL_W4A4=1, w4qMatOf) would add for these
+    // matrices (the ones ops::w4a4Takes accepts, numerics::w4a4CopyBytesOf each; 0 without the w4q kernels), and their
+    // conversion at load when the memory rule took the copy form. false = an allocation failed: every copy made here is freed
+    // again (the caller falls back to the LUT form)
+    std::uint64_t w4qCopyBytes(const std::vector<const Mat*>& mats) const;
+    bool w4qConvertAtLoad(const std::vector<const Mat*>& mats);
+
     // ---- matmul dispatch queries (public for tests/model: the dispatch tables, no GPU). The launch internals
     // (gemvLaunch, matmulGroup, matmul, gemmF16, gdnIn2, x16bOff, run) are private since arch025-M3.
     // The matmul problem / flags matmul() hands to ops::chooseMatmulPath and ops::chooseGemvTile (K-1; the
@@ -537,7 +544,43 @@ protected:
     // v0252-8sdec: the precise grouped gemvh of matmulGroup (false = not grouped, nothing launched)
     bool matmulGroupGemvh(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, std::uint32_t n);
     void matmul(const Mat& w, DevPtr xin, DevPtr y, std::uint32_t n, bool accumulate);
-    void gemmF16(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
+    // w4s_w: v0252-w4a4k2, the W4A4 fake-quant weight half, 0 off / grid + 1 (ops::GemmFlags::w4s_w; only Context::matmul sets it)
+    void gemmF16(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc, std::uint8_t w4s_w = 0, std::uint8_t w4s_gain = 0);
+    // v0252-w4a4k2 round 3: the gain cache of the W4A4 fake-quant arm (dispatch.cpp w4sGainsOf); w4s_gain_cur = the gains of the
+    // matrix gemmF16 is launching (0 = none)
+    struct W4sGain {
+        DevPtr w = 0;
+        int grid = 0;
+        std::uint8_t mode = 0;
+        DevPtr gains = 0;
+    };
+    std::vector<W4sGain> w4s_gains;
+    DevPtr w4s_gain_cur = 0, w4s_terms = 0;
+    std::uint64_t w4s_terms_rows = 0;
+    DevPtr w4sGainsOf(const Mat& w, int grid, std::uint8_t mode);
+    // v0252-w4a4p (PLAN V1-144 round 1): the product W4A4 iu4 GEMM (dispatch.cpp w4qGemm): per matrix its int4 copy (wq: nrows x
+    // ncols / 2 bytes, ws: nrows x ncols / 32 f32 scales with the tensor gain folded in), converted at the first use and kept for
+    // the Context's life (~0.63 bytes per weight; WHIRL_W4A4=1 only); w4q_x = the packed activations of one call
+    struct W4qMat {
+        DevPtr w = 0, wq = 0, ws = 0;
+    };
+    std::vector<W4qMat> w4q_mats;
+    DevPtr w4q_x = 0;
+    std::uint64_t w4q_x_bytes = 0, w4q_bytes = 0;
+    W4qMat w4qMatOf(const Mat& w);
+    void w4qGemm(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
+    // round 2 (WHIRL_W4A4=2 / 3, dispatch.cpp w4qGemmLut): the LUT form - no weight copy (the kernel reads the MXFP4 matrix and
+    // the reference arm's gains); w4q_x holds the input packed in the MXFP4 order. w4q_grp: inside matmulGroup (the matrices of
+    // one input); with reuse (=3) a call there skips the packing when w4q_xm_src / w4q_xm_count name the input already packed.
+    // w4q_lut_n: matrices that took the LUT form (one stderr line each at the first use)
+    DevPtr w4q_xm_src = 0;
+    std::uint64_t w4q_xm_count = 0;
+    bool w4q_grp = false;
+    std::uint32_t w4q_lut_n = 0;
+    // wide: w4q_gemm_m2 (round 2b); occ8: w4q_gemm_m8 (round 3, v0252-w4a4r3: the 192-VGPR kernel; ignored when wide);
+    // rpipe: w4q_gemm_mp (v0252-w4a4lut: the level remap in the compute phase; ignored when wide or occ8)
+    void w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc, bool reuse, bool wide, bool occ8 = false,
+                    bool rpipe = false);
     void gemmPlanLaunch(const ops::GemmPlan& p, const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
     bool gdnIn2(const GdnW& g, std::uint32_t n) const;
     // x16b: f16 sub-buffer of x16 past the fp8 rows (tiled fp8 pads to 16 rows), 256-aligned

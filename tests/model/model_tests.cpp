@@ -2599,6 +2599,8 @@ void testEnvSnapshot() {
                                      "ARGMAX_MB",  // v0252-f1arg3: Model::load -> Context::argmaxMbMode (iso forward.mtp_verify argmax_mb)
                                      "ATTN_SX",  // v0252-strixc2: numerics loadFlags, not in the exec dump (unit testAttnSxFlag)
                                      "ATTN_I4QK",  // v0252-8sfp: numerics loadFlags, not in the exec dump (unit testAttnI4qkFlag)
+                                     "W4A4_SIM",  // v0252-w4a4k2: numerics loadFlags, not in the exec dump (unit testW4a4SimFlag)
+                                     "W4A4",  // v0252-w4a4p: numerics loadFlags, not in the exec dump (unit testW4a4Flag)
                                      "ATTN_I4PF",  // v0252-8sattn3: numerics loadFlags, not in the exec dump (unit testAttnI4pfFlag)
                                      "ATTN_SXN",  // v0252-attnsx: numerics loadFlags, not in the exec dump (unit testAttnSxnFlag)
                                      "ATTN_PFX",  // v0252-attnlat: numerics loadFlags, not in the exec dump (unit testAttnPfxFlag)
@@ -3137,6 +3139,8 @@ nu::Target targetOf(const q::Model& m) {
     t.attn_sx_dense_profile = whirl::device::profile(m.arch).attn_sx_dense;  // v0252-swattn
     t.attn_i4qk_profile = whirl::device::profile(m.arch).attn_i4qk_fast;  // v0252-8sfp
     t.attn_i4pf_profile = whirl::device::profile(m.arch).attn_i4_qlds_pf;  // v0252-8sattn3
+    t.w4a4_dense_fast_profile = whirl::device::profile(m.arch).w4a4_dense_fast;  // v0252-w4a4def
+    t.w4a4_copy_profile = whirl::device::profile(m.arch).w4a4_dense_fast_copy;  // v0252-w4a4vram
     t.attn_pfx_profile = whirl::device::profile(m.arch).attn_pfx_f16r;  // v0252-attnlat
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
@@ -3236,6 +3240,25 @@ void testRelaxDefaultTarget() {
             const nu::Plan a1 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t);
             const nu::Plan a0 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t0);
             check(a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0) && !a1.flags.relax_on, cell + ": " + mode + " changed by the dense arm");
+        }
+        // v0252-w4a4def (PLAN V1-144): the loader passes the device row's fast dense W4A4 default to the plan (gfx1151 3, gfx1201
+        // 0): Swift fast on the 8060S plans the W4A4 iu4 GEMM (= WHIRL_W4A4=3) with no WHIRL_W4A4 set, the R9700 does not;
+        // precise / balance equal the plan without the row. Fails to build before the change (no Target::w4a4_dense_fast_profile).
+        check(t.w4a4_dense_fast_profile == (g51 ? 3u : 0u), std::format("{}: numericsTarget w4a4 default {}", cell, t.w4a4_dense_fast_profile));
+        check(n2a::targetOf(*m).w4a4_dense_fast_profile == t.w4a4_dense_fast_profile, cell + ": n2a::targetOf w4a4 default differs from numericsTarget");
+        check(pf.flags.w4a4_sim == (g51 ? *nu::parseW4a4("3") : 0u), std::format("{}: Swift fast w4a4_sim {:#x}", cell, pf.flags.w4a4_sim));
+        // v0252-w4a4vram (PLAN V1-144): the loader passes the row's copy-form digit (gfx1151 1, gfx1201 0) and the room the server
+        // measured (LoadOptions::w4a4_copy_room -> Model::w4a4_copy_room); a load without one (this one, the CLI) has no room, so
+        // the LUT default above stands. Fails to build before the change (no Target::w4a4_copy_profile / _room).
+        check(t.w4a4_copy_profile == (g51 ? 1u : 0u) && !t.w4a4_copy_room.has_value(),
+              std::format("{}: numericsTarget w4a4 copy digit {} room {}", cell, t.w4a4_copy_profile, t.w4a4_copy_room.has_value()));
+        check(n2a::targetOf(*m).w4a4_copy_profile == t.w4a4_copy_profile, cell + ": n2a::targetOf w4a4 copy digit differs from numericsTarget");
+        for (const char* mode : {"precise", "balance"}) {
+            nu::Target t0 = t;
+            t0.w4a4_dense_fast_profile = 0;
+            const nu::Plan a1 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t);
+            const nu::Plan a0 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t0);
+            check(a1.flags == a0.flags && a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0), cell + ": " + mode + " changed by the w4a4 default");
         }
     }
 #ifdef WHIRL_SOURCE_DIR

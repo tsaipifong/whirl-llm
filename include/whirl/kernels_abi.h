@@ -699,6 +699,13 @@ template <class T>
 using PerType = std::array<T, kNTypes>;
 using Nt = std::array<PerType<Function>, kMaxSmallBatch - 1>;  // [nt - 2][type]
 
+// v0252-w4a4k2 round 2: the W4A4 fake-quant arm's weight-grid entries (kernels/gfx1151/gemm_w4a4s.hip), index = grid
+inline constexpr const char* kW4sDqNames[5] = {"w4s_dequant_f16_mxfp4", "w4s_dequant_f16_mxfp4_w1", "w4s_dequant_f16_mxfp4_w1e",
+                                               "w4s_dequant_f16_mxfp4_w1d", "w4s_dequant_f16_mxfp4_wb"};
+// round 3: the gain twins (extra arg const float* gain: one per row) and the gain-terms kernel w4s_gain_terms(W, rb, ncols,
+// nrows, grid, double* num, double* den)
+inline constexpr const char* kW4sDqgNames[5] = {"w4s_dequant_f16_mxfp4_gn", "w4s_dequant_f16_mxfp4_w1_gn", "w4s_dequant_f16_mxfp4_w1e_gn",
+                                                "w4s_dequant_f16_mxfp4_w1d_gn", "w4s_dequant_f16_mxfp4_wb_gn"};
 struct MatmulKernels {
     using F = Function;
     bool gv_grp = false;  // gemvq_<T> / ggemv* take GvArgs (gemv_grouped_abi present)
@@ -734,6 +741,30 @@ struct MatmulKernels {
     std::array<F, kGemmFqCfgs.size()> gemmfq{};  // gemmfq_<kGemmFqNames[i]>_mxfp4 (gfx1151 code object; null elsewhere)
     std::array<F, kGemmFqCfgs.size()> gemmfq_grp{};  // v0252-8sbadopt: the slot's g8 twin (gemmFqNames; null: none / WHIRL_FQ_RASTER set)
     F gemmh_f16{}, gemmhh_f16{};
+    // v0252-w4a4k2 (PLAN V1-144 K2; gfx1151 code object only, kernels/gfx1151/gemm_w4a4s.hip): the W4A4 fake-quant research
+    // arm (numerics flag w4a4_sim, fast only): w4s_dequant_f16_mxfp4 (dequant_f16 ABI, re-quantized int4 grid per 32) and
+    // w4s_quant_x16(X, Xq, u64 nblk, i32 mse) (per-32 int4 round trip of f16 activations); null elsewhere
+    // round 2: w4s_dq[g] = the weight grid g (kW4sDqNames; 0 = w, 1 = w1, 2 = w1e, 3 = w1d, 4 = wb)
+    std::array<F, 5> w4s_dq{};
+    std::array<F, 5> w4s_dqg{};  // round 3: kW4sDqgNames (gain per row)
+    F w4s_gterms{};               // round 3: w4s_gain_terms
+    F w4s_qx{};
+    // v0252-w4a4p (PLAN V1-144 round 1; gfx1151 code object only, kernels/gfx1151/gemm_w4a4q.hip): the PRODUCT W4A4 iu4 GEMM
+    // (numerics flag w4a4_sim bit w4a4_iu4, WHIRL_W4A4=1, fast only): w4q_wconv_mxfp4(W, rb, Wq, Ws, ncols, nrows, gain) (once per
+    // matrix), w4q_quant_x(X, Xq, Xs, u64 nblk), w4q_gemm(Wq, Ws, Xq, Xs, Y, ncols, nrows, n_tok, acc, h16); null elsewhere
+    F w4q_wc{}, w4q_qx{}, w4q_gemm{};
+    // round 2 (WHIRL_W4A4=2 / 3, the LUT form, no weight copy): w4q_quant_xm(X, Xq, Xs, u64 nblk) (MXFP4 nibble order),
+    // w4q_gemm_m(W, u64 rb, gain, Xq, Xs, Y, ncols, nrows, n_tok, acc, h16) (reads the MXFP4 matrix); null outside gfx1151
+    F w4q_qxm{}, w4q_gemm_m{};
+    // round 2b (WHIRL_W4A4=4): w4q_gemm_m2 = w4q_gemm_m's arguments, 512 threads x 256 tokens; grid (ceil(n / 256), nrows / 128)
+    F w4q_gemm_m2{};
+    // round 3 (v0252-w4a4r3, WHIRL_W4A4=5): w4q_gemm_m8 = w4q_gemm_m's arguments, tile and grid (ceil(n / 128), nrows / 128) x 256,
+    // per-32-block loop rolled (192 VGPRs); null outside gfx1151
+    F w4q_gemm_m8{};
+    // v0252-w4a4lut (WHIRL_W4A4=6): w4q_gemm_mp = w4q_gemm_m's arguments, tile and grid, the level remap of the A panel in the
+    // compute phase instead of the barrier-serialized store phase (same bits); null outside gfx1151. The kt-bench probes
+    // w4q_kt_probe_m_pipe / _m_nolut of the same object are NOT loaded here (whirl-kernel-test looks them up by name)
+    F w4q_gemm_mp{};
     // activation converters of the GEMV / GEMM inputs
     F f32_to_f16{}, quantize_q8{}, qact_fp8{}, qact_fp8t{};
 
