@@ -107,6 +107,7 @@ struct SlotData : SlotPrefix, SlotTier {
     float dfl_nd = 0;
     std::uint32_t dfl_cycles = 0;
     std::uint32_t dfl_w_prev = 0;  // v0252-dspine-p7: the last width WHIRL_DFLASH_WIDTH=auto picked (pickDrafts' prev)
+    std::uint32_t dfl_last_nd = 0, dfl_last_acc = 0;  // v0252-dspine-p8: drafts offered / accepted in the last DFlash cycle
     std::array<std::uint32_t, max_small_batch + 1> batch{};
     std::size_t n_batch = 0;
     std::uint32_t last_log_n = 0;

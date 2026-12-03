@@ -246,11 +246,11 @@ void SpecCycle::dflashDrafts(Cycle& cy) {
             if (lim_k == 0) continue;
             if (opt_.dfl_width_auto) {
                 // v0252-dspine-p7 (PLAN V1-153): the width with the most expected tokens per ms (MTP's auto rule on this slot's
-                // DFlash acceptance and the measured DFlash cycle times; scratch/v0252_dspine/p7/sim_pick.txt: within ~1 % of
-                // the best fixed width on the offline acceptance replay)
+                // DFlash acceptance and the measured DFlash cycle times); v0252-dspine-p8: spec::dflashWidth starts at 8 and
+                // doubles after a cycle that accepted all of its >= 4 drafts (a full acceptance is censored), else that rule
                 const qwen35::DraftAccept* accs[1] = {&sl.dfl_acc};
                 const qwen35::DraftTiming& tmw = spec_.dtiming[std::min<std::size_t>(cy.A, gdn_max_seg)];
-                lim_k = std::min(lim_k, qwen35::pickDrafts(accs, tmw, lim_k, sl.dfl_cycles, sl.dfl_w_prev));
+                lim_k = std::min(lim_k, qwen35::dflashWidth(accs, tmw, lim_k, sl.dfl_cycles, sl.dfl_w_prev, sl.dfl_last_nd, sl.dfl_last_acc));
                 sl.dfl_w_prev = lim_k;
             }
             const std::vector<std::uint32_t> d = m_.dflashDraft(sl.id, sl.next, sl.pos, opt_.dfl_p_min, opt_.dfl_n_min, lim_k);
@@ -714,6 +714,8 @@ void SpecCycle::acceptSlot(Cycle& cy, std::size_t k, const sampling::Acceptor& a
         }
     } else if (cy.dsrc[k] == 2) {
         sl.dfl_acc.update(nd_dev, acc);
+        sl.dfl_last_nd = nd_dev;
+        sl.dfl_last_acc = acc;
         sl.dfl_cycles += 1;
         bst_.dfl_cycles += 1;
         bst_.dfl_drafted += nd_dev;

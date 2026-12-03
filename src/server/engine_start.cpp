@@ -235,6 +235,8 @@ bool SlotStart::startJob(Slot& sl, Job& job) {
     sl.dfl_nd = static_cast<float>(m_.dflashMaxDrafts());
     sl.dfl_cycles = 0;
     sl.dfl_w_prev = 0;
+    sl.dfl_last_nd = 0;
+    sl.dfl_last_acc = 0;
     // relaxacc: a solo request starts from the same draft-policy state every time (the kept
     // tokens depend on the drafts), so its output depends only on prompt, seed and settings
     if ((opt_.timing_reset || opt_.relax.on) && (opt_.use_mtp || opt_.use_dflash)) {

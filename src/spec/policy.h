@@ -210,6 +210,16 @@ struct DraftTiming {
 // Draft count in [1, max] maximizing sum(E) / T (see the prototype notes).
 std::uint32_t pickDrafts(std::span<const DraftAccept* const> accepts, const DraftTiming& timing, std::uint32_t max,
                          std::uint32_t cycle, std::uint32_t prev);
+// v0252-dspine-p8 (PLAN V1-153): the DSpine / DFlash2 width of WHIRL_DFLASH_WIDTH=auto. A cycle that accepted every one
+// of its offered drafts says only that the run is at least that long (censored), and DraftAccept never sees the positions
+// past the width, so pickDrafts alone stays narrow on text where every draft is accepted. Rule: the first DFlash cycle of a
+// request (cycle 0) -> min(max, dflash_width_start); last cycle offered w >= dflash_width_grow_min drafts and accepted all
+// -> min(max, 2 w); otherwise pickDrafts(accepts, timing, max, cycle, prev). last_offered / last_accepted: the slot's last
+// DFlash cycle (0 / 0: none). Prior art and replay: progress/v0252-dspine-p8.PRIOR_ART.md, scratch/v0252_dspine/p8/sim_rule2.txt.
+inline constexpr std::uint32_t dflash_width_start = 8;
+inline constexpr std::uint32_t dflash_width_grow_min = 4;
+std::uint32_t dflashWidth(std::span<const DraftAccept* const> accepts, const DraftTiming& timing, std::uint32_t max,
+                          std::uint32_t cycle, std::uint32_t prev, std::uint32_t last_offered, std::uint32_t last_accepted);
 
 // ---- per-slot draft allocation (T4-1): pure model code, not wired into the engine yet
 
