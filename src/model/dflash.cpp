@@ -145,8 +145,27 @@ u64 Model::dflashSlotBytes() const {
 
 void Model::dflashIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u32 pos0) {
     if (!dfr || slot >= dfr->slots.size() || n == 0) return;
+    // v0252-dspine-p2: the loop moved verbatim into drafterIngest (shared with DSpine); the same launches in the same order
     const DFlashConfig& c = dflash->cfg;
-    DFlashRun& r = *dfr;
+    DrafterIngestW w;
+    w.fc = &dflash->fc;
+    w.enc_norm = dflash->enc_norm;
+    for (u32 l = 0; l < c.n_layer; ++l) {
+        w.k.push_back(&dflash->layers[l].k);
+        w.v.push_back(&dflash->layers[l].v);
+        w.k_norm.push_back(dflash->layers[l].k_norm);
+    }
+    w.n_embd = c.n_embd;
+    w.n_head_kv = c.n_head_kv;
+    w.head_dim = c.head_dim;
+    w.n_feat = static_cast<u32>(c.target_layers.size());
+    w.rope_base = c.rope_base;
+    w.eps = c.eps;
+    drafterIngest(w, *dfr, slot, feats, stride, row0, n, pos0, true);
+}
+
+void Model::drafterIngest(const DrafterIngestW& dw, DFlashRun& r, u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u32 pos0, bool prof) {
+    if (slot >= r.slots.size() || n == 0) return;
     DFlashSlotCtx& sc = r.slots[slot];
     // only the last ring rows can ever be seen; larger batches go in pieces
     if (n > r.ring) {
@@ -154,41 +173,47 @@ void Model::dflashIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u3
         pos0 += n - r.ring;
         n = r.ring;
     }
-    const u64 E = c.n_embd, kvw = static_cast<u64>(c.n_head_kv) * c.head_dim;
-    const u32 nl = static_cast<u32>(c.target_layers.size());
-    const float theta_scale = std::pow(c.rope_base, -2.0f / static_cast<float>(c.head_dim));
-    g_prof.ingests++;
+    const u64 E = dw.n_embd, kvw = static_cast<u64>(dw.n_head_kv) * dw.head_dim;
+    const u32 nl = dw.n_feat, n_layer = static_cast<u32>(dw.k.size());
+    const float theta_scale = std::pow(dw.rope_base, -2.0f / static_cast<float>(dw.head_dim));
+    // a profile that is never on (the DSpine ingest adds no DFlash2 profile rows); built once
+    static DflProf off = [] {
+        DflProf p;
+        p.on = false;
+        return p;
+    }();
+    DflProf& pr = prof ? g_prof : off;
+    pr.ingests++;
     for (u32 done = 0; done < n;) {
-        g_prof.start(stream);
+        pr.start(stream);
         const u32 m = std::min(n - done, r.ingest_rows);
         const u32 p0 = pos0 + done;
         // g = rmsnorm(fc . concat(features)) * enc_norm; fc as nl column blocks of n_embd
-        const u64 col_bytes = dflash->fc.row_bytes / nl;
+        const u64 col_bytes = dw.fc->row_bytes / nl;
         for (u32 j = 0; j < nl; ++j) {
-            Mat fj = dflash->fc;
+            Mat fj = *dw.fc;
             fj.ptr += j * col_bytes;
-            fj.ncols = c.n_embd;
+            fj.ncols = dw.n_embd;
             xq_src = 0;
             x16_src = 0;
             matmul(fj, feats + (static_cast<u64>(j) * stride + row0 + done) * E * 4, r.ing_g, m, j > 0);
         }
-        hip::launch(k.rmsnorm, D(m), D(256), 0, stream, r.ing_g, dflash->enc_norm, r.ing_g, I(E), I(E), I(E), c.eps);
+        hip::launch(k.rmsnorm, D(m), D(256), 0, stream, r.ing_g, dw.enc_norm, r.ing_g, I(E), I(E), I(E), dw.eps);
         std::vector<i32> ph(m);
         for (u32 i = 0; i < m; ++i) ph[i] = static_cast<i32>(p0 + i);
         hip::streamSync(stream);
-        g_prof.mark(stream, "i1 fc+norm");
+        pr.mark(stream, "i1 fc+norm");
         hip::upload(r.ing_pos, ph.data(), ph.size() * 4);
-        for (u32 l = 0; l < c.n_layer; ++l) {
-            const DFlashLayerW& w = dflash->layers[l];
+        for (u32 l = 0; l < n_layer; ++l) {
             xq_src = 0;
             x16_src = 0;
-            matmul(w.k, r.ing_g, r.ing_k, m, false);
+            matmul(*dw.k[l], r.ing_g, r.ing_k, m, false);
             xq_src = 0;
             x16_src = 0;
-            matmul(w.v, r.ing_g, r.ing_v, m, false);
-            hip::launch(k.rmsnorm, D(m * c.n_head_kv), D(256), 0, stream, r.ing_k, w.k_norm, r.ing_k, I(c.head_dim), I(c.head_dim),
-                        I(c.head_dim), c.eps);
-            hip::launch(k.rope_neox, D(c.n_head_kv, m), D(64), 0, stream, r.ing_k, r.ing_pos, I(c.head_dim), I(kvw), I(c.head_dim),
+            matmul(*dw.v[l], r.ing_g, r.ing_v, m, false);
+            hip::launch(k.rmsnorm, D(m * dw.n_head_kv), D(256), 0, stream, r.ing_k, dw.k_norm[l], r.ing_k, I(dw.head_dim), I(dw.head_dim),
+                        I(dw.head_dim), dw.eps);
+            hip::launch(k.rope_neox, D(dw.n_head_kv, m), D(64), 0, stream, r.ing_k, r.ing_pos, I(dw.head_dim), I(kvw), I(dw.head_dim),
                         theta_scale);
             // rows go to ring index position % ring (at most two contiguous pieces)
             const ::whirl::dflash::RingPieces rp = ::whirl::dflash::ringPieces(p0, m, r.ring);
@@ -199,7 +224,7 @@ void Model::dflashIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u3
                 hip::copyAsync(sc.vc[l], r.ing_v + rp.first * kvw * 4, rp.second * kvw * 4, stream);
             }
         }
-        g_prof.mark(stream, "i2 k/v proj+rope+ring");
+        pr.mark(stream, "i2 k/v proj+rope+ring");
         for (u32 i = 0; i < m; ++i) sc.cpos_h[(p0 + i) % r.ring] = static_cast<i32>(p0 + i);
         done += m;
     }
@@ -208,8 +233,13 @@ void Model::dflashIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u3
 }
 
 void Model::dflashTrim(u32 slot, u32 keep) {
-    if (!dfr || slot >= dfr->slots.size()) return;
-    DFlashSlotCtx& sc = dfr->slots[slot];
+    if (!dfr) return;
+    drafterTrim(*dfr, slot, keep);  // v0252-dspine-p2: shared with DSpine (verbatim)
+}
+
+void Model::drafterTrim(DFlashRun& r, u32 slot, u32 keep) {
+    if (slot >= r.slots.size()) return;
+    DFlashSlotCtx& sc = r.slots[slot];
     bool changed = false;
     for (i32& p : sc.cpos_h)
         if (p >= static_cast<i32>(keep)) {

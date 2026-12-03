@@ -77,6 +77,31 @@ struct DFlashRun {
     std::vector<DFlashSlotCtx> slots;
 };
 
+// The context-ingest weights of a block drafter (v0252-dspine-p2): what Model::drafterIngest reads, so DFlash2 and DSpine
+// share one ingest (fc over the target features + enc norm, then each drafter layer's K (k_norm, RoPE) and V into the ring).
+struct DrafterIngestW {
+    const Mat* fc = nullptr;     // [n_embd, n_feat * n_embd]
+    DevPtr enc_norm = 0;
+    std::vector<const Mat*> k, v;  // per drafter layer
+    std::vector<DevPtr> k_norm;
+    std::uint32_t n_embd = 0, n_head_kv = 0, head_dim = 0, n_feat = 0;
+    float rope_base = 0, eps = 0;
+};
+
+// DSpine drafter run state (Model::dspineSetup, src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9). ctx = the context
+// ring, ingest scratch and per-slot context, shared code with DFlash2 (Model::drafterIngest / drafterTrim); the rest is the
+// scratch of one draft block (block rows) and of the refinement tail (n K = (block - 1) * head_topk rows).
+struct DSpineRun {
+    DFlashRun ctx;
+    DevPtr x = 0, xin = 0, h = 0, q = 0, kb = 0, vb = 0, att = 0, o = 0, g = 0, u = 0;            // layer
+    DevPtr nrm = 0, rms = 0, proj = 0, z = 0, anc = 0, packed = 0, msg = 0, delta = 0, raw = 0;     // bridge write
+    DevPtr logits = 0, ckey = 0, cval = 0, cand = 0, sid = 0, ecb = 0, gv = 0, mgv = 0, dref = 0;  // tail
+    DevPtr refn = 0, hrows = 0, table = 0, out = 0;
+    // debug (dspine-dump): per layer [n_layer][block][...] after each step of the layer; 0 = off
+    DevPtr dbg_pre = 0, dbg_rms = 0, dbg_z = 0, dbg_packed = 0, dbg_msg = 0, dbg_out = 0, dbg_xin = 0;
+    std::uint32_t rows = 0;  // block rows of the latest draft (dspine::blockRows of its width)
+};
+
 struct LoadOptions {
     // Prefill batch (rows per forward) the buffers are sized for.
     std::uint32_t max_batch = max_batch_default;
@@ -192,6 +217,32 @@ public:
                                            std::uint32_t n_min = 0);
     // Forget context rows at positions >= keep (rejected drafts, rollback).
     void dflashTrim(std::uint32_t slot, std::uint32_t keep);
+    // The shared ingest / trim of the block drafters (v0252-dspine-p2): dflashIngest / dflashTrim are these on dfr with the
+    // DFlash2 weights (the same launches as before), dspineIngest / dspineTrim on dsr->ctx with the DSpine weights.
+    void drafterIngest(const DrafterIngestW& w, DFlashRun& r, std::uint32_t slot, DevPtr feats, std::uint32_t stride, std::uint32_t row0,
+                       std::uint32_t n, std::uint32_t pos0, bool prof);
+    void drafterTrim(DFlashRun& r, std::uint32_t slot, std::uint32_t keep);
+
+    // ---- DSpine drafter forward (src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9). Not wired into any decode loop yet
+    // (part 3): loadDSpine binds the weights for the dump / check tools; Model::loadDrafter still refuses a DSpine file.
+    std::unique_ptr<DSpineW> dspine;
+    std::unique_ptr<DSpineRun> dsr;
+    // Validates a DSpine GGUF against this target and binds its weights (VRAM bytes).
+    std::uint64_t loadDSpine(const gguf::File& f, LoadStats& stats);
+    // First kernel the DSpine forward needs that the code object lacks ("" = all present).
+    std::string dspineMissingKernel() const;
+    // Buffers for `slots` contexts (ring = the window) and ingest batches of up to `ingest_rows` rows; `debug` keeps every
+    // layer's bridge tensors (dspine-dump).
+    void dspineSetup(std::uint32_t slots, std::uint32_t ingest_rows, bool debug = false);
+    std::uint64_t dspineSlotBytes() const;
+    // Context rows (same layout and math as dflashIngest).
+    void dspineIngest(std::uint32_t slot, DevPtr feats, std::uint32_t stride, std::uint32_t row0, std::uint32_t n, std::uint32_t pos0);
+    void dspineTrim(std::uint32_t slot, std::uint32_t keep);
+    // One draft block [anchor, MASK x width] at positions pos .. pos + width against the slot's context (< pos): 5 layers
+    // with block-causal attention and the bridge write after each, the target head, top-K, the refinement table of the
+    // last write and the greedy serial chain (p_min / n_min). width 0 = block - 1. Up to width draft tokens.
+    std::vector<std::uint32_t> dspineDraft(std::uint32_t slot, std::uint32_t anchor, std::uint32_t pos, std::uint32_t width = 0,
+                                           float p_min = 0, std::uint32_t n_min = 0);
     std::uint64_t kvBytesPerTokenFmt(KvFormat kv) const;
     std::uint64_t kvBytesPerToken() const { return kvBytesPerTokenFmt(kv_fmt); }
     std::uint32_t kvLayers() const;

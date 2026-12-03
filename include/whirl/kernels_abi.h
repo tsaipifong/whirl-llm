@@ -175,6 +175,16 @@
 //   dflash_attn_long(same arguments)                                  (W + B > kDFlashAttnKeys: chunked, online softmax)
 //   dflash_attn_bc / dflash_attn_long_bc(same arguments, int causal)  (v0252-dspine-p1: causal 0 == the two above bit
 //            for bit; causal != 0: block key j visible to query row t iff j <= t, the DSpine drafter's block-causal mask)
+//  DSpine drafter (optional; kernels/dspine.hip, v0252-dspine-p2):
+//   dspine_read_norm(x, nrm, rms, int n, float eps)                             grid (rows), block 256
+//   dspine_read_code(proj, anc, z, int C, float scale, float eps)                grid (rows), block 256 (row 0 = scale * anc)
+//   dspine_message(packed, bias, msg, int R, int rows)                           grid (ceil(R / 256), rows), block 256
+//   dspine_finish(f, delta, rms, w, out, xin, raw (0 = no stash), int n, float eps)  grid (rows), block 256
+//   dspine_cand(const int* key, int n, int K, int anchor, int* cand, int* sid)    grid 1, block 64 (K <= 64)
+//   dspine_gate_value(packed, gv, bias, m, int R, int K, int n, float scale)     grid (ceil(R / 256), n K), block 256
+//   dspine_refine(raw, rms, d, w, out, int n_embd, int K, int n, float eps)      grid (n K), block 256
+//   dspine_table(rn, hr, table, int n_embd, int K)                               grid (n K), block 256
+//   dspine_chain(table, const int* cand, int n, int K, float p_min, int n_min, int* out)  one thread
 //  mixture of experts:
 //   moe_logits_f32(W, x, out, R, C, n, skip)
 //   moe_topk(logits, ld, h, shw, ids, w, sg, R, K, E)
@@ -907,6 +917,8 @@ struct MiscKernels {
     F copy_rows_map{};  // optional
     F dflash_conv{}, dflash_topk{}, dflash_lattice{}, dflash_walk{}, dflash_attn{}, dflash_attn_long{};  // optional (DFlash2 drafter)
     F dflash_attn_bc{}, dflash_attn_long_bc{};  // optional (DSpine drafter: the two above + int causal, v0252-dspine-p1 U4)
+    F dspine_read_norm{}, dspine_read_code{}, dspine_message{}, dspine_finish{};           // optional (DSpine bridge, v0252-dspine-p2)
+    F dspine_cand{}, dspine_gate_value{}, dspine_refine{}, dspine_table{}, dspine_chain{};  // optional (DSpine refinement tail)
     F set_tokens{}, argmax_rows{}, argmax_prob{}, draft_pick{};
     F set_rows{}, rmsnorm_q8_rows{}, argmax_rows_to{}, draft_pick_rows{};
     F draft_sample_rows{};  // optional (null: specsample skipped)

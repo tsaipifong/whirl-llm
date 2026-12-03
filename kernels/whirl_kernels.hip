@@ -68,3 +68,5 @@
 #include "spec_accept.hip"           // feat026-acc device accept decision (both kernel sets; v0252-e1p1: LAST, no kernel moves)
 #include "e1_inputs.hip"             // E1 next-cycle inputs on the device: set_rows_dp, rmsnorm_q8_rows_dv (both kernel sets;
                                      // v0252-e1p1b: LAST, no kernel moves)
+#include "dspine.hip"                // DSpine drafter: bridge write after every layer, refinement tail (both kernel sets;
+                                     // v0252-dspine-p2: LAST, no kernel moves)

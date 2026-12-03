@@ -72,6 +72,7 @@ extern const char* k_help_bench;
 extern const char* k_help_selftest;
 extern const char* k_help_golden;
 extern const char* k_help_dflash_check;
+extern const char* k_help_dspine_dump;
 extern const char* k_help_seqtest;
 extern const char* k_help_devices;
 extern const char* k_help_vis;
@@ -261,6 +262,7 @@ int cmdBench(const Args& a);
 int cmdSeqtest(const Args& a);
 int cmdGolden(const Args& a);
 int cmdDflashCheck(const Args& a);
+int cmdDspineDump(const Args& a);  // v0252-dspine-p2 (cmd_dspine_dump.cpp)
 int cmdSelftest(const Args& a);
 int cmdDevices();
 int cmdServe(std::vector<std::string>& argv);

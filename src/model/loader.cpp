@@ -366,6 +366,28 @@ u64 Model::loadDrafter(const gguf::File& f, LoadStats& stats) {
     return dflash->bytes;
 }
 
+// v0252-dspine-p2 (PLAN V1-151 U9): bind a DSpine drafter's weights (validated in full first) for the DSpine forward
+// (src/model/dspine.cpp). Only the dump / check tools call it until the decode loops are wired (part 3); loadDrafter keeps
+// refusing a DSpine file, so nothing that loads a drafter today changes.
+u64 Model::loadDSpine(const gguf::File& f, LoadStats& stats) {
+    DSpineConfig dc = DSpineConfig::fromGguf(f);
+    dc.validate(cfg, f);
+    const std::size_t staging_len = 64u << 20;
+    const device::PinnedBuf staging_buf = device::PinnedBuf::alloc(device::hipBackend(), staging_len);
+    auto* staging = static_cast<std::uint8_t*>(staging_buf.get());
+    const u64 bytes0 = stats.bytes;
+    WeightLoader ld(f, cfg, k, *this, stats,
+                    WeightLoader::Device{[this](u64 n) { return alloc(n); },
+                                         [](DevPtr dst, const void* src, std::size_t n) { hip::upload(dst, src, n); },
+                                         &device::hipBackend()},
+                    staging, staging_len);
+    auto d = ld.dspine(dc);
+    hip::sync();
+    d->bytes = stats.bytes - bytes0;
+    dspine = std::move(d);
+    return dspine->bytes;
+}
+
 void Model::enableCapture(u32 rows) {
     if (dflash) enableCaptureLayers(dflash->cfg.target_layers, rows);
 }

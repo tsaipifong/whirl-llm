@@ -680,7 +680,7 @@
    "paths": ["include/whirl/model.h", "src/model/config.cpp", "src/model/device.cpp", "src/model/device_lock.h", "src/model/dflash.cpp",
              "src/model/draft_vocab_embed.cpp", "src/model/exec_dump.cpp", "src/model/exec_dump.h", "src/model/kernels.cpp", "src/model/loader.cpp",
              "src/model/tune.cpp", "src/model/tune_cache.h", "src/model/qwen35/model_tune.cpp", "src/model/qwen35/model_kv.cpp", "src/model/qwen35/model_scratch.cpp", "src/model/qwen35/layer_subset.cpp", "include/whirl/dflash_policy.h",
-             "src/model/qwen35/arch_names.h"],
+             "src/model/qwen35/arch_names.h", "src/model/dspine.cpp", "include/whirl/dspine_policy.h"],
    "full": true,
    "manual": ["full release_gate on both GPUs (ARCH-1 3.3)"]
   },
@@ -1260,7 +1260,7 @@
   "kernels.dflash": {
      "id": "N5/N14",
      "desc": "kernel family dflash: DFlash2 drafter kernels (both sets) (device code of both kernel sets; compile boundary: kernels/families.json, tools/gates/kernel_iso_check.py)",
-     "paths": ["kernels/dflash.hip", "kernels/shared/dflash_kscore.h", "kernels/shared/dflash_attn_impl.h"],
+     "paths": ["kernels/dflash.hip", "kernels/shared/dflash_kscore.h", "kernels/shared/dflash_attn_impl.h", "kernels/dspine.hip"],
      "lands_on": "arch025-kern (lane 3)",
      "steps": ["cpu_kernel_iso", "cpu_kernel_abi", "kt_full", "golden_swift", "golden_moe"],
      "gpus": {"kt_full": 2, "golden_swift": 2, "golden_moe": 2},

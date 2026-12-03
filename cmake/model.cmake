@@ -45,6 +45,7 @@ if(WHIRL_WITH_HIP)
     ${CMAKE_SOURCE_DIR}/src/model/exec_dump.cpp
     ${CMAKE_SOURCE_DIR}/src/model/device.cpp
     ${CMAKE_SOURCE_DIR}/src/model/dflash.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/dspine.cpp
     ${CMAKE_SOURCE_DIR}/src/model/draft_vocab_embed.cpp
     "${WHIRL_DRAFT_VOCAB_CC}")
   target_include_directories(whirl_model PUBLIC ${CMAKE_SOURCE_DIR}/include)
@@ -67,6 +68,7 @@ if(WHIRL_WITH_HIP)
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_seqtest.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_golden.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_dflash_check.cpp
+    ${CMAKE_SOURCE_DIR}/src/cli/cmd_dspine_dump.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_devices.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_serve.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_vis.cpp)

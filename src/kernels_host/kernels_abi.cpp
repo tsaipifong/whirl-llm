@@ -687,6 +687,15 @@ void loadMisc(MiscKernels& k, const Loader& L) {
     k.dflash_attn_long = L.opt("dflash_attn_long");
     k.dflash_attn_bc = L.opt("dflash_attn_bc");            // v0252-dspine-p1 U4 (DSpine block-causal)
     k.dflash_attn_long_bc = L.opt("dflash_attn_long_bc");
+    k.dspine_read_norm = L.opt("dspine_read_norm");  // v0252-dspine-p2 (DSpine bridge + refinement tail, kernels/dspine.hip)
+    k.dspine_read_code = L.opt("dspine_read_code");
+    k.dspine_message = L.opt("dspine_message");
+    k.dspine_finish = L.opt("dspine_finish");
+    k.dspine_cand = L.opt("dspine_cand");
+    k.dspine_gate_value = L.opt("dspine_gate_value");
+    k.dspine_refine = L.opt("dspine_refine");
+    k.dspine_table = L.opt("dspine_table");
+    k.dspine_chain = L.opt("dspine_chain");
     k.get_rows[ti(QType::mxfp4)] = L.opt("get_rows_mxfp4");
     static constexpr Named mx[] = {
         {&KernelTable::silu_mul_x8h, "silu_mul_x8h"},

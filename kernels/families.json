@@ -121,9 +121,10 @@
    ]
   },
   "kernels.dflash": {
-   "desc": "DFlash2 drafter kernels (both sets)",
+   "desc": "DFlash2 drafter kernels (both sets); the DSpine drafter's bridge / refinement kernels (kernels/dspine.hip, v0252-dspine-p2)",
    "paths": [
-    "kernels/dflash.hip"
+    "kernels/dflash.hip",
+    "kernels/dspine.hip"
    ],
    "deps": [
     "kernels.common"
