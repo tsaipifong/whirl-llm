@@ -141,6 +141,10 @@ struct EngineOptions {
     bool use_dflash = false;
     float dfl_p_min = 0;
     std::uint32_t dfl_n_min = 0;
+    std::uint32_t dfl_width = 0;  // v0252-dspine-p7: WHIRL_DFLASH_WIDTH, most drafts per cycle (0: no cap)
+    // v0252-dspine-p7: WHIRL_DFLASH_WIDTH=auto - each slot's drafts per cycle = spec::pickDrafts on its DFlash acceptance
+    // (dfl_acc) and the measured DFlash cycle times (dtiming): the MTP auto rule, on the DSpine / DFlash2 drafts
+    bool dfl_width_auto = false;
     // a slot drafts with DFlash2 once its drafter context has an unbroken run of at least
     // min(pos, dfl_warm) rows ending at pos (after a restore whose features are gone)
     std::uint32_t dfl_warm = 64;

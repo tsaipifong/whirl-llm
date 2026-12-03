@@ -368,9 +368,10 @@ DecodeResult dflashDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prom
         }
         if (!is_ng && room > 0) {
             // width (v0252-dspine-p3): what this cycle can verify; DSpine runs only width + 1 rows, DFlash2 ignores it
-            const std::vector<u32> d = model.dflashDraft(0, next, p, opt.dfl_p_min, opt.dfl_n_min, std::min(d_max, room));
+            const std::vector<u32> d = model.dflashDraft(0, next, p, opt.dfl_p_min, opt.dfl_n_min,
+                                                         whirl::dflash::capDraftWidth(std::min(d_max, room), opt.dfl_width));
             nd_ema = 0.8f * nd_ema + 0.2f * static_cast<float>(d.size());
-            nd = std::min({static_cast<u32>(d.size()), d_max, room});
+            nd = std::min({static_cast<u32>(d.size()), whirl::dflash::capDraftWidth(d_max, opt.dfl_width), room});
             std::copy(d.begin(), d.begin() + nd, dr.begin());
         }
         model.verifyEnqueueEx(next, nd, std::span<const u32>(dr.data(), nd), p);
@@ -480,6 +481,7 @@ ChatOpts dflashOpts(const q::Model& model, ChatOpts base) {
     for (const std::string& w : warn) std::fprintf(stderr, "warning: %s\n", w.c_str());
     base.dfl_p_min = dp.p_min;
     base.dfl_n_min = dp.n_min;
+    base.dfl_width = dp.width;  // v0252-dspine-p7
     return base;
 }
 

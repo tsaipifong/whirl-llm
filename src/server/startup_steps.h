@@ -173,10 +173,11 @@ SlotSetup setupSlots(M& model, device::Backend& ops, const SlotSetupIn& in, cons
         const char* dname = "DFlash2";
         if constexpr (requires { model.drafterName(); }) dname = model.drafterName();
         logI("{} speculative decoding: on, block {} (up to {} drafts per cycle), context ring {} rows x {} slots, VRAM +{:.0f} MiB; "
-             "p-min {:.2f}, n-min {}; n-gram drafts {}",
+             "p-min {:.2f}, n-min {}, width cap {}; n-gram drafts {}",
              dname, model.dfr->block, model.dfr->block - 1, model.dfr->ring, in.parallel,
              static_cast<double>(r0.free > r1.free ? r0.free - r1.free : 0) / (1024.0 * 1024.0),
              static_cast<double>(in.dfl_par.p_min), in.dfl_par.n_min,
+             in.dfl_par.width_auto ? std::string("auto") : in.dfl_par.width > 0 ? std::to_string(in.dfl_par.width) : std::string("none"),
              in.ngram ? "on (chosen per cycle by the cost model)" : "off");
     }
     if (model.gdn_replay) {

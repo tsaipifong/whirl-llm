@@ -186,6 +186,7 @@ void SpecCycle::draftLimits(Cycle& cy) {
     cy.Au = static_cast<std::uint32_t>(cy.A);
     if (opt_.use_dflash) {
         cy.dfl_lim = ::whirl::dflash::draftLimit(m_.dflashMaxDrafts() + 1, qwen35::max_ng_drafts, cy.lit_cap, spec_.vrows, cy.Au, m_.fusedDecode());
+        cy.dfl_lim = ::whirl::dflash::capDraftWidth(cy.dfl_lim, opt_.dfl_width);  // v0252-dspine-p7 (WHIRL_DFLASH_WIDTH)
     }
 }
 
@@ -241,8 +242,17 @@ void SpecCycle::dflashDrafts(Cycle& cy) {
                 bst_.dfl_cold += 1;
                 continue;
             }
-            const std::uint32_t lim_k = verifyRoom(sl, cy.dfl_lim);
+            std::uint32_t lim_k = verifyRoom(sl, cy.dfl_lim);
             if (lim_k == 0) continue;
+            if (opt_.dfl_width_auto) {
+                // v0252-dspine-p7 (PLAN V1-153): the width with the most expected tokens per ms (MTP's auto rule on this slot's
+                // DFlash acceptance and the measured DFlash cycle times; scratch/v0252_dspine/p7/sim_pick.txt: within ~1 % of
+                // the best fixed width on the offline acceptance replay)
+                const qwen35::DraftAccept* accs[1] = {&sl.dfl_acc};
+                const qwen35::DraftTiming& tmw = spec_.dtiming[std::min<std::size_t>(cy.A, gdn_max_seg)];
+                lim_k = std::min(lim_k, qwen35::pickDrafts(accs, tmw, lim_k, sl.dfl_cycles, sl.dfl_w_prev));
+                sl.dfl_w_prev = lim_k;
+            }
             const std::vector<std::uint32_t> d = m_.dflashDraft(sl.id, sl.next, sl.pos, opt_.dfl_p_min, opt_.dfl_n_min, lim_k);
             sl.dfl_nd = 0.8f * sl.dfl_nd + 0.2f * static_cast<float>(d.size());
             const std::uint32_t n = std::min(lim_k, static_cast<std::uint32_t>(d.size()));

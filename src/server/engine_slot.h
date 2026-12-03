@@ -106,6 +106,7 @@ struct SlotData : SlotPrefix, SlotTier {
     qwen35::DraftAccept dfl_acc;
     float dfl_nd = 0;
     std::uint32_t dfl_cycles = 0;
+    std::uint32_t dfl_w_prev = 0;  // v0252-dspine-p7: the last width WHIRL_DFLASH_WIDTH=auto picked (pickDrafts' prev)
     std::array<std::uint32_t, max_small_batch + 1> batch{};
     std::size_t n_batch = 0;
     std::uint32_t last_log_n = 0;

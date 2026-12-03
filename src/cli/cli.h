@@ -183,6 +183,7 @@ struct ChatOpts {
     // --draft dflash: DFlash2 walk cutoffs (WHIRL_DFLASH_PMIN / WHIRL_DFLASH_NMIN)
     float dfl_p_min = 0;
     u32 dfl_n_min = 0;
+    u32 dfl_width = 0;  // v0252-dspine-p7: WHIRL_DFLASH_WIDTH, most drafts per cycle (0: no cap)
 };
 
 struct DecodeResult {

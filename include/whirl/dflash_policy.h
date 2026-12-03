@@ -109,10 +109,12 @@ inline bool relaxApplies(Source s, bool relax_on) { return relaxAppliesTo(s == S
 // pointing before the capture buffer (FR-DFL P2-2); every ingest also goes through planIngest now.
 inline constexpr std::uint32_t kMinCaptureRows = 16;
 
-// Settings from the environment (WHIRL_DFLASH_PMIN / _NMIN / _WARM / _CAPTURE_ROWS).
+// Settings from the environment (WHIRL_DFLASH_PMIN / _NMIN / _WARM / _CAPTURE_ROWS / _WIDTH).
 struct Params {
     float p_min = 0;                           // walk stops at a token with probability below p_min
     std::uint32_t n_min = 0;                   // fewer drafts than n_min: none
+    std::uint32_t width = 0;                   // v0252-dspine-p7: at most this many drafts per cycle (0: no cap)
+    bool width_auto = false;                   // v0252-dspine-p7: WHIRL_DFLASH_WIDTH=auto, the server's per-slot width rule
     std::uint32_t warm = 64;                   // server: rows after a restore before drafting again
     std::optional<std::uint32_t> capture_rows; // default: the drafter's window (2048 without one)
 };
@@ -170,8 +172,18 @@ Params parseParams(Env&& env, std::vector<std::string>& warnings) {
         if (detail::parseU32(*v, r) && r >= kMinCaptureRows) p.capture_rows = r;
         else warnings.push_back("WHIRL_DFLASH_CAPTURE_ROWS=" + *v + " ignored (a row count >= " + std::to_string(kMinCaptureRows) + ")");
     }
+    if (auto v = env("DFLASH_WIDTH")) {
+        std::uint32_t w = 0;
+        if (*v == "auto") p.width_auto = true;
+        else if (detail::parseU32(*v, w) && w >= 1) p.width = w;
+        else warnings.push_back("WHIRL_DFLASH_WIDTH=" + *v + " ignored (a draft count >= 1, or auto)");
+    }
     return p;
 }
+
+// v0252-dspine-p7 (PLAN V1-153): the per-slot draft limit under WHIRL_DFLASH_WIDTH (width 0 = no cap). DSpine then runs
+// at most width + 1 drafter rows and the target verifies at most width + 1 rows; DFlash2 still runs its whole block.
+inline std::uint32_t capDraftWidth(std::uint32_t lim, std::uint32_t width) { return width > 0 && width < lim ? width : lim; }
 
 // Capture rows per target forward: requested (or the drafter's window, 2048 without one), at most
 // the forward's batch (Model::enableCaptureLayers clamps the same way).

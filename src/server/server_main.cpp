@@ -997,6 +997,8 @@ void ServerRun::makeEngine() {
     eo.use_dflash = lm.use_dflash;
     eo.dfl_p_min = lm.dfl_par.p_min;
     eo.dfl_n_min = lm.dfl_par.n_min;
+    eo.dfl_width = lm.dfl_par.width;  // v0252-dspine-p7
+    eo.dfl_width_auto = lm.dfl_par.width_auto;
     eo.dfl_warm = lm.dfl_par.warm;
     // relaxacc relaxes MTP drafts only (whirl::dflash::relaxApplies); DFlash2 and n-gram drafts keep exact acceptance, so
     // the fast mode's other items (4-bit KV, ...) stay and the decode equals greedy of them (qwen35::dflashRelax, module
