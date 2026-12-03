@@ -3124,6 +3124,7 @@ nu::Target targetOf(const q::Model& m) {
     t.attn_i4qk_profile = whirl::device::profile(m.arch).attn_i4qk_fast;  // v0252-8sfp
     t.attn_i4pf_profile = whirl::device::profile(m.arch).attn_i4_qlds_pf;  // v0252-8sattn3
     t.w4a4_dense_fast_profile = whirl::device::profile(m.arch).w4a4_dense_fast;  // v0252-w4a4def
+    t.w4a4_copy_profile = whirl::device::profile(m.arch).w4a4_dense_fast_copy;  // v0252-w4a4vram
     t.attn_pfx_profile = whirl::device::profile(m.arch).attn_pfx_f16r;  // v0252-attnlat
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
@@ -3230,6 +3231,12 @@ void testRelaxDefaultTarget() {
         check(t.w4a4_dense_fast_profile == (g51 ? 3u : 0u), std::format("{}: numericsTarget w4a4 default {}", cell, t.w4a4_dense_fast_profile));
         check(n2a::targetOf(*m).w4a4_dense_fast_profile == t.w4a4_dense_fast_profile, cell + ": n2a::targetOf w4a4 default differs from numericsTarget");
         check(pf.flags.w4a4_sim == (g51 ? *nu::parseW4a4("3") : 0u), std::format("{}: Swift fast w4a4_sim {:#x}", cell, pf.flags.w4a4_sim));
+        // v0252-w4a4vram (PLAN V1-144): the loader passes the row's copy-form digit (gfx1151 1, gfx1201 0) and the room the server
+        // measured (LoadOptions::w4a4_copy_room -> Model::w4a4_copy_room); a load without one (this one, the CLI) has no room, so
+        // the LUT default above stands. Fails to build before the change (no Target::w4a4_copy_profile / _room).
+        check(t.w4a4_copy_profile == (g51 ? 1u : 0u) && !t.w4a4_copy_room.has_value(),
+              std::format("{}: numericsTarget w4a4 copy digit {} room {}", cell, t.w4a4_copy_profile, t.w4a4_copy_room.has_value()));
+        check(n2a::targetOf(*m).w4a4_copy_profile == t.w4a4_copy_profile, cell + ": n2a::targetOf w4a4 copy digit differs from numericsTarget");
         for (const char* mode : {"precise", "balance"}) {
             nu::Target t0 = t;
             t0.w4a4_dense_fast_profile = 0;

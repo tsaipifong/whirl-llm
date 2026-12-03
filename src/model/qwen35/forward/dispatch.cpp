@@ -7,6 +7,7 @@
 #include "../forward_internal.h"
 
 #include <cstdio>  // v0252-w4a4k2 round 4: the w4s gain diagnostic line (stderr)
+#include <exception>  // v0252-w4a4vram: w4qConvertAtLoad falls back on a failed allocation
 
 namespace whirl::qwen35 {
 
@@ -366,6 +367,50 @@ Context::W4qMat Context::w4qMatOf(const Mat& w) {
                  static_cast<unsigned long long>(w4q_bytes));
     w4q_mats.push_back(m);
     return m;
+}
+
+// v0252-w4a4vram (PLAN V1-144): the copy form's bytes for a list of matrices (context.h) - exactly the matrices the product
+// branch of matmul() would convert (ops::w4a4Takes with the iu4 bit; head matrices never: the callers pass the trunk), each
+// w4qMatOf's two allocations (numerics::w4a4CopyBytesOf)
+u64 Context::w4qCopyBytes(const std::vector<const Mat*>& mats) const {
+    u64 b = 0;
+    for (const Mat* w : mats)
+        if (w != nullptr && ops::w4a4Takes(matShape(*w), true, k)) b += whirl::numerics::w4a4CopyBytesOf(w->nrows, w->ncols);
+    return b;
+}
+
+// v0252-w4a4vram: the copy form taken by the memory rule converts every matrix at LOAD (the explicit WHIRL_W4A4=1 keeps the
+// first-use conversion): the first request does not pay 400 conversions / 800 allocations, and a failed allocation shows
+// here, not in the middle of a request. On a failure every allocation made here (copies; not the gains, which the LUT form
+// reads too) is freed and false is returned.
+bool Context::w4qConvertAtLoad(const std::vector<const Mat*>& mats) {
+    for (const Mat* w : mats) {
+        if (w == nullptr || !ops::w4a4Takes(matShape(*w), true, k)) continue;
+        const std::size_t a0 = allocations.size();
+        try {
+            (void)w4qMatOf(*w);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "w4a4 iu4: converting matrix 0x%llx at load failed (%s): the copies made at load are freed\n",
+                         static_cast<unsigned long long>(w->ptr), ex.what());
+            hip::sync();  // the conversions already launched write the copies freed below (handles.h: free only after the fence)
+            std::vector<DevPtr> orphan;  // what w4qMatOf allocated before it threw (no free happened since a0)
+            for (std::size_t i = a0; i < allocations.size(); ++i) {
+                bool gain = false;
+                for (const W4sGain& g : w4s_gains) gain = gain || g.gains == allocations[i].get();
+                if (!gain) orphan.push_back(allocations[i].get());
+            }
+            for (const DevPtr q : orphan) freeAlloc(q);
+            for (const W4qMat& m : w4q_mats) {
+                freeAlloc(m.wq);
+                freeAlloc(m.ws);
+            }
+            w4q_mats.clear();
+            w4q_bytes = 0;
+            return false;
+        }
+    }
+    hip::sync();
+    return true;
 }
 
 void Context::w4qGemm(const Mat& w, DevPtr x16in, DevPtr y, u32 n, i32 acc) {

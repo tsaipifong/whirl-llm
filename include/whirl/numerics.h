@@ -285,6 +285,14 @@ struct Target {
     // v0252-w4a4def (PLAN V1-144): device::Profile::w4a4_dense_fast - the WHIRL_W4A4 digit a fast dense MXFP4 plan takes when
     // WHIRL_W4A4 is unset (0 = off; the gfx1151 row 3)
     std::uint32_t w4a4_dense_fast_profile = 0;
+    // v0252-w4a4vram (PLAN V1-144): the form of that default by memory (w4a4CopyPick). w4a4_copy_profile = device::Profile::
+    // w4a4_dense_fast_copy (the digit taken instead when the copy fits; 0 = never, the gfx1151 row 1); w4a4_copy_bytes = the
+    // converted copies this model would add (w4a4CopyBytesOf over the matrices the copy form takes, Context::w4qCopyBytes);
+    // w4a4_copy_room = the GPU memory left after the model, the KV pool and every other load-time allocation, as the load
+    // estimated it (the server on an integrated GPU: carve-out minus its UMA estimate; nullopt = unknown -> the LUT form)
+    std::uint32_t w4a4_copy_profile = 0;
+    std::uint64_t w4a4_copy_bytes = 0;
+    std::optional<std::uint64_t> w4a4_copy_room;
     // v0252-attnlat (PLAN V1-148): device::Profile::attn_pfx_f16r (opt-in, off on both rows): the one-clause f16 prefill attention
     bool attn_pfx_profile = false;
     // v0252-attnsx (PLAN V1-148): device::Profile::attn_sx_nosel (on in the gfx1151 row, round 5): attn_sxn<NP> for attn_sx<NP>
@@ -515,6 +523,27 @@ inline constexpr std::uint32_t w4a4_sim_wga = w4a4_sim_w | w4a4_sim_g | w4a4_sim
 // "5" -> "3" + w4a4_iu4_occ8 (round 3); "6" -> "3" + w4a4_iu4_rpipe (v0252-w4a4lut);
 // "0" / "" -> 0 (off); anything else -> nullopt (invalid)
 std::optional<std::uint32_t> parseW4a4(std::string_view s);
+
+// v0252-w4a4vram (PLAN V1-144): the copy form or the LUT form of the fast dense MXFP4 W4A4 iu4 DEFAULT (WHIRL_W4A4 unset; an
+// explicit value is never overridden). Bytes of one matrix's converted copy (Context::w4qMatOf: int4 codes nrows x ncols / 2 +
+// one f32 scale per 32 weights; 55705600 for 5120 x 17408):
+constexpr std::uint64_t w4a4CopyBytesOf(std::uint64_t nrows, std::uint64_t ncols) { return nrows * ncols / 2 + nrows * (ncols / 32) * 4; }
+// Margin kept free besides the copy: 1 GiB (the fit margin of qwen35::dqCopyFits and llama.cpp common_fit_params) + 1 GiB for
+// what the carve-out estimate leaves out (the prefill attention f16 KV copy, <= 0.5 GiB at 262144 keys on Swift; the copy form's
+// own overhead beyond these bytes, measured 0.05 GiB: 14.21 GiB over the LUT form for 14.16 GiB of copies, w4a4p-pp2).
+inline constexpr std::uint64_t w4a4_copy_margin = 2ull << 30;
+struct W4a4CopyPick {
+    bool copy = false;         // take the copy form
+    bool known = false;        // the room was known
+    std::uint64_t need = 0;    // copy bytes + margin
+    std::uint64_t room = 0;    // the room given (0 when unknown)
+    std::uint64_t margin = 0;  // w4a4_copy_margin
+};
+// The one rule: copy iff the room is known, there are copy bytes and room >= copy bytes + w4a4_copy_margin.
+W4a4CopyPick w4a4CopyPick(std::uint64_t copy_bytes, std::optional<std::uint64_t> room);
+// The load-log line of a pick ("w4a4 iu4 form: ..." with needed / free / margin in GiB); copy_digit / lut_digit = the
+// WHIRL_W4A4 values of the two forms (the row's w4a4_dense_fast_copy / w4a4_dense_fast).
+std::string w4a4CopyPickLine(const W4a4CopyPick& p, std::uint32_t copy_digit, std::uint32_t lut_digit);
 
 struct Flags {
 #define WHIRL_NF_B bool

@@ -353,6 +353,31 @@ std::optional<std::uint32_t> parseW4a4(std::string_view s) {
     return std::nullopt;
 }
 
+// v0252-w4a4vram (numerics.h)
+W4a4CopyPick w4a4CopyPick(std::uint64_t copy_bytes, std::optional<std::uint64_t> room) {
+    W4a4CopyPick p;
+    p.known = room.has_value();
+    p.room = room.value_or(0);
+    p.margin = w4a4_copy_margin;
+    p.need = copy_bytes + w4a4_copy_margin;
+    p.copy = p.known && copy_bytes != 0 && p.room >= p.need;
+    return p;
+}
+
+std::string w4a4CopyPickLine(const W4a4CopyPick& p, std::uint32_t copy_digit, std::uint32_t lut_digit) {
+    constexpr double g = 1024.0 * 1024.0 * 1024.0;
+    const double copy = static_cast<double>(p.need - p.margin) / g, margin = static_cast<double>(p.margin) / g, need = static_cast<double>(p.need) / g;
+    const std::string room_txt = p.known ? std::format("free {:.2f} GiB in GPU memory after the model and the KV pool", static_cast<double>(p.room) / g)
+                                         : std::string("free memory unknown (only the server on an integrated GPU with a known carve-out measures it)");
+    if (p.copy)
+        return std::format("w4a4 iu4 form: copy form (WHIRL_W4A4={}: int4 weights converted once per matrix at load) - needed {:.2f} GiB of weight "
+                           "copies + {:.2f} GiB margin = {:.2f} GiB, {}",
+                           copy_digit, copy, margin, need, room_txt);
+    return std::format("w4a4 iu4 form: LUT form (WHIRL_W4A4={}: no weight copy) - the copy form needs {:.2f} GiB of weight copies + {:.2f} GiB "
+                       "margin = {:.2f} GiB, {}",
+                       lut_digit, copy, margin, need, room_txt);
+}
+
 namespace {
 
 // v0252-w4a4k2: where the W4A4 fake-quant arm may run: fast, the gfx1151 object (its kernels), a dense model with MXFP4 tensors
@@ -628,8 +653,13 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // v0252-w4a4def (PLAN V1-144): WHIRL_W4A4 UNSET -> the device row's value (device::Profile::w4a4_dense_fast; the gfx1151
     // row 3 = the copy-free LUT form + activation reuse), under exactly the rule of an explicit value (fast, gfx1151, dense
     // MXFP4) and only when no WHIRL_W4A4_SIM research value is set (an explicit arm wins over a default). "0" / "" = off.
-    if (w4a4DefaultTaken(r, t))
-        if (const std::optional<std::uint32_t> v = parseW4a4(std::to_string(t.w4a4_dense_fast_profile))) F.w4a4_sim = *v;
+    // v0252-w4a4vram (PLAN V1-144): the row's copy-form digit instead (device::Profile::w4a4_dense_fast_copy, the gfx1151 row 1 =
+    // the converted int4 copy) when the load measured room for the copy and its margin (w4a4CopyPick); else the row value above.
+    if (w4a4DefaultTaken(r, t)) {
+        std::uint32_t digit = t.w4a4_dense_fast_profile;
+        if (t.w4a4_copy_profile != 0 && w4a4CopyPick(t.w4a4_copy_bytes, t.w4a4_copy_room).copy) digit = t.w4a4_copy_profile;
+        if (const std::optional<std::uint32_t> v = parseW4a4(std::to_string(digit))) F.w4a4_sim = *v;
+    }
     // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in one clause
     // (attn_pfx_f16r, bit-identical to attn_prefill_wmma), in EVERY mode (same bits: precise reads the f16 cache, balance /
     // fast the one-range KG-3 copy). The card's row (device::Profile::attn_pfx_f16r, opt-in: off on both rows), then

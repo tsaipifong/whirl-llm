@@ -625,6 +625,14 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
                  "raise the GPU memory / UMA frame buffer size in Armoury Crate or the BIOS");
             pool_req = *cap;
         }
+        // v0252-w4a4vram (PLAN V1-144): the carve-out this estimate leaves after the model, its buffers, the slots, the
+        // checkpoints, the KV pool (the size kept above) and the desktop reserve - the room of the fast dense W4A4 default's
+        // copy form (numerics::w4a4CopyPick). Unknown (= the LUT form) with --mmproj: on the integrated GPU the vision
+        // encoder is loaded after the KV pool and is not in this estimate.
+        if (!mmprojPath(opt.mmproj, [] { return settings::envGet("MMPROJ"); })) {
+            const std::uint64_t used = need.at(pool_req.value_or(need.want_tokens));
+            lo.w4a4_copy_room = uma.dedicated > used ? uma.dedicated - used : 0;
+        }
     }
     b.mem0 = ops->memInfo();
     std::optional<std::size_t> exec_req;  // unset = the device default (prefillExecDefault, after the load)
