@@ -308,6 +308,9 @@ public:
     bool draftSampleOk() const { return k.draft_sample_rows != nullptr && draft_qbuf != 0; }
     std::optional<Mat> draft_head;
     std::optional<DevPtr> draft_d2;
+    // v0252-headq: the model's Q6_K output head while `output` is its Q4_K copy (Model::applyHeadq), until the draft head is
+    // built from it (Model::buildDraftHeadEx frees it then, unless it is the token embedding)
+    std::optional<Mat> head_q6_src;
     // draft-head vocabulary subset (setDraftVocab): rows of draft_d2 and their token ids on the device
     std::uint32_t draft_rows = 0;
     std::optional<DevPtr> draft_map;

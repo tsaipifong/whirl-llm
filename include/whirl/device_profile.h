@@ -236,6 +236,10 @@ struct Profile {
     // (gfx1151, Caps::gdn_replay_twins); the gfx1201 object replays in every mode through its shipping entries
     // (Caps::gdn_replay) and keeps false here. WHIRL_GDN_REPLAY=0 = snapshot mode, =1 = replay whatever this says.
     bool gdn_replay_dense_fast;
+    // v0252-gdnrepbd (PLAN V1-136): the same for a DENSE model in BALANCE mode. There the dense E1 default runs (e1_dense), and
+    // replay WINS over its select mode: E1 keeps running on replay rows (qwen35::gdnReplayDefault; screen gdnrep-sb arm B).
+    // Precise keeps snapshot sets + E1 select in every row. gfx1201 false for the reason above.
+    bool gdn_replay_dense_balance;
     // v0252-pp2k2 (PLAN V1-139, F1): ops::GemmFlags::gemm_tail default - a gemmh / gemmhq f16 GEMM whose rows are just past a
     // 256 multiple runs its tail rows on the narrowest gemms tile (ops::planGemmF16; same bits). WHIRL_GEMM_TAIL=0 / 1
     // overrides it. gfx1201 only: the gfx1151 prefill GEMMs are gemmfq with other grids (physical-isolation rule)
@@ -347,6 +351,7 @@ inline constexpr Profile k_profile_gfx1201{
     .e1_dense_fast = 0,     // v0252-swe1: dense keeps the synchronous cycle by default (R9700 Swift balance -1.37 / +0.09 %: no gain)
     .e1_ctx_max_dense = 0,
     .gdn_replay_dense_fast = false,  // v0252-gdnrep: the shipping entries replay in every mode here (Caps::gdn_replay)
+    .gdn_replay_dense_balance = false,  // v0252-gdnrepbd: same reason
     // v0252-pp2k2: the 2k cell's 2058-row forward ran a 9th 256-token tile for 10 rows (+10.4 % time for +0.8 % rows,
     // KB v0252-pp2k:r97-precise-pp2k-tile-tail); screen progress/pp2k-gemmtail.json decides it
     .gemm_tail = true,
@@ -486,6 +491,7 @@ inline constexpr Profile k_profile_gfx1151{
     .e1_dense_fast = 0,     // v0252-swe1: swe1-fast 20261127-0354 OPEN (cycd confounded, tg2048 -6.34 % +-7.23): nothing flipped
     .e1_ctx_max_dense = 33025,  // v0252-swe1 round 2: 32768 + 256 + 1, the largest measured length with a gain (swe1-bal cycd32768 +1.00 % +-0.78)
     .gdn_replay_dense_fast = true,  // v0252-gdnrep: screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05 (speed_defaults gdn-replay-dense-fast-gfx1151)
+    .gdn_replay_dense_balance = true,  // v0252-gdnrepbd: screen gdnrep-sb 12-01 13:18 KEEP, Swift balance tg8192 +3.04 % +-2.40 (speed_defaults gdn-replay-dense-balance-gfx1151)
     .gemm_tail = false,  // v0252-pp2k2: the 8060S keeps the 0.2.5.1 GEMM plans (object compare only)
     // v0252-8smoe (A): COMB 5 for Ornith fast (moeskip on). Shipped exe ef5652c, WHIRL_MOEP_COMB=5 against the shipped fast
     // default (KB v0252-retest:comb5-8s-ship, 4 rounds): pp 8192 +1.08 % +-1.07, pp 32768 +1.31 % +-0.83; the long band

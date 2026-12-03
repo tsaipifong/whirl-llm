@@ -418,17 +418,48 @@ void Model::requantMtpQ4() {
 }
 
 void Model::buildDraftHeadEx(DraftHeadKind kind) {
-    const Mat w = output;
+    // v0252-headq: with the fast Q4_K head copy in `output`, the draft head is built from the model's Q6_K head (head_q6_src),
+    // exactly as without the copy; then the Q6_K head is no longer read by anything and is freed
+    const Mat w = head_q6_src ? *head_q6_src : output;
     if (w.ty != GgmlType::q6_k || w.ncols % 256 != 0 || draft_head || draft_d2) return;
     if (kind == DraftHeadKind::d2 && k.requant_q6k_d2 != nullptr && k.gemv_d2[0] != nullptr) {
         const DevPtr p = alloc(static_cast<u64>(w.ncols / 4 + w.ncols / 16) * w.nrows);
         hip::launch(k.requant_q6k_d2, {w.nrows, w.ncols / 256, 1}, {256, 1, 1}, 0, stream, w.ptr, w.row_bytes, p, I(w.ncols));
         hip::sync();
         draft_d2 = p;
-        return;
+    } else {
+        draft_head = requantQ4k(w);
+        hip::sync();
     }
-    draft_head = requantQ4k(w);
+    if (head_q6_src) {
+        if (head_q6_src->ptr != tok_embd.ptr) freeAlloc(head_q6_src->ptr);
+        head_q6_src.reset();
+    }
+}
+
+bool Model::applyHeadq(std::string& log) {
+    ops::HeadqProblem hp;
+    hp.on = num_plan.on(numerics::Item::headq);
+    hp.head_ty = output.ty;
+    hp.ncols = output.ncols;
+    hp.k_requant = k.requant_q6k_q4k != nullptr;
+    hp.k_gemv_q4k = k.gemvq[static_cast<std::size_t>(GgmlType::q4_k)] != nullptr;
+    if (!hp.on || head_q6_src) return false;
+    if (ops::chooseHeadSrc(hp) != ops::HeadSrc::q4k_copy) {
+        log += "  output head: headq requested, but this head has no Q4_K copy path (kept as " + std::string(gguf::typeName(output.ty)) + ")\n";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Mat q4 = requantQ4k(output);
     hip::sync();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    head_q6_src = output;
+    output = q4;
+    log += std::format("  output head: Q4_K copy of the Q6_K head for the decode / verify logits (fast item headq, WHIRL_HEADQ): {:.1f} MB, "
+                       "requantized in {:.1f} ms; the Q6_K head ({:.1f} MB) is kept until the draft head is built from it\n",
+                       static_cast<double>(ops::headQ4kBytes(output.nrows, output.ncols)) / 1e6, ms,
+                       static_cast<double>(head_q6_src->row_bytes) * head_q6_src->nrows / 1e6);
+    return true;
 }
 
 bool Model::setDraftVocab(std::span<const u32> vocab_ids) {

@@ -206,6 +206,12 @@ public:
     void requantMtpQ4();
     enum class DraftHeadKind { q4, d2 };
     void buildDraftHeadEx(DraftHeadKind kind);
+    // v0252-headq (PLAN V1-143): the fast item headq (numerics plan) -> `output` becomes a Q4_K copy of the Q6_K head
+    // (ops::chooseHeadSrc, requant_q6k_q4k), read by the decode / verify / prompt-end logits; the Q6_K head is kept in
+    // head_q6_src until buildDraftHeadEx has built the draft head from it (the draft head stays what it was), then freed.
+    // Called by loadOrTune after the tune (CLI and server alike); a no-op unless the plan has headq on. Appends one load-log
+    // line. Returns true when the copy was made.
+    bool applyHeadq(std::string& log);
     // Keep only these rows (ascending token ids, see draftVocabIds) of the 2-bit draft head;
     // drafts map back to token ids, the trunk and its output head are untouched. False (and no
     // change) without the 2-bit head or the copy_rows_map kernel.
