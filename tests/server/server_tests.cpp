@@ -7620,6 +7620,29 @@ void testServerArgsTable() {
         // a bad WHIRL_MODE is reported before the --parallel range (resolve runs first, as in serveMain)
         CHECK(resolveErr(ok({"m", "-np", "0"}), OS("turbo")) != std::string("--parallel must be 1..16"));
     }
+    // 5. v0252-dspine-p4: WHIRL_DRAFT = --draft (the abscreen arms are environment sets on one exe; llama.cpp --spec-type /
+    // LLAMA_ARG_SPEC_TYPE): unset or empty = no change, the --draft flag wins, a bad value is refused like the flag
+    {
+        const auto drafted = [](Options o, std::optional<std::string> env) {
+            try {
+                applyDraftEnv(o, env);
+                return o.draft;
+            } catch (const ArgError& e) {
+                return std::string("error: ") + e.what();
+            }
+        };
+        CHECK(!ok({"m"}).draft_given);
+        CHECK(ok({"m", "--draft", "mtp"}).draft_given);
+        CHECK_EQ(drafted(ok({"m"}), std::nullopt), std::string("mtp"));
+        CHECK_EQ(drafted(ok({"m"}), OS("")), std::string("mtp"));
+        CHECK_EQ(drafted(ok({"m"}), OS("dspine")), std::string("dspine"));
+        CHECK_EQ(drafted(ok({"m"}), OS("dflash")), std::string("dflash"));
+        CHECK_EQ(drafted(ok({"m"}), OS("mtp")), std::string("mtp"));
+        CHECK_EQ(drafted(ok({"m", "--draft", "mtp"}), OS("dspine")), std::string("mtp"));  // the flag wins
+        CHECK_EQ(drafted(ok({"m", "--draft=dspine"}), OS("mtp")), std::string("dspine"));
+        CHECK_EQ(drafted(ok({"m"}), OS("x")), std::string("error: invalid WHIRL_DRAFT x (mtp, dflash or dspine)"));
+        CHECK_EQ(drafted(ok({"m", "--draft", "mtp"}), OS("x")), std::string("mtp"));  // not read when the flag is given
+    }
 }
 
 // arch025-gaptests G18 (X4 report): the WHIRL_KV_SSD_DIR= startup refusal of bug-emptyrootpaths (37ad538), which no
@@ -9988,6 +10011,7 @@ int main(int argc, char** argv) {
         {"spec_rules_d6", r12b::testRulesD6},
         {"spec_rules_d8", r12b::testRulesD8},
         {"spec_rules_ahead", r12b::testRulesAhead},  // v0252-e1p1c
+        {"spec_draft_positions", r12b::testDraftPositions},  // v0252-dspine-p4
         {"spec_rules_d14", r12b::testRulesD14},
         {"spec_rules_d16", r12b::testRulesD16},  // arch025-lane1
         {"spec_rules_d17", r12b::testRulesD17},

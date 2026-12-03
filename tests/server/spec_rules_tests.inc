@@ -385,4 +385,57 @@ void testRulesAhead() {
     CHECK(sr::aheadWordsAgree(0, 5, 1, 1, 0, 0, 5));
 }
 
+// v0252-dspine-p4 (bug 1 of the 8060S DSpine smoke 20261203-1534): the CLI's "acceptance by draft position" counters were
+// std::array<u32, max_drafts> (10) while the DFlash2 / DSpine loop drafts up to block - 1 <= max_ng_drafts (15) per cycle:
+// positions 11..15 were written past the array ("14:5001745071%(21)"). sr::DraftPositions holds every drafter's width and
+// clamps a wider one; its text never shows more than 100 % and stops at the first position no cycle reached.
+void testDraftPositions() {
+    static_assert(sr::DraftPositions::n >= q35::max_drafts && sr::DraftPositions::n >= q35::max_ng_drafts);
+    sr::DraftPositions p;
+    p.record(15, 15);  // all 15 drafts kept: positions 1..15 reached and hit
+    p.record(15, 3);   // positions 1..4 reached (the 4th rejected), 1..3 hit
+    p.record(15, 0);   // position 1 reached and rejected
+    p.record(0, 0);    // no draft: nothing
+    CHECK_EQ(p.tries[0], 3u);
+    CHECK_EQ(p.hits[0], 2u);
+    CHECK_EQ(p.tries[3], 2u);
+    CHECK_EQ(p.hits[3], 1u);
+    CHECK_EQ(p.tries[4], 1u);
+    for (std::uint32_t k = 4; k < 15; ++k) CHECK(p.tries[k] == 1u && p.hits[k] == 1u);
+    for (std::uint32_t k = 15; k < sr::DraftPositions::n; ++k) CHECK(p.tries[k] == 0u && p.hits[k] == 0u);
+    CHECK_EQ(sr::draftPositionsText(p, 15).substr(0, 19), std::string(" 1:67%(3) 2:100%(2)"));
+    CHECK(sr::draftPositionsText(p, 15).find(" 15:100%(1)") != std::string::npos);
+    // random cycles: a hit is always a reached position, and the text never shows more than 100 %
+    std::mt19937 rng(20261203);
+    sr::DraftPositions r;
+    for (int i = 0; i < 4000; ++i) {
+        const std::uint32_t nd = rng() % (q35::max_ng_drafts + 1), acc = nd ? rng() % (nd + 1) : 0;
+        r.record(nd, acc);
+    }
+    for (std::uint32_t k = 0; k < sr::DraftPositions::n; ++k) CHECK(r.hits[k] <= r.tries[k]);
+    CHECK(sr::draftPositionsText(r, q35::max_ng_drafts).find("%(") != std::string::npos);
+    for (std::uint32_t k = 0; k < q35::max_ng_drafts; ++k) CHECK(r.tries[k] > 0u);
+    {
+        const std::string t = sr::draftPositionsText(r, 1000);  // a width past the array stops at the array
+        std::size_t pos = 0, pct = 0;
+        while ((pos = t.find('%', pos)) != std::string::npos) {
+            std::size_t b = t.rfind(':', pos);
+            CHECK(std::stoul(t.substr(b + 1, pos - b - 1)) <= 100u);
+            ++pos, ++pct;
+        }
+        CHECK(pct <= sr::DraftPositions::n);
+    }
+    // a width past the array is clamped, never written outside it
+    sr::DraftPositions c;
+    c.record(1000, 1000);
+    for (std::uint32_t k = 0; k < sr::DraftPositions::n; ++k) CHECK(c.tries[k] == 1u && c.hits[k] == 1u);
+    c.record(5, 9);  // acc > nd (cannot happen): hits clamped to the reached positions
+    for (std::uint32_t k = 0; k < sr::DraftPositions::n; ++k) CHECK(c.hits[k] <= c.tries[k]);
+    // the text stops at the first position no cycle reached
+    sr::DraftPositions e;
+    CHECK(sr::draftPositionsText(e, 15).empty());
+    e.record(2, 1);
+    CHECK_EQ(sr::draftPositionsText(e, 15), std::string(" 1:100%(1) 2:0%(1)"));
+}
+
 }  // namespace r12b
