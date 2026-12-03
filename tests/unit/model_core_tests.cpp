@@ -6,6 +6,7 @@
 #include "../test_env.h"
 #include "whirl/value_scope.h"
 #include "whirl/dflash_policy.h"
+#include "whirl/dspine_policy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -266,6 +267,65 @@ void testValueScope() {
     CHECK_EQ(win, 7);
 }
 
+// v0252-dspine-p2 (PLAN V1-151 U8 / U9): the DSpine tail rules of whirl/dspine_policy.h (the kernels dspine_cand /
+// dspine_chain follow them; tests/kernels/test_dspine.cpp compares GPU == these on the GPU)
+void testDSpinePolicy() {
+    namespace d = whirl::dspine;
+    // width -> block rows: width + 1, capped at the trained block; 0 = whole block; degenerate blocks unchanged
+    CHECK_EQ(d::blockRows(0, 16), 16u);
+    CHECK_EQ(d::blockRows(15, 16), 16u);
+    CHECK_EQ(d::blockRows(40, 16), 16u);
+    CHECK_EQ(d::blockRows(3, 16), 4u);
+    CHECK_EQ(d::blockRows(1, 16), 2u);
+    CHECK_EQ(d::blockRows(0, 1), 1u);
+    // candidate ordering: ascending ids per row (key order in, as dflash_topk writes it), senders = anchor row, then rows i-1
+    {
+        const int n = 3, K = 4;
+        const std::int32_t key[n * K] = {50, 7, 900, 8, 3, 2, 1, 0, 248319, 10, 248070, 11};
+        std::int32_t cand[n * K], sid[n * K];
+        d::orderCandidates(key, n, K, 4242, cand, sid);
+        const std::int32_t want_c[n * K] = {7, 8, 50, 900, 0, 1, 2, 3, 10, 11, 248070, 248319};
+        const std::int32_t want_s[n * K] = {4242, 4242, 4242, 4242, 7, 8, 50, 900, 0, 1, 2, 3};
+        bool ok_c = true, ok_s = true;
+        for (int i = 0; i < n * K; ++i) {
+            ok_c = ok_c && cand[i] == want_c[i];
+            ok_s = ok_s && sid[i] == want_s[i];
+        }
+        CHECK(ok_c);
+        CHECK(ok_s);
+        // already sorted rows stay as they are; one row: senders are all the anchor
+        std::int32_t c1[K], s1[K];
+        const std::int32_t sorted[K] = {1, 2, 3, 4};
+        d::orderCandidates(sorted, 1, K, 9, c1, s1);
+        CHECK(c1[0] == 1 && c1[1] == 2 && c1[2] == 3 && c1[3] == 4 && s1[0] == 9 && s1[3] == 9);
+    }
+    // chain walk: sender 0 first, the pick becomes the next sender, first maximum on ties, p_min stop, n_min drop
+    {
+        const int n = 3, K = 3;
+        // table[i][sender][c]
+        const float t[n * K * K] = {
+            // row 0: sender 0 -> lane 2
+            0.f, 1.f, 5.f, /* sender 1 */ 9.f, 0.f, 0.f, /* sender 2 */ 9.f, 0.f, 0.f,
+            // row 1: sender 2 -> lanes 0 and 1 tie at 4 -> lane 0 (first maximum)
+            0.f, 9.f, 0.f, /* sender 1 */ 0.f, 0.f, 9.f, /* sender 2 */ 4.f, 4.f, 1.f,
+            // row 2: sender 0 -> lane 1, flat-ish (prob of the max ~0.39)
+            1.f, 1.2f, 0.9f, /* sender 1 */ 0.f, 0.f, 0.f, /* sender 2 */ 0.f, 0.f, 0.f};
+        const std::int32_t cand[n * K] = {10, 11, 12, 20, 21, 22, 30, 31, 32};
+        const std::vector<std::int32_t> a = d::chainWalk(t, cand, n, K, 0.f, 0);
+        CHECK(a.size() == 3 && a[0] == 12 && a[1] == 20 && a[2] == 31);
+        // p_min 0.45: row 0 (~0.98) and row 1 (tie, max prob ~0.49) pass, row 2 (~0.39) stops the chain
+        const std::vector<std::int32_t> b = d::chainWalk(t, cand, n, K, 0.45f, 0);
+        CHECK(b.size() == 2 && b[0] == 12 && b[1] == 20);
+        // p_min 0.6: the tie row stops it after one draft; n_min 2 then drops everything
+        CHECK(d::chainWalk(t, cand, n, K, 0.6f, 0).size() == 1);
+        CHECK(d::chainWalk(t, cand, n, K, 0.6f, 2).empty());
+        CHECK(d::chainWalk(t, cand, n, K, 0.f, 3).size() == 3);
+        CHECK(d::chainWalk(t, cand, n, K, 0.f, 4).empty());
+        // n = 0: nothing
+        CHECK(d::chainWalk(t, cand, 0, K, 0.f, 0).empty());
+    }
+}
+
 }  // namespace
 
 // the old main()'s calls of this module, in their order (tests/unit/unit_tests.cpp ORDER lists all modules)
@@ -274,6 +334,7 @@ const whirl::test::Suite& unitSuite_model_core() {
                                       {
                                           {"testValueScope", [] { testValueScope(); }},
                                           {"testDflashPolicy", [] { testDflashPolicy(); }},
+                                          {"testDSpinePolicy", [] { testDSpinePolicy(); }},
                                       },
                                       nullptr};
     return s;

@@ -116,6 +116,7 @@ const OrderRow kOrder[] = {
     {"hip.leak", "testLeakSwitch"},
     {"spec.sample", "testSpecSample"},
     {"model.core", "testDflashPolicy"},
+    {"model.core", "testDSpinePolicy"},
     {"hip.mem", "testLocalMemTaken"},
     {"hip.mem", "testUmaCheck"},
     {"mem.wddm_watch", "testWddmWatch"},

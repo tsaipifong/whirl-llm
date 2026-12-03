@@ -262,6 +262,9 @@ void moeGuChecks(Ctx& c, const HostMat& gate, const HostMat& up, const HostMat& 
 void moepChecks(Ctx& c, const HostMat& gate, const HostMat& up, const HostMat& down, int R, int K);
 void testMisc(Ctx& c);
 void testDflash(Ctx& c);
+// v0252-dspine-p2 (test_dspine.cpp): "dspine" = the DSpine bridge / refinement kernels (kernels/dspine.hip) vs CPU loops on tiny
+// shapes, the candidate ordering and the chain walk bit for bit vs whirl/dspine_policy.h
+void testDspine(Ctx& c);
 // v0252-e1p1 (feat026-acc port; test_spec_accept.cpp): "specacc" = spec_accept_rows bit for bit vs kernels/spec_accept.h as
 // WHIRL_SPEC_ACC gpu / check launch it (hand case + random cycles); "specaccz" (on request) = the gpu-zc zero-copy write
 // into hip::hostMalloc memory through the host pointer

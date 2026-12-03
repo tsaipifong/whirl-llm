@@ -50,7 +50,7 @@ std::string envOr(const char* name) {
 
 int usage() {
     std::printf(
-        "usage: whirl-kernel-test [--device SPEC] [--only quant,gemv,gemm,attn,attndq4,gdn,moe,moemx,moef,moefuse,silu,moeskip,misc,dflash,gemvh,gemvhv,ws4,ws4g,vision,attnkgl,specacc,specaccz,e1in,specaccx,gdnrep] [--quick] [-v]\n"
+        "usage: whirl-kernel-test [--device SPEC] [--only quant,gemv,gemm,attn,attndq4,gdn,moe,moemx,moef,moefuse,silu,moeskip,misc,dflash,dspine,gemvh,gemvhv,ws4,ws4g,vision,attnkgl,specacc,specaccz,e1in,specaccx,gdnrep] [--quick] [-v]\n"
         "  specaccz (gpu-zc: the kernel writes pinned host memory through the host pointer) runs only when named\n"
         "                         [--q4 GGUF] [--mx GGUF] [--moe GGUF] [--moemx GGUF]\n"
         "  --require-all  a kernel missing from the code object fails unless the arch lacks it by design\n"
@@ -294,6 +294,7 @@ int main(int argc, char** argv) {
                         {"moeskip", kt::testMoeSkip},  // moeskip: v0252-f5
                         {"misc", kt::testMisc},   {"attnbench", kt::benchAttn},
                         {"gemvh", kt::testGemvh}, {"gemvhg", kt::testGemvhg}, {"gemvhbench", kt::benchGemvh}, {"gemvhv", kt::testGemvhv}, {"dflash", kt::testDflash},
+                        {"dspine", kt::testDspine},  // dspine: v0252-dspine-p2 (DSpine bridge / refinement kernels)
                         {"ws4", kt::testAttnWs4}, {"ws4bench", kt::benchAttnWs4},
                         {"ws4g", kt::testAttnWs4g}, {"ws4gbench", kt::benchAttnWs4g},
                         {"vision", kt::testVision}, {"gemvk", kt::testGemvk},  // gemvk: v0251-a6port
