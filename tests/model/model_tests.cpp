@@ -118,6 +118,18 @@ struct GgufImage {
         ++n_t;
         data_bytes = std::max(data_bytes, nbytes);
     }
+    // v0252-dspine-p1: a tensor at its own offset (32-byte aligned, back to back), so every tensor has its own bytes
+    std::uint64_t next_off = 0;
+    void tensorPacked(const std::string& name, const std::vector<std::uint64_t>& ne, std::uint32_t type, std::uint64_t nbytes) {
+        str(ti, name);
+        u32(ti, static_cast<std::uint32_t>(ne.size()));
+        for (std::uint64_t x : ne) u64(ti, x);
+        u32(ti, type);
+        u64(ti, next_off);
+        ++n_t;
+        next_off += (nbytes + 31) / 32 * 32;
+        data_bytes = std::max(data_bytes, next_off);
+    }
     // tensor infos only (an unknown type: no payload needed, shapes still readable)
     std::uint64_t n_t = 0;
     std::vector<std::uint8_t> ti;
@@ -5206,7 +5218,425 @@ void testTuneCacheSelection() {
     }
 }
 
+// ---- v0252-dspine-p1 (PLAN V1-151 U2 / U3): the DSpine drafter's config, tensor validation, weight binding and the
+// refusal of a DSpine GGUF on today's --draft dflash path (no forward yet). Tiny drafter: E 256 (Config::fromGguf of
+// the target needs >= 256), 4 / 2 heads of 16, F 96, 5 layers, code 32, rank 16, vocabulary 100, target layers 2 4 6.
+struct DSpineEdit {
+    std::string name;
+    std::vector<std::uint64_t> ne;  // empty: keep the shape
+    std::uint32_t type = 0;
+    bool drop = false;
+};
+struct DSpineSpec {
+    std::string arch = "dspine";
+    std::uint32_t embd = 256;
+    std::vector<DSpineEdit> edits;
+    std::map<std::string, std::uint32_t> keys;  // u32 metadata overrides (name without "dspine.")
+    std::set<std::string> drop_keys;            // metadata left out (name without "dspine.", or a full tokenizer key)
+    std::vector<std::string> extra;             // extra f32 [16] tensors
+};
+std::uint64_t dsBytes(std::uint32_t ty, std::uint64_t n) {
+    return ty == 0 ? 4 * n : ty == 1 ? 2 * n : ty == 8 ? n / 32 * 34 : ty == 39 ? n / 32 * 17 : 0;
+}
+std::vector<std::uint8_t> dspineImage(const DSpineSpec& s) {
+    GgufImage g;
+    const std::string a = s.arch;
+    g.kvString("general.architecture", a);
+    auto u = [&](const std::string& k, std::uint32_t v) {
+        if (s.drop_keys.count(k)) return;
+        const auto it = s.keys.find(k);
+        g.kvU32(a + "." + k, it != s.keys.end() ? it->second : v);
+    };
+    auto fl = [&](const std::string& k, float v) {
+        if (!s.drop_keys.count(k)) g.kvF32(a + "." + k, v);
+    };
+    u("block_count", 5);
+    u("embedding_length", s.embd);
+    u("feed_forward_length", 96);
+    u("attention.head_count", 4);
+    u("attention.head_count_kv", 2);
+    u("attention.key_length", 16);
+    u("attention.sliding_window", 8192);
+    u("block_size", 16);
+    fl("rope.freq_base", 1e7f);
+    fl("attention.layer_norm_rms_epsilon", 1e-6f);
+    u("spine.code_size", 32);
+    u("spine.rank", 16);
+    fl("spine.eps", 1e-6f);
+    u("spine.head_topk", 16);
+    u("spine.block_causal", 1);
+    for (const char* k : q::DSpineConfig::kVersionKeys) u(k, 1);
+    if (!s.drop_keys.count("target_layers")) g.kvI32Array(a + ".target_layers", {2, 4, 6});
+    if (!s.drop_keys.count("tokenizer.ggml.mask_token_id")) g.kvU32("tokenizer.ggml.mask_token_id", 95);
+    const std::uint64_t E = s.embd, HD = 16, QW = 64, KW = 32, F = 96, C = 32, R = 16, V = 100;
+    auto add = [&](const std::string& name, std::vector<std::uint64_t> ne) {
+        std::uint32_t ty = 0;
+        for (const DSpineEdit& e : s.edits)
+            if (e.name == name) {
+                if (e.drop) return;
+                if (!e.ne.empty()) ne = e.ne;
+                ty = e.type;
+            }
+        std::uint64_t n = 1;
+        for (std::uint64_t x : ne) n *= x;
+        g.tensorPacked(name, ne, ty, dsBytes(ty, n));
+    };
+    add("fc.weight", {3 * E, E});
+    add("enc.output_norm.weight", {E});
+    add("output_norm.weight", {E});
+    for (int il = 0; il < 5; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        add(b + "attn_norm.weight", {E});
+        add(b + "ffn_norm.weight", {E});
+        add(b + "attn_q_norm.weight", {HD});
+        add(b + "attn_k_norm.weight", {HD});
+        add(b + "attn_q.weight", {E, QW});
+        add(b + "attn_k.weight", {E, KW});
+        add(b + "attn_v.weight", {E, KW});
+        add(b + "attn_output.weight", {QW, E});
+        add(b + "ffn_gate.weight", {E, F});
+        add(b + "ffn_up.weight", {E, F});
+        add(b + "ffn_down.weight", {F, E});
+        add(b + "spine_read.weight", {E, C});
+        add(b + "spine_write.weight", {R, E});
+    }
+    add("spine.gate_q.weight", {C, R});
+    add("spine.gate_q.bias", {R});
+    add("spine.gate_p.weight", {C, R});
+    add("spine.prev.weight", {C, R});
+    add("spine.codebook.weight", {C, V});
+    for (const std::string& x : s.extra) add(x, {16});
+    return g.build();
+}
+
+// "" when the drafter validates against the dense tiny target, else "<code>: <what>"
+std::string dspineWhy(const DSpineSpec& s) {
+    const auto tgt = targetImage("qwen35", 256, 100, 8).build();
+    const q::Config t = q::Config::fromGguf(gguf::File::parse(tgt));
+    const auto img = dspineImage(s);
+    try {
+        const gguf::File f = gguf::File::parse(img);
+        q::DSpineConfig::fromGguf(f).validate(t, f);
+    } catch (const q::ModelError& ex) {
+        return ex.code() + ": " + ex.what();
+    } catch (const std::exception& ex) {
+        return std::string("other: ") + ex.what();
+    }
+    return {};
+}
+
+void testDSpineConfig() {
+    const auto img = dspineImage({});
+    const gguf::File f = gguf::File::parse(img);
+    const q::DSpineConfig c = q::DSpineConfig::fromGguf(f);
+    check(c.n_layer == 5 && c.n_embd == 256 && c.n_head == 4 && c.n_head_kv == 2 && c.head_dim == 16 && c.n_ff == 96 && c.block == 16 &&
+              c.window == 8192 && c.code_size == 32 && c.rank == 16 && c.head_topk == 16 && c.block_causal == 1 && c.mask_id == 95 &&
+              c.target_layers == std::vector<std::uint32_t>{2, 4, 6} && std::fabs(c.rope_base - 1e7f) < 1.0f &&
+              std::fabs(c.spine_eps - 1e-6f) < 1e-9f && c.versions[0] == 1 && c.versions[3] == 1,
+          "DSpine config: metadata");
+    check(dspineWhy({}).empty(), "DSpine config: the well-formed drafter fits the target (" + dspineWhy({}) + ")");
+    auto code = [](const std::function<void()>& fn) {
+        try {
+            fn();
+        } catch (const q::ModelError& e) {
+            return e.code();
+        }
+        return std::string();
+    };
+    DSpineSpec wrong;
+    wrong.arch = "dflash";
+    const auto wimg = dspineImage(wrong);
+    check(code([&] { (void)q::DSpineConfig::fromGguf(gguf::File::parse(wimg)); }) == "UnsupportedArch", "DSpine config: arch whitelist (dflash refused)");
+    for (const char* k : {"spine.code_size", "spine.rank", "spine.head_topk", "spine.block_causal", "target_layers", "block_size",
+                          "attention.sliding_window", "last_write_refine_version", "tokenizer.ggml.mask_token_id"}) {
+        DSpineSpec s;
+        s.drop_keys.insert(k);
+        const auto im = dspineImage(s);
+        check(code([&] { (void)q::DSpineConfig::fromGguf(gguf::File::parse(im)); }) == "MissingKey", std::string("DSpine config: missing key ") + k);
+    }
+    // the four version scalars must be 1: each refusal names its key
+    for (const char* k : q::DSpineConfig::kVersionKeys) {
+        DSpineSpec s;
+        s.keys[k] = 2;
+        const std::string w = dspineWhy(s);
+        check(w.rfind("DraftModelMismatch", 0) == 0 && w.find(k) != std::string::npos, std::string("DSpine config: version ") + k + " = 2 refused (" + w + ")");
+    }
+    auto refusedKey = [&](const char* key, std::uint32_t v, const char* needle, const char* what) {
+        DSpineSpec s;
+        s.keys[key] = v;
+        const std::string w = dspineWhy(s);
+        check(w.rfind("DraftModelMismatch", 0) == 0 && w.find(needle) != std::string::npos, std::string("DSpine config: ") + what + " (" + w + ")");
+    };
+    refusedKey("spine.block_causal", 0, "block_causal", "non-block-causal refused");
+    refusedKey("spine.head_topk", 12, "head_topk", "head_topk not a power of two refused");
+    refusedKey("spine.head_topk", 128, "head_topk", "head_topk > 64 refused");
+    refusedKey("embedding_length", 512, "hidden size", "hidden size != target refused");
+    refusedKey("block_size", 17, "block size", "block 17 refused");
+    refusedKey("attention.sliding_window", 70000, "keys", "window past the attention limit refused");
+    refusedKey("attention.key_length", 15, "head_dim", "odd head_dim refused");
+    refusedKey("spine.rank", 0, "rank", "rank 0 refused");
+    DSpineSpec far;
+    far.keys["block_count"] = q::kDFlashMaxLayers + 1;
+    check(dspineWhy(far).find("block_count") != std::string::npos, "DSpine config: block_count past the limit refused");
+    // target layer beyond the target / mask beyond the vocabulary
+    {
+        const auto tgt = targetImage("qwen35", 256, 100, 4).build();
+        const q::Config t4 = q::Config::fromGguf(gguf::File::parse(tgt));
+        std::string w;
+        try {
+            c.validate(t4, f);
+        } catch (const q::ModelError& e) {
+            w = e.what();
+        }
+        check(w.find("target layer id 6") != std::string::npos, "DSpine config: target layer beyond the target refused (" + w + ")");
+        q::DSpineConfig c2 = c;
+        c2.mask_id = 100;
+        const q::Config t8 = q::Config::fromGguf(gguf::File::parse(targetImage("qwen35", 256, 100, 8).build()));
+        check(code([&] { c2.validate(t8, f); }) == "DraftModelMismatch", "DSpine config: mask token >= vocabulary refused");
+    }
+}
+
+void testDSpineTensors() {
+    auto rejected = [](std::vector<DSpineEdit> e, const char* needle, const char* what) {
+        DSpineSpec s;
+        s.edits = std::move(e);
+        const std::string w = dspineWhy(s);
+        check(w.rfind("DraftModelMismatch", 0) == 0 && w.find(needle) != std::string::npos, std::string("DSpine tensors: ") + what + " refused (" + w + ")");
+    };
+    const std::uint64_t E = 256;
+    rejected({{"spine.prev.weight", {}, 0, true}}, "missing tensor spine.prev.weight", "a missing bridge tensor");
+    rejected({{"spine.codebook.weight", {}, 0, true}}, "spine.codebook.weight", "a missing codebook");
+    rejected({{"blk.4.spine_write.weight", {}, 0, true}}, "blk.4.spine_write.weight", "a missing last-layer write");
+    rejected({{"blk.2.spine_read.weight", {E, 64}}}, "blk.2.spine_read.weight", "spine_read with rows != code_size");
+    rejected({{"blk.0.spine_write.weight", {32, E}}}, "blk.0.spine_write.weight", "spine_write with columns != rank");
+    rejected({{"spine.gate_p.weight", {32, 8}}}, "spine.gate_p.weight", "gate_p with rows != rank");
+    rejected({{"spine.gate_q.bias", {8}}}, "spine.gate_q.bias", "a short gate bias");
+    rejected({{"spine.gate_q.bias", {}, 1}}, "spine.gate_q.bias", "an f16 gate bias");
+    rejected({{"spine.codebook.weight", {32, 200}}}, "spine.codebook.weight", "a codebook of another vocabulary");
+    rejected({{"spine.codebook.weight", {}, 39}}, "spine.codebook.weight", "an MXFP4 codebook");
+    rejected({{"spine.prev.weight", {}, 1}}, "one type", "gate matrices of different types");
+    rejected({{"blk.1.attn_k.weight", {E, 48}}}, "blk.1.attn_k.weight", "attn_k with more rows");
+    rejected({{"blk.3.ffn_down.weight", {128, E}}}, "blk.3.ffn_down.weight", "ffn_down with more columns");
+    rejected({{"blk.0.attn_norm.weight", {}, 1}}, "blk.0.attn_norm.weight", "an f16 norm");
+    rejected({{"fc.weight", {}, 39}}, "MXFP4", "an MXFP4 fc");
+    rejected({{"fc.weight", {2 * E, E}}}, "fc.weight", "fc for 2 of 3 target layers");
+    {
+        DSpineSpec s;
+        s.extra = {"selector_hidden.weight"};
+        const std::string w = dspineWhy(s);
+        check(w.find("DFlash2 tensor selector_hidden.weight") != std::string::npos, "DSpine tensors: a DFlash2 selector tensor refused (" + w + ")");
+        s.extra = {"blk.0.attn_conv_base"};
+        const std::string w2 = dspineWhy(s);
+        check(w2.find("DFlash2 tensor blk.0.attn_conv_base") != std::string::npos, "DSpine tensors: a DFlash2 convolution tensor refused (" + w2 + ")");
+        s.extra = {"spine.out.weight"};
+        const std::string w3 = dspineWhy(s);
+        check(w3.find("unexpected tensor spine.out.weight") != std::string::npos, "DSpine tensors: an unknown tensor refused (" + w3 + ")");
+    }
+    // accepted variants: f16 bridge / codebook, Q8_0 codebook and backbone, f16 fc
+    {
+        DSpineSpec s;
+        s.edits = {{"spine.gate_q.weight", {}, 1}, {"spine.gate_p.weight", {}, 1}, {"spine.prev.weight", {}, 1}, {"spine.codebook.weight", {}, 1},
+                   {"blk.0.spine_read.weight", {}, 1}, {"blk.4.spine_write.weight", {}, 1}, {"fc.weight", {}, 8}, {"blk.2.ffn_up.weight", {}, 8}};
+        check(dspineWhy(s).empty(), "DSpine tensors: f16 bridge + codebook, Q8_0 fc / backbone accepted (" + dspineWhy(s) + ")");
+        s.edits = {{"spine.codebook.weight", {}, 8}};
+        check(dspineWhy(s).empty(), "DSpine tensors: Q8_0 codebook accepted (" + dspineWhy(s) + ")");
+    }
+}
+
+// the --draft dflash path: a DSpine GGUF is recognised by arch and refused with what is missing (-> warning + MTP)
+void testDSpineRefusal() {
+    const auto dense = targetImage("qwen35", 256, 100, 8).build();
+    const gguf::File tf = gguf::File::parse(dense);
+    const auto img = dspineImage({});
+    const gguf::File df = gguf::File::parse(img);
+    check(q::drafterArch(df) == "dspine", "DSpine refusal: drafterArch");
+    const std::string why = q::dflashIncompatible(tf, df);
+    check(why == q::kDSpineForwardMissing, "DSpine refusal: a valid DSpine drafter -> the 'forward missing' reason (" + why + ")");
+    check(why.find("dspine") != std::string::npos && why.find("missing") != std::string::npos && why.find("Model::dspineDraft") != std::string::npos,
+          "DSpine refusal: the reason names the arch and what is missing");
+    const auto ch = whirl::dflash::choose(whirl::dflash::Source::dflash, std::string("dspine.gguf"), why, true);
+    check(ch.source == whirl::dflash::Source::mtp && ch.warning.find("dspine.gguf") != std::string::npos &&
+              ch.warning.find("no DSpine forward") != std::string::npos && ch.warning.find("using MTP drafts") != std::string::npos,
+          "DSpine refusal: the fall-back is MTP with a warning line that says why (" + ch.warning + ")");
+    // a malformed DSpine file: the specific defect is the reason (not the generic 'forward missing')
+    DSpineSpec bad;
+    bad.edits = {{"spine.gate_p.weight", {}, 0, true}};
+    const auto bimg = dspineImage(bad);
+    const std::string wb = q::dflashIncompatible(tf, gguf::File::parse(bimg));
+    check(wb.find("spine.gate_p.weight") != std::string::npos && wb != q::kDSpineForwardMissing,
+          "DSpine refusal: a malformed DSpine drafter names its defect (" + wb + ")");
+    DSpineSpec v2;
+    v2.keys["terminal_disabled_version"] = 2;
+    const auto vimg = dspineImage(v2);
+    const std::string wv = q::dflashIncompatible(tf, gguf::File::parse(vimg));
+    check(wv.find("terminal_disabled_version") != std::string::npos, "DSpine refusal: a version != 1 named (" + wv + ")");
+    // the DFlash2 path is unchanged: a DFlash2 drafter still fits, a non-drafter arch is still UnsupportedArch
+    const auto dfl = dflashImage(256, 100).build();
+    check(q::dflashIncompatible(tf, gguf::File::parse(dfl)).empty(), "DSpine refusal: a DFlash2 drafter still fits");
+    const auto other = dflashImage(256, 100, true, "qwen35").build();
+    check(q::dflashIncompatible(tf, gguf::File::parse(other)).find("UnsupportedArch") != std::string::npos, "DSpine refusal: other arch unchanged");
+}
+
+// WeightLoader::dspine on the CPU (host memory behind the device pointers, as testWeightBinding): every field bound
+// to its tensor by content, the gate pack = gate_q | gate_p | prev bytes in one allocation, the codebook by rows
+struct DSpineRun {
+    whirl::device::NullBackend nb;
+    std::vector<whirl::device::DevBuf> bufs;
+    std::vector<std::uint64_t> sizes;
+    q::Weights w;
+    q::LoadStats stats;
+    std::unique_ptr<q::DSpineW> d;
+    std::string err;
+};
+std::unique_ptr<DSpineRun> runDSpineLoader(const gguf::File& f, const q::Config& cfg, const q::DSpineConfig& dc, bool f16_gemv = true) {
+    static int fake = 0;
+    auto r = std::make_unique<DSpineRun>();
+    q::Kernels k{};
+    k.gemv1[static_cast<std::size_t>(gguf::GgmlType::f32)] = &fake;
+    k.gemv1[static_cast<std::size_t>(gguf::GgmlType::q8_0)] = &fake;
+    if (f16_gemv) k.gemv1[static_cast<std::size_t>(gguf::GgmlType::f16)] = &fake;
+    std::vector<std::uint8_t> staging(64u << 10);
+    DSpineRun& R = *r;
+    q::WeightLoader::Device dev{[&R](std::uint64_t n) {
+                                    R.bufs.push_back(whirl::device::DevBuf::alloc(R.nb, n));
+                                    R.sizes.push_back(n);
+                                    return R.bufs.back().get();
+                                },
+                                [](q::DevPtr d, const void* s, std::size_t n) { std::memcpy(reinterpret_cast<void*>(d), s, n); }, &R.nb};
+    try {
+        q::WeightLoader ld(f, cfg, k, r->w, r->stats, dev, staging.data(), staging.size());
+        r->d = ld.dspine(dc);
+    } catch (const q::ModelError& e) {
+        r->err = e.what();
+    }
+    return r;
+}
+
+void testDSpineWeightLoader() {
+    std::vector<std::uint8_t> img = dspineImage({});
+    {
+        const gguf::File f0 = gguf::File::parse(img);
+        for (const gguf::TensorInfo& t : f0.tensors()) {
+            const std::uint64_t at = f0.absOffset(t);
+            for (std::uint64_t i = 0; i < t.nbytes(); ++i) img[static_cast<std::size_t>(at + i)] = wpat(t.name, i);
+        }
+    }
+    const std::filesystem::path p = std::filesystem::temp_directory_path() / "whirl_dspine_p1_weights.gguf";
+    {
+        std::ofstream o(p, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+    }
+    {
+        const gguf::File f = gguf::File::open(p.string());
+        const q::Config cfg = q::Config::fromGguf(gguf::File::parse(targetImage("qwen35", 256, 100, 8).build()));
+        const q::DSpineConfig dc = q::DSpineConfig::fromGguf(f);
+        const auto rp = runDSpineLoader(f, cfg, dc);
+        const DSpineRun& r = *rp;
+        check(r.err.empty() && r.d, "DSpine weights: binds (" + r.err + ")");
+        if (r.d) {
+            const auto bytesOf = [&](const std::string& name) {
+                const gguf::TensorInfo* t = f.tensor(name);
+                const std::uint64_t at = f.absOffset(*t);
+                return std::vector<std::uint8_t>(img.begin() + static_cast<std::ptrdiff_t>(at), img.begin() + static_cast<std::ptrdiff_t>(at + t->nbytes()));
+            };
+            const auto at = [](q::DevPtr ptr, std::uint64_t n) {
+                const auto* b = reinterpret_cast<const std::uint8_t*>(ptr);
+                return std::vector<std::uint8_t>(b, b + n);
+            };
+            const auto same = [&](q::DevPtr ptr, const std::string& name) {
+                const std::vector<std::uint8_t> want = bytesOf(name);
+                return ptr != 0 && at(ptr, want.size()) == want;
+            };
+            const q::DSpineW& d = *r.d;
+            check(d.layers.size() == 5, "DSpine weights: five layers");
+            check(same(d.fc.ptr, "fc.weight") && d.fc.ncols == 768 && d.fc.nrows == 256, "DSpine weights: fc");
+            check(same(d.enc_norm, "enc.output_norm.weight") && same(d.out_norm, "output_norm.weight"), "DSpine weights: enc / output norms");
+            bool layers_ok = true;
+            for (std::uint32_t l = 0; l < d.layers.size(); ++l) {
+                const q::DSpineLayerW& L = d.layers[l];
+                const auto bn = [l](const char* s) { return q::WeightLoader::bn(l, s); };
+                layers_ok = layers_ok && same(L.attn_norm, bn("attn_norm.weight")) && same(L.ffn_norm, bn("ffn_norm.weight")) &&
+                            same(L.q_norm, bn("attn_q_norm.weight")) && same(L.k_norm, bn("attn_k_norm.weight")) && same(L.q.ptr, bn("attn_q.weight")) &&
+                            same(L.k.ptr, bn("attn_k.weight")) && same(L.v.ptr, bn("attn_v.weight")) && same(L.o.ptr, bn("attn_output.weight")) &&
+                            same(L.gate.ptr, bn("ffn_gate.weight")) && same(L.up.ptr, bn("ffn_up.weight")) && same(L.down.ptr, bn("ffn_down.weight")) &&
+                            same(L.read.ptr, bn("spine_read.weight")) && same(L.write.ptr, bn("spine_write.weight")) && L.read.ncols == 256 &&
+                            L.read.nrows == 32 && L.write.ncols == 16 && L.write.nrows == 256;
+            }
+            check(layers_ok, "DSpine weights: every layer field bound to its tensor (incl. spine read / write shapes)");
+            std::vector<std::uint8_t> pack = bytesOf("spine.gate_q.weight");
+            for (const char* n : {"spine.gate_p.weight", "spine.prev.weight"}) {
+                const std::vector<std::uint8_t> b = bytesOf(n);
+                pack.insert(pack.end(), b.begin(), b.end());
+            }
+            check(at(d.gate_pack.ptr, pack.size()) == pack && d.gate_pack.nrows == 48 && d.gate_pack.ncols == 32 &&
+                      d.gate_pack.row_bytes == 32 * 4 && d.gate_pack.ty == gguf::GgmlType::f32,
+                  "DSpine weights: gate pack = gate_q | gate_p | prev rows, [3 rank x code_size], one allocation");
+            check(same(d.gate_bias, "spine.gate_q.bias"), "DSpine weights: gate bias");
+            check(same(d.codebook.ptr, "spine.codebook.weight") && d.codebook.nrows == 100 && d.codebook.ncols == 32, "DSpine weights: codebook rows");
+            std::uint64_t file_bytes = 0;
+            for (const gguf::TensorInfo& t : f.tensors()) file_bytes += t.nbytes();
+            check(r.stats.bytes == file_bytes && r.stats.tensors == f.tensors().size(), "DSpine weights: every tensor uploaded once (bytes / count)");
+        }
+        // no GEMV kernel for the gate type: a clear refusal, not a bad pack
+        const auto r2 = runDSpineLoader(f, cfg, dc, false);
+        check(r2->err.empty(), "DSpine weights: f32 gates need only the f32 GEMV (" + r2->err + ")");
+    }
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+// Model::loadDrafter dispatch (U3): a DSpine GGUF is validated and refused before anything is allocated; the reason
+// is kDSpineForwardMissing or the file's defect. Model::loadDrafter needs a loaded target, so its first lines are
+// checked here through the same calls in the same order (the source pin below keeps them in loadDrafter).
+void testDSpineLoadDrafterDispatch() {
+    const std::filesystem::path src = std::filesystem::path(WHIRL_SOURCE_DIR) / "src" / "model" / "loader.cpp";
+    std::ifstream in(src);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::size_t at = text.find("u64 Model::loadDrafter(");
+    const std::size_t dsp = text.find("if (drafterArch(f) == \"dspine\") {", at);
+    const std::size_t val = text.find("DSpineConfig::fromGguf(f).validate(cfg, f);", at);
+    const std::size_t thr = text.find("throw ModelError(\"DraftModelMismatch\", kDSpineForwardMissing);", at);
+    const std::size_t dfl = text.find("DFlashConfig dc = DFlashConfig::fromGguf(f);", at);
+    check(at != std::string::npos && dsp < val && val < thr && thr < dfl && dfl != std::string::npos,
+          "DSpine loadDrafter: arch dispatch -> validate -> refuse, before the DFlash2 path (" + src.string() + ")");
+}
+
+// CPU-only check of a real converted drafter (model_tests --dspine-check DRAFTER.gguf TARGET.gguf): header validation
+// against the target, the 'forward missing' refusal, and the full WeightLoader::dspine binding into host memory.
+int dspineCheckMain(const char* draft_path, const char* target_path) {
+    try {
+        const gguf::File tf = gguf::File::open(target_path);
+        const gguf::File df = gguf::File::open(draft_path);
+        const q::Config t = q::Config::fromGguf(tf);
+        const q::DSpineConfig dc = q::DSpineConfig::fromGguf(df);
+        dc.validate(t, df);
+        std::printf("dspine-check: config ok: layers %u embd %u heads %u/%u hd %u ff %u block %u window %u code %u rank %u topk %u causal %u "
+                    "mask %u target layers",
+                    dc.n_layer, dc.n_embd, dc.n_head, dc.n_head_kv, dc.head_dim, dc.n_ff, dc.block, dc.window, dc.code_size, dc.rank, dc.head_topk,
+                    dc.block_causal, dc.mask_id);
+        for (std::uint32_t l : dc.target_layers) std::printf(" %u", l);
+        std::printf("; tensors %zu\n", df.tensors().size());
+        const std::string why = q::dflashIncompatible(tf, df);
+        std::printf("dspine-check: --draft dflash reason: %s\n", why.c_str());
+        if (why != q::kDSpineForwardMissing) return 1;
+        const auto r = runDSpineLoader(df, t, dc);
+        if (!r->err.empty()) {
+            std::printf("dspine-check: WeightLoader::dspine FAILED: %s\n", r->err.c_str());
+            return 1;
+        }
+        std::printf("dspine-check: WeightLoader::dspine bound %u tensors, %llu bytes into host memory; gate pack %u x %u (%s), codebook %u x %u (%s)\n",
+                    r->stats.tensors, static_cast<unsigned long long>(r->stats.bytes), r->d->gate_pack.nrows, r->d->gate_pack.ncols,
+                    gguf::typeName(r->d->gate_pack.ty).c_str(), r->d->codebook.nrows, r->d->codebook.ncols, gguf::typeName(r->d->codebook.ty).c_str());
+        std::printf("dspine-check: PASS\n");
+        return 0;
+    } catch (const std::exception& e) {
+        std::printf("dspine-check: FAILED: %s\n", e.what());
+        return 1;
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--dspine-check") return dspineCheckMain(argv[2], argv[3]);  // v0252-dspine-p1
 #ifdef _WIN32
     if (argc == 2 && std::string(argv[1]) == "--child-envpaths") return childEnvPaths();  // bug-envpaths helper mode
 #else
@@ -5254,6 +5684,11 @@ int main(int argc, char** argv) {
     testDFlashCompat();
     testDFlashTensors();
     testDFlashDraftFile();
+    testDSpineConfig();               // v0252-dspine-p1 U2
+    testDSpineTensors();              // v0252-dspine-p1 U2
+    testDSpineRefusal();              // v0252-dspine-p1 U3 (dflashIncompatible dispatch)
+    testDSpineWeightLoader();         // v0252-dspine-p1 U3
+    testDSpineLoadDrafterDispatch();  // v0252-dspine-p1 U3
     testCycleCost();
     testSlotAccept();
     testNgramPolicy();
