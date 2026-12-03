@@ -6,6 +6,7 @@
 #pragma once
 
 #include "whirl/dflash_policy.h"
+#include "whirl/dspine_policy.h"  // v0252-dspine-p3: dspine::memory (dspineFitBytes)
 #include "whirl/model.h"
 
 #include <algorithm>
@@ -101,6 +102,34 @@ inline ::whirl::dflash::Mem dflashFitBytes(const qwen35::DFlashConfig& dc, std::
     in.snap_sets = snap_sets;
     in.snap_set_bytes = snap_set_bytes;
     return ::whirl::dflash::memory(in);
+}
+
+// v0252-dspine-p3 (PLAN V1-151 U10): the same for a DSpine drafter (dspine::memory over its metadata: no convolution /
+// selector, the bridge and refinement-tail scratch of Model::dspineSetup instead).
+inline ::whirl::dflash::Mem dspineFitBytes(const qwen35::DSpineConfig& sc, std::uint64_t weights, const qwen35::Config& target,
+                                           std::uint32_t capture_rows, std::uint32_t slots, std::uint32_t snap_sets,
+                                           std::uint64_t snap_set_bytes) {
+    ::whirl::dspine::MemInput in;
+    in.weights = weights;
+    in.n_layer = sc.n_layer;
+    in.n_embd = sc.n_embd;
+    in.n_head = sc.n_head;
+    in.n_head_kv = sc.n_head_kv;
+    in.head_dim = sc.head_dim;
+    in.n_ff = sc.n_ff;
+    in.block = sc.block;
+    in.window = sc.window;
+    in.code_size = sc.code_size;
+    in.rank = sc.rank;
+    in.head_topk = sc.head_topk;
+    in.n_target_layers = static_cast<std::uint32_t>(sc.target_layers.size());
+    in.target_embd = target.n_embd;
+    in.vocab = target.n_vocab;
+    in.capture_rows = capture_rows;
+    in.slots = slots;
+    in.snap_sets = snap_sets;
+    in.snap_set_bytes = snap_set_bytes;
+    return ::whirl::dspine::memory(in);
 }
 
 }  // namespace whirl::server

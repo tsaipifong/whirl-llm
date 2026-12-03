@@ -18,7 +18,7 @@ const char* k_help_bench =
     "  --prompt TEXT | @FILE      prompt of the decode runs (default: a zh/en coding question)\n"
     "  --modes M,M,...            decode modes: mtp-ngram (MTP + n-gram drafts), mtp, plain; with\n"
     "                             --draft dflash: dflash-ngram, dflash, plain (default: all three)\n"
-    "  --draft mtp|dflash         draft source (default mtp; dflash: --draft-model, see whirl chat)\n"
+    "  --draft mtp|dflash|dspine  draft source (default mtp; dflash / dspine: --draft-model, see whirl chat)\n"
     "  --draft-model FILE         DFlash2 drafter GGUF for --draft dflash (wins over env WHIRL_DRAFT_MODEL)\n"
     "  --no-think / --think       thinking off / on for the decode prompt (default on)\n"
     "  --device SPEC, -dev SPEC   GPU: pci:BUS:DEVICE (Task Manager > Performance > GPU > Physical location: PCI bus 71,\n"
@@ -38,7 +38,8 @@ int cmdBench(const Args& a) {
     if (auto v = a.get("--prefill")) sizes = parseIds(*v);
     const u32 n_dec = a.get("--decode") ? static_cast<u32>(std::stoul(*a.get("--decode"))) : 256;
     std::vector<std::string> modes = {"mtp-ngram", "mtp", "plain"};
-    const bool dflash_req = a.get("--draft") && *a.get("--draft") == "dflash";
+    // v0252-dspine-p3: --draft dspine is the block-drafter path too (the file must be a DSpine drafter: wantDFlash)
+    const bool dflash_req = a.get("--draft") && (*a.get("--draft") == "dflash" || *a.get("--draft") == "dspine");
     if (dflash_req) modes = {"dflash-ngram", "dflash", "plain"};
     if (auto v = a.get("--modes")) {
         modes.clear();
@@ -193,7 +194,7 @@ int cmdBench(const Args& a) {
             dop.ngram = mode == "dflash-ngram";
             r = dflashDecode(model, tok, next, static_cast<u32>(dec_ids.size()), dop, dec_ids);
             out(fmt("\n    %-16s: %4zu tok in %7.0f ms  %7.2f tok/s  %.2f tok/cycle  drafts %u/%u  hash %016llx\n",
-                    mode == "dflash" ? "DFlash2" : "DFlash2 + n-gram", r.tokens.size(), r.decode_ms, r.tokens.size() * 1000.0 / r.decode_ms,
+                    model.dspine ? (mode == "dflash" ? "DSpine" : "DSpine + n-gram") : mode == "dflash" ? "DFlash2" : "DFlash2 + n-gram", r.tokens.size(), r.decode_ms, r.tokens.size() * 1000.0 / r.decode_ms,
                     r.cycles ? static_cast<double>(r.tokens.size()) / r.cycles : 0.0, r.accepted, r.drafted,
                     static_cast<unsigned long long>(fnv(r.tokens))));
         } else {

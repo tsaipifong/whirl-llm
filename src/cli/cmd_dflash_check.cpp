@@ -42,6 +42,8 @@ int cmdDflashCheck(const Args& a) {
     Loaded L = loadModel(a, f, *whirl::model::openArch(f).am, 4096);  // through the architecture module (arch025-cli2, N15d)
     q::Model& m = *L.model;
     const gguf::File df = gguf::File::open(a.pos[1]);
+    // v0252-dspine-p3: loadDrafter binds a DSpine file too; this check is the DFlash2 one (DSpine: whirl dspine-check)
+    if (q::drafterArch(df) == "dspine") throw std::runtime_error("dflash-check: " + a.pos[1] + " is a DSpine drafter: use whirl dspine-check");
     q::LoadStats ds;
     m.loadDrafter(df, ds);
     const std::string dir = a.pos[2];

@@ -8,7 +8,10 @@
 // the DFlash2 drafter's (Model::drafterIngest / drafterTrim, src/model/dflash.cpp): the same fc + enc norm + per-layer
 // K (k_norm, RoPE) / V math (PORT_SPEC 3.1).
 //
-// Not wired into a decode loop yet (part 3: engine / CLI): only the dump tool (whirl dspine-dump) calls these.
+// Wired in part 3 (v0252-dspine-p3, PLAN V1-151 U10): Model::loadDrafter binds a DSpine GGUF by its arch and every
+// Model::dflash* entry point (src/model/dflash.cpp) dispatches here, so whirl chat / bench and whirl-server draft with DSpine
+// through the DFlash2 loops (--draft dflash or --draft dspine). The context run (ring, ingest scratch, per-slot context) is
+// Model::dfr, as for DFlash2; dsr holds the DSpine block and tail scratch.
 
 #include "whirl/model.h"
 #include "whirl/dflash_policy.h"
@@ -55,7 +58,8 @@ void Model::dspineSetup(u32 slots, u32 ingest_rows, bool debug) {
     if (const std::string miss = dspineMissingKernel(); !miss.empty()) throw ModelError("MissingKernel", miss + " (DSpine drafter kernels)");
     const DSpineConfig& c = dspine->cfg;
     auto r = std::make_unique<DSpineRun>();
-    DFlashRun& x = r->ctx;
+    auto xr = std::make_unique<DFlashRun>();
+    DFlashRun& x = *xr;
     x.ring = ::whirl::dflash::ringRows(c.window);
     x.block = c.block;
     x.ingest_rows = std::max<u32>(1, std::min(ingest_rows, x.ring));
@@ -119,6 +123,7 @@ void Model::dspineSetup(u32 slots, u32 ingest_rows, bool debug) {
         s.cpos = alloc(static_cast<u64>(x.ring) * 4);
         hip::upload(s.cpos, s.cpos_h.data(), s.cpos_h.size() * 4);
     }
+    dfr = std::move(xr);
     dsr = std::move(r);
 }
 
@@ -130,7 +135,7 @@ u64 Model::dspineSlotBytes() const {
 }
 
 void Model::dspineIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u32 pos0) {
-    if (!dsr || !dspine || slot >= dsr->ctx.slots.size() || n == 0) return;
+    if (!dsr || !dfr || !dspine || slot >= dfr->slots.size() || n == 0) return;
     const DSpineConfig& c = dspine->cfg;
     DrafterIngestW w;
     w.fc = &dspine->fc;
@@ -146,19 +151,19 @@ void Model::dspineIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u3
     w.n_feat = static_cast<u32>(c.target_layers.size());
     w.rope_base = c.rope_base;
     w.eps = c.eps;
-    drafterIngest(w, dsr->ctx, slot, feats, stride, row0, n, pos0, false);
+    drafterIngest(w, *dfr, slot, feats, stride, row0, n, pos0, false);
 }
 
 void Model::dspineTrim(u32 slot, u32 keep) {
-    if (!dsr) return;
-    drafterTrim(dsr->ctx, slot, keep);
+    if (!dsr || !dfr) return;
+    drafterTrim(*dfr, slot, keep);
 }
 
 std::vector<u32> Model::dspineDraft(u32 slot, u32 anchor, u32 pos, u32 width, float p_min, u32 n_min) {
-    if (!dsr || !dspine || slot >= dsr->ctx.slots.size()) return {};
+    if (!dsr || !dfr || !dspine || slot >= dfr->slots.size()) return {};
     const DSpineConfig& c = dspine->cfg;
     DSpineRun& r = *dsr;
-    DFlashRun& cx = r.ctx;
+    DFlashRun& cx = *dfr;
     const DFlashSlotCtx& sc = cx.slots[slot];
     // block-causal + the shift-by-one write: the first width + 1 rows of a block do not depend on the later ones, so only
     // they run (whirl/dspine_policy.h blockRows)

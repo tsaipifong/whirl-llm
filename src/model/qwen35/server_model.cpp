@@ -178,8 +178,8 @@ public:
         if (m_.cap_buf) m_.dflashIngest(s, m_.cap_buf, m_.cap_rows, row0, n, pos0);
     }
     std::vector<std::uint32_t> dflashDraft(std::uint32_t s, std::uint32_t anchor, std::uint32_t pos, float p_min,
-                                           std::uint32_t n_min) override {
-        return m_.dflashDraft(s, anchor, pos, p_min, n_min);
+                                           std::uint32_t n_min, std::uint32_t width) override {
+        return m_.dflashDraft(s, anchor, pos, p_min, n_min, width);
     }
     void dflashTrim(std::uint32_t s, std::uint32_t keep) override { m_.dflashTrim(s, keep); }
     std::uint32_t dflashRing() const override { return m_.dfr ? m_.dfr->ring : 0; }

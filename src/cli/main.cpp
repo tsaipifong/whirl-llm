@@ -34,6 +34,7 @@ const char* k_help_main =
     "  golden MODEL.gguf          print per-step output hashes of fixed prompts (regression gate, developers)\n"
     "  dflash-check MODEL DRAFT DIR  DFlash2 drafter forward vs reference values (tools/dflash_ref)\n"
     "  dspine-dump MODEL DSPINE IN OUT  DSpine drafter forward on dumped target features -> every tensor (developers)\n"
+    "  dspine-check MODEL DSPINE IN REF  DSpine drafter forward vs reference values (dspine_ref --write-ref; developers)\n"
     "  vis-encode MMPROJ IMAGE    encode one image with a vision encoder (diagnostic)\n"
     "  help [COMMAND | env]       this text, the options of COMMAND, or every environment variable\n"
     "\n"
@@ -82,6 +83,7 @@ const Command* findCommand(const std::string& name) {
         {"golden", k_help_golden, app::sc_seqtest, nullptr, cmdGolden},
         {"dflash-check", k_help_dflash_check, app::sc_selftest, nullptr, cmdDflashCheck},
         {"dspine-dump", k_help_dspine_dump, app::sc_selftest, nullptr, cmdDspineDump},  // v0252-dspine-p2
+        {"dspine-check", k_help_dspine_check, app::sc_selftest, nullptr, cmdDspineCheck},  // v0252-dspine-p3
         {"devices", k_help_devices, 0, nullptr, [](const Args&) { return cmdDevices(); }},
 #if WHIRL_HAVE_SERVER
         {"serve", nullptr, 0, cmdServe, nullptr},

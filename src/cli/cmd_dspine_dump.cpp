@@ -1,7 +1,8 @@
 // whirl dspine-dump: the DSpine drafter forward (Model::dspineDraft, src/model/dspine.cpp) on dumped target features, every
 // intermediate tensor written to a folder for the CPU reference compare (scratch/v0252_dspine/p2/compare_dspine_dump.py
 // next to dspine_ref/ref_dspine.py; progress/dspine.PORT_SPEC.md section 5). v0252-dspine-p2, PLAN V1-151; a developer
-// tool: it loads the drafter with Model::loadDSpine (the decode loops do not take a DSpine drafter yet, part 3).
+// tool: it loads the drafter with Model::loadDSpine. v0252-dspine-p3: the dump itself is dspineDumpRun, shared with whirl
+// dspine-check (cmd_dspine_check.cpp), which compares it with reference values in the same layout.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cli/cli.h"
@@ -77,6 +78,12 @@ std::size_t npyF32Matrix(const std::string& npy, std::size_t& rows, std::size_t&
 
 int cmdDspineDump(const Args& a) {
     if (a.pos.size() < 4) throw std::runtime_error("dspine-dump: usage: whirl dspine-dump MODEL.gguf DSPINE.gguf INDIR OUTDIR [WIDTH]");
+    const u32 width = a.pos.size() > 4 ? static_cast<u32>(std::stoul(a.pos[4])) : 0;
+    (void)dspineDumpRun(a, a.pos[2], a.pos[3], width);
+    return 0;
+}
+
+std::vector<u32> dspineDumpRun(const Args& a, const std::string& in, const std::string& od, u32 width) {
     gguf::File f = gguf::File::open(a.pos[0]);
     selectDevice(a, nullptr);
     Loaded L = loadModel(a, f, *whirl::model::openArch(f).am, 4096);  // through the architecture module, as dflash-check
@@ -85,8 +92,6 @@ int cmdDspineDump(const Args& a) {
     q::LoadStats ds;
     const u64 wbytes = m.loadDSpine(df, ds);
     const auto& c = m.dspine->cfg;
-    const std::string in = a.pos[2], od = a.pos[3];
-    const u32 width = a.pos.size() > 4 ? static_cast<u32>(std::stoul(a.pos[4])) : 0;
     std::map<std::string, long long> meta;
     {
         const std::string t = readAll(in + "/dump_meta.txt");
@@ -124,7 +129,7 @@ int cmdDspineDump(const Args& a) {
     const std::vector<u32> drafts = m.dspineDraft(0, static_cast<u32>(meta["anchor"]), static_cast<u32>(meta["anchor_pos"]), width);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const q::DSpineRun& r = *m.dsr;
-    const u32 B = r.rows, P = B - 1, K = c.head_topk, C = c.code_size, R = c.rank, Bf = r.ctx.block;
+    const u32 B = r.rows, P = B - 1, K = c.head_topk, C = c.code_size, R = c.rank, Bf = m.dfr->block;
     const u64 kvw = static_cast<u64>(c.n_head_kv) * c.head_dim;
     std::filesystem::create_directories(od);
     auto dl = [&](hip::DevPtr p, std::size_t floats) {
@@ -134,7 +139,7 @@ int cmdDspineDump(const Args& a) {
     };
     auto put = [&](const std::string& name, const std::vector<float>& v) { writeBin(od + "/" + name, v.data(), v.size() * 4); };
     // context K / V of every layer, rows in position order
-    const std::vector<std::int32_t>& cpos = r.ctx.slots[0].cpos_h;
+    const std::vector<std::int32_t>& cpos = m.dfr->slots[0].cpos_h;
     std::vector<std::pair<std::int32_t, u32>> order;
     for (u32 i = 0; i < cpos.size(); ++i)
         if (cpos[i] >= 0) order.push_back({cpos[i], i});
@@ -144,7 +149,7 @@ int cmdDspineDump(const Args& a) {
     writeBin(od + "/ctx_pos.i32", opos.data(), opos.size() * 4);
     for (u32 l = 0; l < c.n_layer; ++l)
         for (int kv = 0; kv < 2; ++kv) {
-            const std::vector<float> ring = dl(kv == 0 ? r.ctx.slots[0].kc[l] : r.ctx.slots[0].vc[l], static_cast<std::size_t>(r.ctx.ring) * kvw);
+            const std::vector<float> ring = dl(kv == 0 ? m.dfr->slots[0].kc[l] : m.dfr->slots[0].vc[l], static_cast<std::size_t>(m.dfr->ring) * kvw);
             std::vector<float> o(order.size() * kvw);
             for (std::size_t i = 0; i < order.size(); ++i) std::memcpy(&o[i * kvw], &ring[order[i].second * kvw], kvw * 4);
             put(std::string(kv == 0 ? "ctx_k_l" : "ctx_v_l") + std::to_string(l) + ".f32", o);
@@ -175,7 +180,7 @@ int cmdDspineDump(const Args& a) {
                            std::to_string(meta["anchor"]) + "\nanchor_pos " + std::to_string(meta["anchor_pos"]) + "\nrows " + std::to_string(B) +
                            "\nwidth " + std::to_string(width) + "\nn_layer " + std::to_string(c.n_layer) + "\nn_embd " + std::to_string(E) +
                            "\ncode_size " + std::to_string(C) + "\nrank " + std::to_string(R) + "\nhead_topk " + std::to_string(K) + "\nblock " +
-                           std::to_string(Bf) + "\nring " + std::to_string(r.ctx.ring) + "\nctx_rows " + std::to_string(opos.size()) + "\nn_drafts " +
+                           std::to_string(Bf) + "\nring " + std::to_string(m.dfr->ring) + "\nctx_rows " + std::to_string(opos.size()) + "\nn_drafts " +
                            std::to_string(drafts.size()) + "\nkv_width " + std::to_string(kvw) + "\n";
     writeBin(od + "/meta.txt", mt.data(), mt.size());
     std::string gs;
@@ -183,7 +188,7 @@ int cmdDspineDump(const Args& a) {
     out(fmt("dspine-dump: drafter %.2f GB, %u context rows, %u block rows, drafts:%s (%.2f ms incl. the debug copies; untimed run, no "
             "verdict) -> %s\n",
             static_cast<double>(wbytes) / 1e9, n_ctx, B, gs.c_str(), ms, od.c_str()));
-    return 0;
+    return drafts;
 }
 
 }  // namespace cli

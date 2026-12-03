@@ -57,7 +57,9 @@ const char* const kHelpBody =
     "                           come out of the KV pool (about 2 GiB net of the MTP block).\n"
     "                           A model without a matching drafter (e.g. a MoE model) keeps mtp.\n"
     "                           n-gram drafts stay on in both modes; outputs equal plain greedy decoding\n"
-    "  --draft-model FILE       DFlash2 drafter GGUF for --draft dflash (wins over env WHIRL_DRAFT_MODEL)\n"
+    "  --draft dspine           the same path with a DSpine drafter GGUF (block 16, up to 15 drafts per cycle;\n"
+    "                           --draft dflash also takes a DSpine file, recognised by its arch)\n"
+    "  --draft-model FILE       DFlash2 / DSpine drafter GGUF for --draft dflash / dspine (wins over env WHIRL_DRAFT_MODEL)\n"
     "  --decode-min-tps N       while other requests prefill, keep every streaming (decoding) request\n"
     "                           at >= N tok/s by limiting prefill forwards (default 20; 0 = off:\n"
     "                           prefill forwards are not limited)\n"
@@ -162,7 +164,7 @@ Options parseServerArgs(const std::vector<std::string>& args, VisModeOk vis_mode
             opt.mtp_drafts = std::clamp(parseNum<std::uint32_t>(*v5, "--mtp-drafts"), 1u, qwen35::max_drafts);
         else if (auto v5d = argValue(args, i, "--draft-model")) opt.draft_model = *v5d;
         else if (auto v5c = argValue(args, i, "--draft")) {
-            if (*v5c != "mtp" && *v5c != "dflash") throw ArgError("invalid --draft " + *v5c + " (mtp or dflash)");
+            if (*v5c != "mtp" && *v5c != "dflash" && *v5c != "dspine") throw ArgError("invalid --draft " + *v5c + " (mtp, dflash or dspine)");
             opt.draft = *v5c;
         } else if (auto v5b = argValue(args, i, "--decode-min-tps"))
             opt.decode_min_tps = parseNum<std::uint32_t>(*v5b, "--decode-min-tps");

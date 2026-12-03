@@ -38,6 +38,7 @@ namespace whirl::server::startup {
 // --draft dflash: the drafter the fit counts (serveMain reads these before the fit)
 struct DflashFitIn {
     qwen35::DFlashConfig dc;                 // DFlashConfig::fromGguf(drafter)
+    std::optional<qwen35::DSpineConfig> sc;  // v0252-dspine-p3: engaged = the drafter is DSpine (dc then unused)
     const gguf::File* file = nullptr;        // the drafter (sizing.dflashWeightBytes)
     ::whirl::dflash::Params params;          // parseParams(WHIRL_DFLASH_*)
     std::optional<std::uint32_t> snap_env;   // WHIRL_SNAP_SETS
@@ -88,15 +89,17 @@ inline DgpuFit dgpuFit(const model::ArchSizing& sizing, const gguf::File& f, con
         // FR-DFL P3-1: the DFlash2 drafter (weights, capture, rings per slot, scratch, replay-less
         // snapshot sets) instead of the MTP block / draft head / MTP KV layer (est above)
         const DflashFitIn& d = *in.dflash;
-        const std::uint32_t sets = dflashSnapSets(false, true, d.gdn_replay, d.dc.block, d.ngram, d.snap_env);
-        const ::whirl::dflash::Mem dm = dflashFitBytes(d.dc, sizing.dflashWeightBytes(*d.file), cfg,
-                                                       ::whirl::dflash::captureRows(d.params, d.dc.window, in.max_batch), in.parallel,
-                                                       sets, st1);
+        const std::uint32_t block = d.sc ? d.sc->block : d.dc.block, window = d.sc ? d.sc->window : d.dc.window;
+        const std::uint32_t sets = dflashSnapSets(false, true, d.gdn_replay, block, d.ngram, d.snap_env);
+        const std::uint32_t cap_rows = ::whirl::dflash::captureRows(d.params, window, in.max_batch);
+        const std::uint64_t wbytes = sizing.dflashWeightBytes(*d.file);
+        const ::whirl::dflash::Mem dm = d.sc ? dspineFitBytes(*d.sc, wbytes, cfg, cap_rows, in.parallel, sets, st1)
+                                             : dflashFitBytes(d.dc, wbytes, cfg, cap_rows, in.parallel, sets, st1);
         fi.fixed += dm.total();
         r.dflash_mem = dm;
-        logI("VRAM estimate: DFlash2 drafter {:.2f} GiB (weights {:.2f}, capture {:.0f} MiB, rings {:.0f} MiB, scratch {:.0f} MiB, "
+        logI("VRAM estimate: {} drafter {:.2f} GiB (weights {:.2f}, capture {:.0f} MiB, rings {:.0f} MiB, scratch {:.0f} MiB, "
              "snapshot sets {:.0f} MiB); no MTP block",
-             dm.total() / 1073741824.0, dm.weights / 1073741824.0, dm.capture / 1048576.0, dm.rings / 1048576.0,
+             d.sc ? "DSpine" : "DFlash2", dm.total() / 1073741824.0, dm.weights / 1073741824.0, dm.capture / 1048576.0, dm.rings / 1048576.0,
              dm.scratch / 1048576.0, dm.snapshots / 1048576.0);
     }
     fi.fixed += (est.weights + fi.fixed) / 25;
@@ -166,9 +169,12 @@ SlotSetup setupSlots(M& model, device::Backend& ops, const SlotSetupIn& in, cons
         const hip::MemInfo r0 = ops.memInfo();
         model.dflashSetup(in.parallel, model.cap_rows);
         const hip::MemInfo r1 = ops.memInfo();
-        logI("DFlash2 speculative decoding: on, block {} (up to {} drafts per cycle), context ring {} rows x {} slots, VRAM +{:.0f} MiB; "
+        // v0252-dspine-p3: the drafter's name (the test doubles of M have no drafterName: DFlash2)
+        const char* dname = "DFlash2";
+        if constexpr (requires { model.drafterName(); }) dname = model.drafterName();
+        logI("{} speculative decoding: on, block {} (up to {} drafts per cycle), context ring {} rows x {} slots, VRAM +{:.0f} MiB; "
              "p-min {:.2f}, n-min {}; n-gram drafts {}",
-             model.dfr->block, model.dfr->block - 1, model.dfr->ring, in.parallel,
+             dname, model.dfr->block, model.dfr->block - 1, model.dfr->ring, in.parallel,
              static_cast<double>(r0.free > r1.free ? r0.free - r1.free : 0) / (1024.0 * 1024.0),
              static_cast<double>(in.dfl_par.p_min), in.dfl_par.n_min,
              in.ngram ? "on (chosen per cycle by the cost model)" : "off");

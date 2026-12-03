@@ -243,7 +243,7 @@ void SpecCycle::dflashDrafts(Cycle& cy) {
             }
             const std::uint32_t lim_k = verifyRoom(sl, cy.dfl_lim);
             if (lim_k == 0) continue;
-            const std::vector<std::uint32_t> d = m_.dflashDraft(sl.id, sl.next, sl.pos, opt_.dfl_p_min, opt_.dfl_n_min);
+            const std::vector<std::uint32_t> d = m_.dflashDraft(sl.id, sl.next, sl.pos, opt_.dfl_p_min, opt_.dfl_n_min, lim_k);
             sl.dfl_nd = 0.8f * sl.dfl_nd + 0.2f * static_cast<float>(d.size());
             const std::uint32_t n = std::min(lim_k, static_cast<std::uint32_t>(d.size()));
             std::copy(d.begin(), d.begin() + n, cy.ng_d[k].begin());

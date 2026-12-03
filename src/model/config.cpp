@@ -657,11 +657,11 @@ void DSpineConfig::validate(const Config& t, const gguf::File& f) const {
 std::string dflashIncompatible(const gguf::File& target, const gguf::File& draft) {
     try {
         const Config t = Config::fromGguf(target);
-        // v0252-dspine-p1: a DSpine GGUF on the --draft dflash path is recognised by its arch, checked in full and,
-        // until the DSpine forward exists, refused with what is missing (the caller warns and keeps the MTP drafts)
+        // v0252-dspine-p1: a DSpine GGUF on the --draft dflash path is recognised by its arch and checked in full;
+        // v0252-dspine-p3: its forward exists, so a fitting DSpine drafter fits (a malformed one gives its defect)
         if (drafterArch(draft) == "dspine") {
             DSpineConfig::fromGguf(draft).validate(t, draft);
-            return kDSpineForwardMissing;
+            return {};
         }
         DFlashConfig::fromGguf(draft).validate(t, draft);
     } catch (const std::exception& ex) {

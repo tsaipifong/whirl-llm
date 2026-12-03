@@ -342,11 +342,10 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
 // pendLayerBytes / pendSsmOff / pendPtr, selectSeq, restoreSeqSnapshot: src/model/qwen35/kv.cpp)
 
 u64 Model::loadDrafter(const gguf::File& f, LoadStats& stats) {
-    // v0252-dspine-p1 (PLAN V1-151 U3): a DSpine drafter is dispatched by arch, validated in full (a clear error for a
-    // malformed file) and, until its forward exists (parts 2-3), refused before any VRAM is taken
+    // v0252-dspine-p1 (PLAN V1-151 U3): a DSpine drafter is dispatched by arch; v0252-dspine-p3 (U10): its forward exists, so
+    // it is validated in full and bound (loadDSpine), and the dflash* calls dispatch to the DSpine forward
     if (drafterArch(f) == "dspine") {
-        DSpineConfig::fromGguf(f).validate(cfg, f);
-        throw ModelError("DraftModelMismatch", kDSpineForwardMissing);
+        return loadDSpine(f, stats);
     }
     DFlashConfig dc = DFlashConfig::fromGguf(f);
     dc.validate(cfg, f);
@@ -367,8 +366,7 @@ u64 Model::loadDrafter(const gguf::File& f, LoadStats& stats) {
 }
 
 // v0252-dspine-p2 (PLAN V1-151 U9): bind a DSpine drafter's weights (validated in full first) for the DSpine forward
-// (src/model/dspine.cpp). Only the dump / check tools call it until the decode loops are wired (part 3); loadDrafter keeps
-// refusing a DSpine file, so nothing that loads a drafter today changes.
+// (src/model/dspine.cpp). Called by loadDrafter for a DSpine GGUF (v0252-dspine-p3) and by the dump tool.
 u64 Model::loadDSpine(const gguf::File& f, LoadStats& stats) {
     DSpineConfig dc = DSpineConfig::fromGguf(f);
     dc.validate(cfg, f);
@@ -389,7 +387,7 @@ u64 Model::loadDSpine(const gguf::File& f, LoadStats& stats) {
 }
 
 void Model::enableCapture(u32 rows) {
-    if (dflash) enableCaptureLayers(dflash->cfg.target_layers, rows);
+    if (hasDrafter()) enableCaptureLayers(drafterTargetLayers(), rows);  // v0252-dspine-p3: DFlash2 or DSpine
 }
 
 void Model::enableCaptureLayers(std::span<const u32> layer_ids, u32 rows) {

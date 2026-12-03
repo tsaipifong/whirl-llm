@@ -55,14 +55,10 @@ struct DFlashW {
 // v0252-dspine PLAN V1-151; Apache-2.0 source tencent/dspine dspine_mlx). A DFlash-style block drafter without the
 // DFlash2 convolution / selector: plain Qwen3 layers with block-causal attention, a "spine" bridge write after every
 // layer (read R_l [code_size x n_embd], shared gate / predecessor gate / value [rank x code_size], write W_l
-// [n_embd x rank]) and a refinement tail over the codebook [n_vocab x code_size]. Part 1 (this build): config,
-// tensor validation and the weight binding; the forward (bridge kernels, refinement, Model::dspineDraft) is parts
-// 2 / 3, so the drafter is recognised and refused with kDSpineForwardMissing (progress/dspine.PORT_SPEC.md 3.2).
+// [n_embd x rank]) and a refinement tail over the codebook [n_vocab x code_size]. Part 1: config, tensor validation and
+// the weight binding; part 2: the forward (src/model/dspine.cpp); part 3 (v0252-dspine-p3): Model::loadDrafter binds it by
+// arch and the --draft dflash / dspine loops draft with it (progress/dspine.PORT_SPEC.md 3.2).
 inline constexpr std::uint32_t kDSpineVersion = 1;  // the checkpoint version scalars WHIRL implements
-inline constexpr const char* kDSpineForwardMissing =
-    "DSpine drafter (arch dspine) recognised and its tensors fit this target, but this build has no DSpine forward yet "
-    "(missing: the spine bridge kernels dspine_read / dspine_message / dspine_finish, the refinement tail and "
-    "Model::dspineDraft; PLAN V1-151 parts 2-3)";
 struct DSpineConfig {
     std::uint32_t n_layer = 0, n_embd = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_ff = 0;
     std::uint32_t block = 0, window = 0, mask_id = 0;

@@ -370,7 +370,8 @@ DecodeResult dflashDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prom
             }
         }
         if (!is_ng && room > 0) {
-            const std::vector<u32> d = model.dflashDraft(0, next, p, opt.dfl_p_min, opt.dfl_n_min);
+            // width (v0252-dspine-p3): what this cycle can verify; DSpine runs only width + 1 rows, DFlash2 ignores it
+            const std::vector<u32> d = model.dflashDraft(0, next, p, opt.dfl_p_min, opt.dfl_n_min, std::min(d_max, room));
             nd_ema = 0.8f * nd_ema + 0.2f * static_cast<float>(d.size());
             nd = std::min({static_cast<u32>(d.size()), d_max, room});
             std::copy(d.begin(), d.begin() + nd, dr.begin());

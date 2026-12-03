@@ -73,6 +73,7 @@ extern const char* k_help_selftest;
 extern const char* k_help_golden;
 extern const char* k_help_dflash_check;
 extern const char* k_help_dspine_dump;
+extern const char* k_help_dspine_check;
 extern const char* k_help_seqtest;
 extern const char* k_help_devices;
 extern const char* k_help_vis;
@@ -263,6 +264,9 @@ int cmdSeqtest(const Args& a);
 int cmdGolden(const Args& a);
 int cmdDflashCheck(const Args& a);
 int cmdDspineDump(const Args& a);  // v0252-dspine-p2 (cmd_dspine_dump.cpp)
+// v0252-dspine-p3: the dump of whirl dspine-dump (model a.pos[0], drafter a.pos[1], features in, tensors to od), the drafts
+std::vector<u32> dspineDumpRun(const Args& a, const std::string& in, const std::string& od, u32 width);
+int cmdDspineCheck(const Args& a);  // v0252-dspine-p3 (cmd_dspine_check.cpp, PLAN V1-151 U11)
 int cmdSelftest(const Args& a);
 int cmdDevices();
 int cmdServe(std::vector<std::string>& argv);

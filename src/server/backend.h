@@ -196,10 +196,11 @@ public:
     virtual void dflashIngest(std::uint32_t s, std::uint32_t row0, std::uint32_t n, std::uint32_t pos0) {
         (void)s, (void)row0, (void)n, (void)pos0;
     }
-    // one block [anchor, MASK...] at pos .. against slot s's context: up to dflashMaxDrafts() drafts
+    // one block [anchor, MASK...] at pos .. against slot s's context: up to dflashMaxDrafts() drafts; width = the drafts the
+    // engine can verify for this slot (v0252-dspine-p3: a DSpine drafter runs only width + 1 block rows, DFlash2 ignores it)
     virtual std::vector<std::uint32_t> dflashDraft(std::uint32_t s, std::uint32_t anchor, std::uint32_t pos, float p_min,
-                                                   std::uint32_t n_min) {
-        (void)s, (void)anchor, (void)pos, (void)p_min, (void)n_min;
+                                                   std::uint32_t n_min, std::uint32_t width) {
+        (void)s, (void)anchor, (void)pos, (void)p_min, (void)n_min, (void)width;
         return {};
     }
     // forget slot s's context rows at positions >= keep

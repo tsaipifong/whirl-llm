@@ -23,9 +23,10 @@ const char* k_help_chat =
     "  --raw                      no chat template: the prompt text is tokenized as is\n"
     "  --tokens ID,ID,...         token ids instead of a prompt (no template)\n"
     "  --out FILE                 write the last prompt position's logits (f32) to FILE (no MTP)\n"
-    "  --draft mtp|dflash         draft source (default mtp). dflash: the DFlash2 drafter GGUF in\n"
+    "  --draft mtp|dflash|dspine  draft source (default mtp). dflash: the block drafter GGUF (DFlash2, or DSpine by its arch) in\n"
     "                             --draft-model FILE (else WHIRL_DRAFT_MODEL) drafts up to block - 1 tokens per cycle (n-gram drafts\n"
-    "                             stay on); the MTP block is not loaded. Without a matching drafter: mtp\n"
+    "                             stay on); the MTP block is not loaded. dspine: the same, the file must be a DSpine drafter.\n"
+    "                             Without a matching drafter: mtp\n"
     "  --mmproj MMPROJ.gguf       vision encoder (Qwen3-VL style mmproj, F16 / BF16) for --image\n"
     "  --image IMAGE              an image placed before the prompt text (repeatable; needs --mmproj)\n"
     "  --device SPEC, -dev SPEC   GPU: pci:BUS:DEVICE (Task Manager > Performance > GPU > Physical location: PCI bus 71,\n"
@@ -43,11 +44,11 @@ namespace {
 // anchor_pos: its --ctx-pos0 / --anchor / --anchor-pos). export_check.py then writes the REFDIR of
 // whirl dflash-check.
 void dflashDumpFeatures(q::Model& m, const std::string& dir, u32 anchor, u32 anchor_pos) {
-    if (!m.cap_buf || !m.dflash || m.cap_n == 0) {
+    if (!m.cap_buf || !m.hasDrafter() || m.cap_n == 0) {
         std::fprintf(stderr, "warning: WHIRL_DFLASH_DUMP: no captured rows\n");
         return;
     }
-    const u64 E = m.cfg.n_embd, L = m.dflash->cfg.target_layers.size(), n = m.cap_n;
+    const u64 E = m.cfg.n_embd, L = m.drafterTargetLayers().size(), n = m.cap_n;
     std::vector<float> lm(static_cast<std::size_t>(L * n * E));
     hip::streamSync(m.stream);
     for (u64 j = 0; j < L; ++j)
@@ -339,7 +340,7 @@ int cmdChat(const Args& a) {
         if (const std::optional<std::string> dir = dflashDumpDir(dump_env)) dflashDumpFeatures(model, *dir, next, static_cast<u32>(ids.size()));
         const ChatOpts dopt = dflashOpts(model, opt);
         const DecodeResult r = dflashDecode(model, tok, next, static_cast<u32>(ids.size()), dopt, ids);
-        printSpecSummary(r, ids.size(), prefill_ms, dopt, "DFlash2 spec");
+        printSpecSummary(r, ids.size(), prefill_ms, dopt, model.dspine ? "DSpine spec" : "DFlash2 spec");  // v0252-dspine-p3
         if (envGet("PRINT_IDS")) {
             std::string s = "  ids:";
             for (u32 t : r.tokens) s += " " + std::to_string(t);

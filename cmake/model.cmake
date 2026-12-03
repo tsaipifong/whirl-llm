@@ -69,6 +69,7 @@ if(WHIRL_WITH_HIP)
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_golden.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_dflash_check.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_dspine_dump.cpp
+    ${CMAKE_SOURCE_DIR}/src/cli/cmd_dspine_check.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_devices.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_serve.cpp
     ${CMAKE_SOURCE_DIR}/src/cli/cmd_vis.cpp)

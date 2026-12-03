@@ -699,7 +699,8 @@ bool Model::checkPreciseDecode(std::string& log) {
 // DFlash2 hidden capture: captureLayerInput copies exactly x into each slot.
 bool Model::checkCapture(std::string& log) {
     // capture slots for the embeddings, a middle layer and the last layer output
-    const std::vector<u32> keep_ids = dflash ? dflash->cfg.target_layers : std::vector<u32>{};
+    const std::span<const u32> keep_span = drafterTargetLayers();  // v0252-dspine-p3: DFlash2 or DSpine (empty: none)
+    const std::vector<u32> keep_ids(keep_span.begin(), keep_span.end());
     const u32 keep_rows = cap_rows;
     const std::vector<u32> layer_ids = {0, cfg.n_layer / 2, cfg.n_layer};
     const u32 rows = std::min<u32>(256, max_batch), n = std::min<u32>(300, max_batch);

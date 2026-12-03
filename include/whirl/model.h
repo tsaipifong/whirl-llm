@@ -88,11 +88,11 @@ struct DrafterIngestW {
     float rope_base = 0, eps = 0;
 };
 
-// DSpine drafter run state (Model::dspineSetup, src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9). ctx = the context
-// ring, ingest scratch and per-slot context, shared code with DFlash2 (Model::drafterIngest / drafterTrim); the rest is the
-// scratch of one draft block (block rows) and of the refinement tail (n K = (block - 1) * head_topk rows).
+// DSpine drafter run state (Model::dspineSetup, src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9): the scratch of one
+// draft block (block rows) and of the refinement tail (n K = (block - 1) * head_topk rows). The context ring, ingest scratch
+// and per-slot context are Model::dfr (a DFlashRun, the same code as DFlash2: Model::drafterIngest / drafterTrim; v0252-dspine-p3
+// moved them there from a DSpineRun member so every reader of dfr->block / ring / slots serves both drafters).
 struct DSpineRun {
-    DFlashRun ctx;
     DevPtr x = 0, xin = 0, h = 0, q = 0, kb = 0, vb = 0, att = 0, o = 0, g = 0, u = 0;            // layer
     DevPtr nrm = 0, rms = 0, proj = 0, z = 0, anc = 0, packed = 0, msg = 0, delta = 0, raw = 0;     // bridge write
     DevPtr logits = 0, ckey = 0, cval = 0, cand = 0, sid = 0, ecb = 0, gv = 0, mgv = 0, dref = 0;  // tail
@@ -184,8 +184,17 @@ public:
     // the KV format and why (fixed at load: numerics::chooseKv)
     whirl::numerics::KvChoice kv_choice;
     std::optional<KvFormat> kv_req;  // the load's request (LoadOptions::kv_req, else WHIRL_KV; nullopt: the mode chose)
-    // Loads a DFlash2 GGUF (weights only), checks it against this target, returns the VRAM bytes.
+    // Loads a block-drafter GGUF (weights only), checks it against this target, returns the VRAM bytes: DFlash2 (arch dflash,
+    // Model::dflash) or, by its arch, DSpine (arch dspine, Model::dspine via loadDSpine; v0252-dspine-p3).
     std::uint64_t loadDrafter(const gguf::File& f, LoadStats& stats);
+    // v0252-dspine-p3 (PLAN V1-151 U10): the drafter loadDrafter bound, whichever it is. The dflash* calls below dispatch to
+    // the dspine* ones when it is DSpine (the DFlash2 code path is unchanged when it is not); dfr is the context run of either.
+    bool hasDrafter() const;
+    const char* drafterName() const;  // "DFlash2", "DSpine", "" (none)
+    std::span<const std::uint32_t> drafterTargetLayers() const;  // capture layer ids (empty: none)
+    std::uint32_t drafterWindow() const;
+    std::uint32_t drafterBlock() const;
+    std::uint32_t drafterLayers() const;
     // Turns the capture on for the drafter's target layers, keeping up to `rows` rows per run().
     void enableCapture(std::uint32_t rows);
     // Capture for explicit layer-input ids (0 = embeddings, n_layer = last layer output); off: empty.
@@ -213,8 +222,10 @@ public:
     void dflashIngest(std::uint32_t slot, DevPtr feats, std::uint32_t stride, std::uint32_t row0, std::uint32_t n, std::uint32_t pos0);
     // One draft block [anchor, MASK x (block - 1)] at positions pos .. pos + block - 1 against the
     // slot's context (< pos): up to block - 1 draft tokens (greedy lattice walk; p-min / n-min).
+    // width (v0252-dspine-p3): the drafts the caller can verify (0 = the whole block). DFlash2 ignores it (its bidirectional
+    // block needs every row; the caller truncates as before); DSpine runs only width + 1 rows (dspineDraft).
     std::vector<std::uint32_t> dflashDraft(std::uint32_t slot, std::uint32_t anchor, std::uint32_t pos, float p_min = 0,
-                                           std::uint32_t n_min = 0);
+                                           std::uint32_t n_min = 0, std::uint32_t width = 0);
     // Forget context rows at positions >= keep (rejected drafts, rollback).
     void dflashTrim(std::uint32_t slot, std::uint32_t keep);
     // The shared ingest / trim of the block drafters (v0252-dspine-p2): dflashIngest / dflashTrim are these on dfr with the
@@ -223,8 +234,8 @@ public:
                        std::uint32_t n, std::uint32_t pos0, bool prof);
     void drafterTrim(DFlashRun& r, std::uint32_t slot, std::uint32_t keep);
 
-    // ---- DSpine drafter forward (src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9). Not wired into any decode loop yet
-    // (part 3): loadDSpine binds the weights for the dump / check tools; Model::loadDrafter still refuses a DSpine file.
+    // ---- DSpine drafter forward (src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9). Wired in part 3 (v0252-dspine-p3):
+    // Model::loadDrafter binds a DSpine GGUF through loadDSpine and the dflash* calls dispatch here.
     std::unique_ptr<DSpineW> dspine;
     std::unique_ptr<DSpineRun> dsr;
     // Validates a DSpine GGUF against this target and binds its weights (VRAM bytes).

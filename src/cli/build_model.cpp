@@ -56,7 +56,7 @@ std::optional<std::string> draftModelOpt(const Args& a) {
 bool wantDFlash(const Args& a, const gguf::File& f) {
     const std::string mode = a.get("--draft") ? *a.get("--draft") : std::string("mtp");
     const auto src = whirl::dflash::parseSource(mode);
-    if (!src) throw std::runtime_error("--draft must be mtp or dflash");
+    if (!src) throw std::runtime_error("--draft must be mtp, dflash or dspine");
     const auto dm = draftModelOpt(a);
     if (*src == whirl::dflash::Source::dflash) {
         std::optional<std::string> cli;
@@ -65,7 +65,12 @@ bool wantDFlash(const Args& a, const gguf::File& f) {
             std::fprintf(stderr, "note: %s\n", note.c_str());
     }
     std::string why;
-    if (*src == whirl::dflash::Source::dflash && dm) why = q::dflashIncompatibleFile(f, *dm);
+    if (*src == whirl::dflash::Source::dflash && dm) {
+        // v0252-dspine-p3: the block-drafter path takes a DFlash2 or a DSpine GGUF by its arch; --draft dspine needs DSpine
+        std::optional<gguf::File> df;
+        why = q::dflashIncompatibleFile(f, *dm, &df);
+        if (why.empty() && df) why = whirl::dflash::archMismatch(mode, q::drafterArch(*df));
+    }
     const whirl::dflash::Choice c = whirl::dflash::choose(*src, dm, why, true);
     if (!c.warning.empty()) std::fprintf(stderr, "warning: %s\n", c.warning.c_str());
     return c.source == whirl::dflash::Source::dflash;
@@ -82,7 +87,7 @@ bool loadDraftModelEnv(q::Model& m, const Args& a) {
         return false;
     }
     const auto dm = draftModelOpt(a);
-    if (!dm || m.dflash) return m.dflash != nullptr;
+    if (!dm || m.hasDrafter()) return m.hasDrafter();
     std::vector<std::string> warn;
     const whirl::dflash::Params dp = whirl::dflash::parseParams([](const char* n) { return envGet(n); }, warn);
     for (const std::string& w : warn) std::fprintf(stderr, "warning: %s\n", w.c_str());
@@ -90,12 +95,12 @@ bool loadDraftModelEnv(q::Model& m, const Args& a) {
     const gguf::File df = gguf::File::open(*dm);
     q::LoadStats ds;
     const u64 wb = m.loadDrafter(df, ds);
-    const auto& dc = m.dflash->cfg;
-    m.enableCapture(whirl::dflash::captureRows(dp, dc.window, m.max_batch));
+    // v0252-dspine-p3: DFlash2 or DSpine (Model::drafter*); the same capture / setup calls for both
+    m.enableCapture(whirl::dflash::captureRows(dp, m.drafterWindow(), m.max_batch));
     m.dflashSetup(1, m.cap_rows);
     const hip::MemInfo d1 = hip::memInfo();
-    std::fprintf(stderr, "draft model %s: DFlash2, %u layers, block %u, weights %.2f GiB, capture %u rows, VRAM +%.2f GiB (MTP block not loaded)\n",
-                 dm->c_str(), dc.n_layer, dc.block, static_cast<double>(wb) / (1024.0 * 1024.0 * 1024.0), m.cap_rows,
+    std::fprintf(stderr, "draft model %s: %s, %u layers, block %u, weights %.2f GiB, capture %u rows, VRAM +%.2f GiB (MTP block not loaded)\n",
+                 dm->c_str(), m.drafterName(), m.drafterLayers(), m.drafterBlock(), static_cast<double>(wb) / (1024.0 * 1024.0 * 1024.0), m.cap_rows,
                  static_cast<double>(d0.free > d1.free ? d0.free - d1.free : 0) / (1024.0 * 1024.0 * 1024.0));
     return true;
 }

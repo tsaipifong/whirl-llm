@@ -4,6 +4,9 @@
 // written from the formulas in whirl-cloud results/C-23.md and tools/dflash_ref,
 // no code copied). The speculative loops (`--draft dflash`) call the Model::dflash* functions
 // (whirl chat / bench) and ServerModel (whirl-server).
+// v0252-dspine-p3 (PLAN V1-151 U10): with a DSpine drafter bound (Model::dspine, loadDrafter by arch) every Model::dflash*
+// entry point below hands over to its Model::dspine* counterpart (src/model/dspine.cpp) as its first statement; without one
+// the DFlash2 code runs exactly as before.
 
 #include "whirl/model.h"
 #include "whirl/dflash_policy.h"
@@ -70,7 +73,24 @@ DflProf g_prof;
 
 }  // namespace
 
+bool Model::hasDrafter() const { return dflash != nullptr || dspine != nullptr; }
+
+const char* Model::drafterName() const { return dspine ? "DSpine" : dflash ? "DFlash2" : ""; }
+
+std::span<const u32> Model::drafterTargetLayers() const {
+    if (dspine) return dspine->cfg.target_layers;
+    if (dflash) return dflash->cfg.target_layers;
+    return {};
+}
+
+u32 Model::drafterWindow() const { return dspine ? dspine->cfg.window : dflash ? dflash->cfg.window : 0; }
+
+u32 Model::drafterBlock() const { return dspine ? dspine->cfg.block : dflash ? dflash->cfg.block : 0; }
+
+u32 Model::drafterLayers() const { return dspine ? dspine->cfg.n_layer : dflash ? dflash->cfg.n_layer : 0; }
+
 std::string Model::dflashMissingKernel() const {
+    if (dspine) return dspineMissingKernel();  // v0252-dspine-p3: DSpine dispatch
     const std::pair<const char*, hip::Function> need[] = {{"dflash_conv", k.dflash_conv},   {"dflash_topk", k.dflash_topk},
                                                           {"dflash_lattice", k.dflash_lattice}, {"dflash_walk", k.dflash_walk},
                                                           {"dflash_attn", k.dflash_attn},   {"rope_neox", k.rope_neox},
@@ -83,6 +103,7 @@ std::string Model::dflashMissingKernel() const {
 }
 
 void Model::dflashSetup(u32 slots, u32 ingest_rows, bool debug) {
+    if (dspine) return dspineSetup(slots, ingest_rows, debug);  // v0252-dspine-p3: DSpine dispatch
     if (!dflash) throw ModelError("NoDraftModel", "dflashSetup before loadDrafter");
     if (const std::string miss = dflashMissingKernel(); !miss.empty()) throw ModelError("MissingKernel", miss + " (DFlash2 drafter kernels)");
     const DFlashConfig& c = dflash->cfg;
@@ -137,6 +158,7 @@ void Model::dflashSetup(u32 slots, u32 ingest_rows, bool debug) {
 }
 
 u64 Model::dflashSlotBytes() const {
+    if (dspine) return dspineSlotBytes();  // v0252-dspine-p3: DSpine dispatch
     if (!dflash) return 0;
     const DFlashConfig& c = dflash->cfg;
     const u64 ring = ::whirl::dflash::ringRows(c.window), kvw = static_cast<u64>(c.n_head_kv) * c.head_dim;
@@ -144,6 +166,7 @@ u64 Model::dflashSlotBytes() const {
 }
 
 void Model::dflashIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u32 pos0) {
+    if (dspine) return dspineIngest(slot, feats, stride, row0, n, pos0);  // v0252-dspine-p3: DSpine dispatch
     if (!dfr || slot >= dfr->slots.size() || n == 0) return;
     // v0252-dspine-p2: the loop moved verbatim into drafterIngest (shared with DSpine); the same launches in the same order
     const DFlashConfig& c = dflash->cfg;
@@ -233,6 +256,7 @@ void Model::drafterIngest(const DrafterIngestW& dw, DFlashRun& r, u32 slot, DevP
 }
 
 void Model::dflashTrim(u32 slot, u32 keep) {
+    if (dspine) return dspineTrim(slot, keep);  // v0252-dspine-p3: DSpine dispatch
     if (!dfr) return;
     drafterTrim(*dfr, slot, keep);  // v0252-dspine-p2: shared with DSpine (verbatim)
 }
@@ -251,7 +275,9 @@ void Model::drafterTrim(DFlashRun& r, u32 slot, u32 keep) {
     hip::upload(sc.cpos, sc.cpos_h.data(), sc.cpos_h.size() * 4);
 }
 
-std::vector<u32> Model::dflashDraft(u32 slot, u32 anchor, u32 pos, float p_min, u32 n_min) {
+std::vector<u32> Model::dflashDraft(u32 slot, u32 anchor, u32 pos, float p_min, u32 n_min, u32 width) {
+    if (dspine) return dspineDraft(slot, anchor, pos, width, p_min, n_min);  // v0252-dspine-p3: DSpine dispatch (width rows)
+    (void)width;  // DFlash2: the whole block (bidirectional block attention); the caller keeps its truncation
     if (!dfr || slot >= dfr->slots.size()) return {};
     const DFlashConfig& c = dflash->cfg;
     DFlashRun& r = *dfr;

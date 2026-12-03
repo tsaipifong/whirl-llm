@@ -482,6 +482,8 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
             if (const std::string note = whirl::dflash::draftModelNote(dm_cli, settings::draftModel()); !note.empty()) logI("{}", note);
         std::string why;
         if (src == whirl::dflash::Source::dflash && dm) why = qwen35::dflashIncompatibleFile(f, *dm, &dfile);
+        // v0252-dspine-p3: --draft dspine needs a DSpine file (--draft dflash takes either drafter by its arch)
+        if (why.empty() && dfile) why = whirl::dflash::archMismatch(opt.draft, qwen35::drafterArch(*dfile));
         const whirl::dflash::Choice ch = whirl::dflash::choose(src, dm, why, true);
         if (!ch.warning.empty()) logW("{}", ch.warning);
         const bool on = ch.source == whirl::dflash::Source::dflash;
@@ -518,7 +520,9 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
             startup::DflashFitIn d;
             std::vector<std::string> pw;
             d.params = whirl::dflash::parseParams([](const char* n) { return settings::envGet(n); }, pw);
-            d.dc = qwen35::DFlashConfig::fromGguf(*dfile);
+            // v0252-dspine-p3: a DSpine drafter is counted by its own config (startup::dgpuFit -> dspineFitBytes)
+            if (qwen35::drafterArch(*dfile) == "dspine") d.sc = qwen35::DSpineConfig::fromGguf(*dfile);
+            else d.dc = qwen35::DFlashConfig::fromGguf(*dfile);
             d.file = &*dfile;
             d.snap_env = settings::snapSets();  // (config.settings: the stoul rule; arch025-lane1 leg 8)
             d.gdn_replay = settings::gdnReplay();
@@ -708,15 +712,16 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
         const gguf::File& df = *dfile;
         qwen35::LoadStats ds;
         const std::uint64_t wb = model.loadDrafter(df, ds);
-        const auto& dc = model.dflash->cfg;
-        model.enableCapture(whirl::dflash::captureRows(dfl_par, dc.window, model.max_batch));
+        // v0252-dspine-p3: DFlash2 or DSpine (Model::drafter*), the same capture for both
+        model.enableCapture(whirl::dflash::captureRows(dfl_par, model.drafterWindow(), model.max_batch));
         const hip::MemInfo d1 = ops->memInfo();
         std::string tl;
-        for (const std::uint32_t l : dc.target_layers) tl += (tl.empty() ? "" : ",") + std::to_string(l);
-        logI("draft model {}: DFlash2, {} layers, block {}, window {}, target layers {}, weights {:.2f} GiB, capture {} rows ({:.0f} MiB), "
+        for (const std::uint32_t l : model.drafterTargetLayers()) tl += (tl.empty() ? "" : ",") + std::to_string(l);
+        logI("draft model {}: {}, {} layers, block {}, window {}, target layers {}, weights {:.2f} GiB, capture {} rows ({:.0f} MiB), "
              "VRAM +{:.2f} GiB; MTP block not loaded",
-             dm, dc.n_layer, dc.block, dc.window, tl, static_cast<double>(wb) / (1024.0 * 1024.0 * 1024.0), model.cap_rows,
-             static_cast<double>(dc.target_layers.size()) * model.cap_rows * cfg.n_embd * 4 / (1024.0 * 1024.0),
+             dm, model.drafterName(), model.drafterLayers(), model.drafterBlock(), model.drafterWindow(), tl,
+             static_cast<double>(wb) / (1024.0 * 1024.0 * 1024.0), model.cap_rows,
+             static_cast<double>(model.drafterTargetLayers().size()) * model.cap_rows * cfg.n_embd * 4 / (1024.0 * 1024.0),
              static_cast<double>(d0.free > d1.free ? d0.free - d1.free : 0) / (1024.0 * 1024.0 * 1024.0));
     }
 

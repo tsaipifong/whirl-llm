@@ -29,11 +29,21 @@ namespace whirl::dflash {
 
 enum class Source { mtp, dflash };
 
-// "mtp" / "dflash"; anything else: nullopt (the caller reports the usage error)
+// "mtp" / "dflash" / "dspine"; anything else: nullopt (the caller reports the usage error). v0252-dspine-p3 (PLAN V1-151
+// U10): the block-drafter path (Source::dflash) takes a DFlash2 or a DSpine GGUF and dispatches on the file's arch (like
+// llama.cpp's draft-dflash / draft-dspark detection from the draft GGUF, progress/v0252-dspine-p3.PRIOR_ART.md); "dspine"
+// is that path with the file required to be a DSpine drafter (archMismatch).
 inline std::optional<Source> parseSource(std::string_view s) {
     if (s == "mtp") return Source::mtp;
-    if (s == "dflash") return Source::dflash;
+    if (s == "dflash" || s == "dspine") return Source::dflash;
     return std::nullopt;
+}
+
+// --draft dspine with a drafter whose general.architecture is not dspine: the reason (the caller passes it to choose() as
+// the incompatibility, so the run warns and keeps the MTP drafts); "" for every other --draft value or a DSpine file.
+inline std::string archMismatch(std::string_view draft_flag, std::string_view drafter_arch) {
+    if (draft_flag != "dspine" || drafter_arch == "dspine") return {};
+    return "--draft dspine needs a DSpine drafter (general.architecture dspine), this file is '" + std::string(drafter_arch) + "'";
 }
 
 inline const char* sourceName(Source s) { return s == Source::dflash ? "dflash" : "mtp"; }
