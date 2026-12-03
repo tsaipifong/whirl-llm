@@ -46,6 +46,9 @@ inline bool tailCk() { return envFlag("TAIL_CK", true); }
 inline bool tailCkInForward(bool def) { return envFlag("TAIL_CK_IN_FWD", def); }
 // WHIRL_DRAFT_HEAD=q4: the older Q4_K draft head instead of the 2-bit one.
 inline bool draftHeadQ4() { return envGet("DRAFT_HEAD").value_or("") == "q4"; }
+// v0252-dspine-p6: WHIRL_DSPINE_ATTN_OLD set and not "0": the DSpine drafter keeps the pre-p6 attention kernel
+// dflash_attn_long_bc (Model::dspine_attn_old; A/B switch, default off = the tiled dflash_attn_tile_pf_bc).
+inline bool dspineAttnOld() { return envFlag("DSPINE_ATTN_OLD", false); }
 // WHIRL_DRAFT_MODEL / WHIRL_DRAFT_VOCAB / WHIRL_MODE: passed as text to their resolvers
 // (dflash::resolveDraftModel, qwen35::draftVocabChoice, numerics::resolve), unchanged.
 inline std::optional<std::string> draftModel() { return envGet("DRAFT_MODEL"); }

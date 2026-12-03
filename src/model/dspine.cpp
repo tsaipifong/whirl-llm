@@ -205,6 +205,13 @@ std::vector<u32> Model::dspineDraft(u32 slot, u32 anchor, u32 pos, u32 width, fl
     norm(r.x, dspine->layers[0].attn_norm, r.xin, E, B);
     // DSpine's window (8192) + block always exceeds dflash_attn's key bound: the chunked kernel, block-causal
     const auto& attn = cx.ring + B > static_cast<u32>(kernels::kDFlashAttnKeys) ? k.dflash_attn_long_bc : k.dflash_attn_bc;
+    // v0252-dspine-p6: the tiled kernel (same arguments, its own grid / block) unless the head size or WHIRL_DSPINE_ATTN_OLD says no;
+    // its prefetch form dflash_attn_tile_pf_bc (kt dfattn 20261203-2046, 8060S: 431 / 833 / 1622 us at fill 2048 / 4096 / 8192 vs
+    // 543 / 1048 / 2032 for dflash_attn_tile_bc and 7270 / 13741 / 32904 for dflash_attn_long_bc; same output bits as tile_bc)
+    const bool tile = ::whirl::dspine::tileAttn(static_cast<bool>(k.dflash_attn_tile_pf_bc), hd, dspine_attn_old);
+    const auto& attn_k = tile ? k.dflash_attn_tile_pf_bc : attn;
+    const auto attn_grid = tile ? D(nh, ::whirl::dspine::tileAttnRowBlocks(B)) : D(nh, B);
+    const auto attn_block = tile ? D(256) : D(hd);
     for (u32 l = 0; l < L; ++l) {
         const DSpineLayerW& w = dspine->layers[l];
         // attention half: x_in (normed) -> q / k / v -> q_norm / k_norm, RoPE -> block-causal attention -> o -> residual
@@ -215,7 +222,7 @@ std::vector<u32> Model::dspineDraft(u32 slot, u32 anchor, u32 pos, u32 width, fl
         norm(r.kb, w.k_norm, r.kb, hd, B * nkv);
         hip::launch(k.rope_neox, D(nh, B), D(64), 0, stream, r.q, cx.pos, I(hd), I(qw), I(hd), theta_scale);
         hip::launch(k.rope_neox, D(nkv, B), D(64), 0, stream, r.kb, cx.pos, I(hd), I(kvw), I(hd), theta_scale);
-        hip::launch(attn, D(nh, B), D(hd), 0, stream, r.q, r.kb, r.vb, sc.kc[l], sc.vc[l], sc.cpos, I(cx.ring), I(B), I(nh), I(nkv), I(hd),
+        hip::launch(attn_k, attn_grid, attn_block, 0, stream, r.q, r.kb, r.vb, sc.kc[l], sc.vc[l], sc.cpos, I(cx.ring), I(B), I(nh), I(nkv), I(hd),
                     I(pos), I(c.window), 1.0f / std::sqrt(static_cast<float>(hd)), r.att, 1);
         mm(w.o, r.att, r.o, B);
         hip::launch(k.add_inplace, D((B * E + 255) / 256), D(256), 0, stream, r.x, r.o, I(static_cast<u64>(B) * E));

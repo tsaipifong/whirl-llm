@@ -687,6 +687,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
     k.dflash_attn_long = L.opt("dflash_attn_long");
     k.dflash_attn_bc = L.opt("dflash_attn_bc");            // v0252-dspine-p1 U4 (DSpine block-causal)
     k.dflash_attn_long_bc = L.opt("dflash_attn_long_bc");
+    k.dflash_attn_tile_bc = L.opt("dflash_attn_tile_bc");  // v0252-dspine-p6 (tiled DSpine drafter attention)
+    k.dflash_attn_tile_pf_bc = L.opt("dflash_attn_tile_pf_bc");
     k.dspine_read_norm = L.opt("dspine_read_norm");  // v0252-dspine-p2 (DSpine bridge + refinement tail, kernels/dspine.hip)
     k.dspine_read_code = L.opt("dspine_read_code");
     k.dspine_message = L.opt("dspine_message");

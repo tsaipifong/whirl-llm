@@ -237,6 +237,9 @@ public:
     // ---- DSpine drafter forward (src/model/dspine.cpp; v0252-dspine-p2, PLAN V1-151 U9). Wired in part 3 (v0252-dspine-p3):
     // Model::loadDrafter binds a DSpine GGUF through loadDSpine and the dflash* calls dispatch here.
     std::unique_ptr<DSpineW> dspine;
+    // v0252-dspine-p6: WHIRL_DSPINE_ATTN_OLD (set by the front ends before loadDrafter): the DSpine forward keeps the
+    // pre-p6 attention kernel dflash_attn_long_bc instead of the tiled dflash_attn_tile_pf_bc (A/B screens; whirl::dspine::tileAttn)
+    bool dspine_attn_old = false;
     std::unique_ptr<DSpineRun> dsr;
     // Validates a DSpine GGUF against this target and binds its weights (VRAM bytes).
     std::uint64_t loadDSpine(const gguf::File& f, LoadStats& stats);

@@ -711,6 +711,8 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
         const hip::MemInfo d0 = ops->memInfo();
         const gguf::File& df = *dfile;
         qwen35::LoadStats ds;
+        model.dspine_attn_old = settings::dspineAttnOld();  // v0252-dspine-p6 A/B switch (WHIRL_DSPINE_ATTN_OLD)
+        if (model.dspine_attn_old) logI("WHIRL_DSPINE_ATTN_OLD: the DSpine drafter keeps dflash_attn_long_bc");
         const std::uint64_t wb = model.loadDrafter(df, ds);
         // v0252-dspine-p3: DFlash2 or DSpine (Model::drafter*), the same capture for both
         model.enableCapture(whirl::dflash::captureRows(dfl_par, model.drafterWindow(), model.max_batch));

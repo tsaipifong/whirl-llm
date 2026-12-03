@@ -94,6 +94,7 @@ bool loadDraftModelEnv(q::Model& m, const Args& a) {
     const hip::MemInfo d0 = hip::memInfo();
     const gguf::File df = gguf::File::open(*dm);
     q::LoadStats ds;
+    m.dspine_attn_old = whirl::settings::dspineAttnOld();  // v0252-dspine-p6 A/B switch
     const u64 wb = m.loadDrafter(df, ds);
     // v0252-dspine-p3: DFlash2 or DSpine (Model::drafter*); the same capture / setup calls for both
     m.enableCapture(whirl::dflash::captureRows(dp, m.drafterWindow(), m.max_batch));

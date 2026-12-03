@@ -19,6 +19,13 @@
 
 namespace whirl::dspine {
 
+// v0252-dspine-p6: the drafter attention kernel. The tiled dflash_attn_tile_pf_bc (kernels/dflash.hip: one block per q head and
+// 16 query rows, grid (nh, tileAttnRowBlocks(B)), block 256) when the code object has it, the head size is its 128 and the
+// old kernel was not asked for (WHIRL_DSPINE_ATTN_OLD, the A/B switch); otherwise dflash_attn_long_bc (grid (nh, B), block hd).
+inline constexpr std::uint32_t kTileAttnHeadDim = 128, kTileAttnRows = 16;
+inline bool tileAttn(bool have_tile, std::uint32_t head_dim, bool want_old) { return have_tile && head_dim == kTileAttnHeadDim && !want_old; }
+inline std::uint32_t tileAttnRowBlocks(std::uint32_t block_rows) { return (block_rows + kTileAttnRows - 1) / kTileAttnRows; }
+
 // Block rows one draft runs for `width` drafts: width + 1 (the anchor row and one row per draft), at most the trained block;
 // width 0 = the whole block (block - 1 drafts). Row t of a DSpine block depends only on rows <= t (block-causal attention and
 // the shift-by-one bridge write, PORT_SPEC 1.3), so the first rows of a narrower block are the full block's first rows.
