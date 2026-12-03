@@ -68,12 +68,28 @@ std::uint32_t e1CtxMaxFast(hip::Arch arch = device::k_default_arch);
 // v0252-swe1: the context limit of a DENSE model's default in every mode (device::Profile::e1_ctx_max_dense; whirl-server gives it
 // to e1DefaultCtxMax for a dense model). e1DefaultFast(false, arch) is device::Profile::e1_dense_fast.
 std::uint32_t e1CtxMaxDense(hip::Arch arch = device::k_default_arch);
-// v0252-gdnrep round 2 (PLAN V1-136): whether the DeltaNet verify replays when WHIRL_GDN_REPLAY is not set (whirl-server gives
-// it to settings::gdnReplayOptin): device::Profile::gdn_replay_dense_fast, for a dense model (moe false) in fast mode, and only
-// where no E1 lookahead runs (e1_set false = WHIRL_E1 not set, and e1DefaultFast of the class is 0), since E1 select needs
-// snapshot mode. Screen gdnrep-sf 20261130-2026 (Swift fast tg2048 +4.57 % +-3.05 KEEP); evidence: speed_defaults.tsv
-// gdn-replay-dense-fast-gfx1151.
-bool gdnReplayDefault(bool moe, bool fast, bool e1_set, hip::Arch arch = device::k_default_arch);
+// v0252-gdnrepbd: the numerics mode as the DeltaNet replay default needs it (numerics::Mode's order; spec.policy does not
+// include whirl/numerics.h - no such module edge - so whirl-server converts with gdnModeOf in server_main.cpp)
+enum class GdnMode : std::uint8_t { precise, balance, fast };
+// v0252-gdnrep round 2 / v0252-gdnrepbd (PLAN V1-136): whether the DeltaNet verify replays when WHIRL_GDN_REPLAY is not set
+// (whirl-server gives it to settings::gdnReplayOptin). Never for a MoE model or with WHIRL_E1 set (the user's lookahead order
+// keeps snapshot mode). FAST: device::Profile::gdn_replay_dense_fast, only where no fast E1 default runs (screen gdnrep-sf
+// 20261130-2026, Swift fast tg2048 +4.57 % +-3.05). BALANCE: device::Profile::gdn_replay_dense_balance - replay wins over the
+// dense E1 default's SELECT mode, E1 keeps running on replay rows (screen gdnrep-sb 12-01 13:18, Swift balance tg8192
+// +3.04 % +-2.40; cells gdnrepb-def / gdnrepb-long). PRECISE: never. Evidence: speed_defaults.tsv gdn-replay-dense-*-gfx1151.
+// The ONE place the default is decided: a context-length bound, if a cell asks for one, goes here.
+bool gdnReplayDefault(bool moe, GdnMode mode, bool e1_set, hip::Arch arch = device::k_default_arch);
+// v0252-gdnrepbd: the load line saying which DeltaNet verify runs and what the E1 lookahead does with it, and why ("" when the
+// code object has no choice: gfx1201 replays through its shipping entries; a build without twins runs snapshot sets only)
+struct GdnVerifyIn {
+    bool choice = false;      // the code object can run either (Caps::gdn_replay_twins, not Caps::gdn_replay)
+    bool wanted = false;      // Context::gdn_replay_optin (settings::gdnReplayOptin of the default)
+    bool replay = false;      // Context::gdn_replay after the load
+    bool env_set = false;     // WHIRL_GDN_REPLAY set
+    bool e1_set = false;      // WHIRL_E1 set
+    std::uint32_t e1 = 0;     // the E1 the server runs (EngineOptions::e1)
+};
+std::string gdnVerifyLine(const GdnVerifyIn& in);
 
 // ---- draft-head vocabulary subset (T5-1b): WHIRL_DRAFT_VOCAB = 48k | 64k | <file> | off | N
 // File for a WHIRL_DRAFT_VOCAB value: "48k" / "64k" / ... -> <dir>/subset_48k.bin, anything else

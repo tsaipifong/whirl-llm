@@ -648,9 +648,10 @@ inline constexpr int kNGemvw = 9;
 inline constexpr std::array<int, kNGemvw> kGemvwRows = {0, 16, 32, 16, 32, 16, 16, 32, 32};
 // gemvk_nt<N>v<V>_mxfp4 / ggemvk_*: gfx1151 K-balanced MXFP4 multi-token GEMV (feat026-ggemv, opt-in WHIRL_GEMV_K;
 // kernels/gfx1151/gemv_gk.hip). KW waves split K, 8 / KW 16-row tiles per block; bitwise == gemvq 1-token.
-inline constexpr int kNGemvk = 10;
-inline constexpr std::array<int, kNGemvk> kGemvkKW = {0, 8, 4, 4, 2, 2, 8, 8, 4, 2};
-inline constexpr std::array<int, kNGemvk> kGemvkPF = {0, 1, 0, 1, 0, 1, 0, 2, 2, 2};
+// v10 (v0252-gemvlds) = v7 (KW 8, PF 2) with the int8 activation panel staged in LDS once per block (opt-in only).
+inline constexpr int kNGemvk = 11;
+inline constexpr std::array<int, kNGemvk> kGemvkKW = {0, 8, 4, 4, 2, 2, 8, 8, 4, 2, 8};
+inline constexpr std::array<int, kNGemvk> kGemvkPF = {0, 1, 0, 1, 0, 1, 0, 2, 2, 2, 2};
 inline constexpr int gemvkRows(int v) { return v > 0 && v < kNGemvk ? 16 * (8 / kGemvkKW[static_cast<std::size_t>(v)]) : 0; }
 inline constexpr int kGemvkMaxNt = 8;  // entries exist for 2..8 tokens
 

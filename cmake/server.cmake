@@ -163,6 +163,10 @@ add_executable(whirl-gemvk-order-tests ${CMAKE_SOURCE_DIR}/tests/kernels/unit/ge
 # (kernels/shared/attn_i4qk.h, attn_prefill_wmma_i4) emulated on the CPU; no HIP.
 add_executable(whirl-i4qk-ref-tests ${CMAKE_SOURCE_DIR}/tests/kernels/unit/i4qk_ref_tests.cpp)
 
+# v0252-headq (PLAN V1-143): the Q6_K -> Q4_K requantizer of the fast output-head copy (requant_q6k_q4k) emulated on the
+# CPU (tests/kernels/requant_q4k_ref.h): f16 rounding, Q4_K block layout, the stated error bound; no HIP.
+add_executable(whirl-headq-ref-tests ${CMAKE_SOURCE_DIR}/tests/kernels/unit/headq_ref_tests.cpp)
+
 # measure-tools P4: whirl-stage-bench's HIP-free part (options, stage table, KV tile plan, per-stage golden, validation
 # judge, JSONL rows, the restore / preload / hash driver) on the CPU. `--emit FILE` writes sample rows for db_record.py.
 add_executable(whirl-stage-bench-tests

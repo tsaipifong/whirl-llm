@@ -79,7 +79,7 @@ struct GemvTune {
     const GemvR* gemv_w_head = nullptr;                             // gemvw variant for the q6_k head per n
     std::uint32_t gv_nmax_override = 0;                             // WHIRL_GV_NMAX (0: per type, 13 mxfp4 / 11)
     // feat026-ggemv (WHIRL_GEMV_K): gfx1151 MXFP4 gemvk variant per n; 0 = off (default, the gemvq_mr / gemvw
-    // path), 1..9 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
+    // path), 1..10 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
     const GemvR* gemv_k = nullptr;
 };
 inline constexpr std::uint8_t kGemvkAuto = 15;
@@ -112,6 +112,23 @@ inline constexpr std::uint32_t gemmh_bn = 256;
 // grid of the wide kernels for one matrix (rows of a head chunk for head_split)
 Dim3 gemvxGrid(std::uint32_t nrows);
 Dim3 headSplitGrid(std::uint32_t chunk_rows);
+
+// ---- v0252-headq (PLAN V1-143): the output head the main decode / verify / prompt-end logits read. The model's own head, or
+// (the fast item headq on) a Q4_K copy requantized from a Q6_K head at load (requant_q6k_q4k on the device; same fit as
+// WHIRL_DRAFT_HEAD=q4). The copy is an ordinary q4_k head for the GEMV choice: chooseGemvTile gives it the q4_k tuned table
+// (gemv_w[q4_k]); gemv_w_head stays the q6_k head's. The draft head never reads the copy (Model::buildDraftHeadEx builds it
+// from the Q6_K source).
+enum class HeadSrc : std::uint8_t { model, q4k_copy };
+struct HeadqProblem {
+    bool on = false;                  // numerics::Plan::on(Item::headq)
+    GgmlType head_ty = GgmlType::f32;  // the model's output head
+    std::uint32_t ncols = 0;
+    bool k_requant = false;   // KernelTable::requant_q6k_q4k
+    bool k_gemv_q4k = false;  // the q4_k decode GEMV (gemvq[q4_k])
+};
+HeadSrc chooseHeadSrc(const HeadqProblem& p);
+// bytes of a Q4_K copy of nrows x ncols (ncols / 256 superblocks of 144 bytes per row)
+std::uint64_t headQ4kBytes(std::uint32_t nrows, std::uint32_t ncols);
 
 
 // ---- f16 GEMM (MatmulPath::gemm_f16; K-2): precise decode / verify rows and prefill. Every choice computes the

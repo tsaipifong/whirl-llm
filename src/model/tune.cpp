@@ -921,6 +921,16 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.dq4_min_keys_profile = prof.dq4_min_keys;     // v0252-8sq4 (F8 split)
     t.moep_fq_profile = prof.moep_fq;    // v0252-8smoe2 (E): fused-dequant moep twins (flag moep_fq)
     t.gemvh_grp_profile = prof.gemvh_group_dense;  // v0252-8sdec: the gfx1151 precise grouped gemvh (numerics flag gemvh_grp)
+    // v0252-headq: the head can get its Q4_K copy (the same rule Model::applyHeadq applies, with the item on)
+    {
+        whirl::ops::HeadqProblem hp;
+        hp.on = true;
+        hp.head_ty = m.output.ty;
+        hp.ncols = m.output.ncols;
+        hp.k_requant = m.k.requant_q6k_q4k != nullptr;
+        hp.k_gemv_q4k = m.k.gemvq[ti(GgmlType::q4_k)] != nullptr;
+        t.k_head_q4k = whirl::ops::chooseHeadSrc(hp) == whirl::ops::HeadSrc::q4k_copy;
+    }
     return t;
 }
 
@@ -975,6 +985,9 @@ void loadOrTune(Model& m, const std::string& model_path, std::string& log) {
             }
         }
     }
+    // v0252-headq: after the tune (it read / tuned the Q6_K head's tables): the fast item headq swaps the decode head for its
+    // Q4_K copy (no-op unless the plan has headq on; the draft head is built later from the kept Q6_K head)
+    m.applyHeadq(log);
     afterLoadTune(m);
 }
 

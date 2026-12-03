@@ -382,7 +382,7 @@ constexpr EnvDoc k_env[] = {
     {"Server", "SEG_PREFILL=0", "prefill each request on its own instead of several in one forward", S},
     {"Server", "GATHER_MS=MS", "window to gather a burst of new requests (default 30, 0 = off)", S},
     {"Server", "DECODE_MIN_TPS=N", "decode floor per streaming request while others prefill (= --decode-min-tps, default 20, 0 = off)", S},
-    {"Server", "GDN_REPLAY=0", "DeltaNet verify with snapshot sets instead of replaying kept rows", S},
+    {"Server", "GDN_REPLAY=0", "DeltaNet verify with snapshot sets instead of replaying kept rows (not set: replay on the R9700; on the Radeon 8060S replay for dense models in balance / fast, snapshot sets in precise, for MoE models and with WHIRL_E1 set; =1 replays in every mode)", S},
     {"Server", "SNAP_SETS=N", "minimum number of recurrent-state snapshot sets (with GDN_REPLAY=0)", S},
     {"Server", "SLOT_DRAFTS=1", "split the draft budget between slots by expected acceptance", S},
     {"Server", "TIMING_RESET=0", "keep the MTP timing table across requests (not recommended)", S},

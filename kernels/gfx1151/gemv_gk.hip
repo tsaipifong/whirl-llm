@@ -22,6 +22,7 @@
 //   v1 = KW 8, PF 1 (16 rows)   v2 = KW 4, PF 0 (32 rows)   v3 = KW 4, PF 1 (32 rows)
 //   v4 = KW 2, PF 0 (64 rows)   v5 = KW 2, PF 1 (64 rows)   v6 = KW 8, PF 0 (16 rows: production mapping,
 //   branch-free x; the control)   v7 = KW 8, PF 2   v8 = KW 4, PF 2   v9 = KW 2, PF 2 (PF 2: x first, see mx_step_pf2)
+//   v10 = v7 with the activation panel staged in LDS once per block (gemvk_lds_impl, v0252-gemvlds; opt-in only)
 
 // Scheduling fence between superblocks: without it the compiler hoists the loads of all 8 / KW unrolled
 // superblocks of a round (VGPRs 256 + spills for KW 4 / 2, probe 2026-10-26). Only moves instructions, never math.
@@ -277,6 +278,130 @@ __device__ __forceinline__ void gemvk_mx_impl(const uint8_t *__restrict__ W, uin
     }
 }
 
+// v10 (v0252-gemvlds): v7 (KW 8, PF 2: one 16-row tile per block, wave kw walks sb = kw, kw + 8, ...) with the int8
+// activation panel staged in LDS once per block. In v7 every lane loads the 64 B of its token slot per unit (32 lanes x
+// 256 B = 8 KB of vector-memory requests per superblock for NT x 256 unique bytes). Here the 256 threads fill one ROUND
+// (superblocks 8 r .. 8 r + 7 = one per wave, 2048 B per token) cooperatively, each unique byte once and coalesced
+// (chunk c = tid + 256 i: token c >> 7, byte (c & 127) * 16), double-buffered: round r + 1 is loaded into VGPRs before
+// round r's compute and stored to buffer (r + 1) & 1 after it, then ONE barrier per round (buffer (r + 1) & 1 was last
+// read in round r - 1, before that round's barrier; hipfire gemm_mq4g256v2_wmma_gfx1151_xlds.hip:140). Every wave runs
+// every round so the barriers stay uniform; a wave whose superblock kw + 8 r is past nsb only fills and waits. The
+// lanes read x from LDS at the address v7 reads from global (token slot n < NT ? n : 0), the packed scale words xp stay
+// global (as v7), the weight prefetch, mx_sb_x and the reduction are v7's: every (row, token) bit-identical to v7.
+// LDS: 2 x NT x GK_LDS_PITCH (+16 B per token row: the NT rows of one ds_read_b128 sit in distinct bank groups,
+// tests/kernels/unit/gemvk_order_tests.cpp section 5) + red: NT 4 = 16.5 + 2 KB, NT 6 = 24.8 + 3 KB, NT 8 = 33 + 4 KB.
+#define GK_LDS_PITCH (2048 + 16)
+template <int NT>
+__device__ __forceinline__ void mx_xload_lds(int sb, int h, const int8_t *xs, const uint32_t *__restrict__ xp, int nb32,
+                                             MxX<NT> &o) {
+    constexpr int NTV = (NT + 1) / 2;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int xi = (sb * 256 + 64 * q) >> 5;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) o.x[q][c] = *(const int4v *)(xs + 64 * q + 16 * c);
+#pragma unroll
+        for (int v = 0; v < NTV; ++v) {
+            const int t = min(2 * v + h, NT - 1);
+            o.p[q][v] = *(const uint2 *)(xp + (size_t)t * nb32 + xi);
+        }
+    }
+}
+
+template <int NT>
+__device__ __forceinline__ void gemvk_lds_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, const int8_t *__restrict__ xq,
+                                               const float *__restrict__ xd, float *__restrict__ y, int ncols, int nrows,
+                                               int accumulate, const int *__restrict__ skip, int bid = -1) {
+    constexpr int ROWS = 16;
+    constexpr int NTV = (NT + 1) / 2;
+    constexpr int NCHUNK = NT * 128;              // 16-byte chunks of one round (NT x 2048 B)
+    constexpr int NCH = (NCHUNK + 255) / 256;     // chunks per thread
+    __shared__ float red[8][NT][ROWS];
+    __shared__ __attribute__((aligned(16))) int8_t xs[2][NT * GK_LDS_PITCH];
+    if (skip != nullptr && *skip) return;
+    const int tid = threadIdx.x;
+    const int lane = tid % WARP, h = lane >> 4, n = lane & 15;
+    const int kw = __builtin_amdgcn_readfirstlane((int)(tid / WARP));
+    const int r0 = (bid < 0 ? (int)blockIdx.x : bid) * ROWS;
+    const uint8_t *wr = W + (size_t)min(r0 + n, nrows - 1) * row_bytes;
+    const int tn = n < NT ? n : 0;
+    const uint32_t *xp = (const uint32_t *)xd;
+    const int nb32 = ncols / 32;
+    const int nsb = ncols / 256;
+    const int R = (nsb + 7) / 8;                    // rounds, the same for every wave (uniform barriers)
+    const int cnt = nsb > kw ? (nsb - kw + 7) / 8 : 0;  // rounds in which this wave has a superblock
+    float acc[4][NTV];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+#pragma unroll
+        for (int v = 0; v < NTV; ++v) acc[q][v] = 0.f;
+    int4v xr[NCH];
+    // Branch-free fill (no exec-mask branch inside a round): a thread past the last chunk (odd NT) redoes chunk
+    // NCHUNK - 1 (the same bytes to the same LDS slot), and a chunk of the tail round past ncols loads from the clamped
+    // address ncols - 16 into a slot no wave reads (superblocks >= nsb are never computed).
+    auto fill_load = [&](int r) {
+#pragma unroll
+        for (int i = 0; i < NCH; ++i) {
+            const int c = min(tid + 256 * i, NCHUNK - 1), t = c >> 7, off = (c & 127) * 16;
+            xr[i] = *(const int4v *)(xq + (size_t)t * ncols + min(r * 2048 + off, ncols - 16));
+        }
+    };
+    auto fill_store = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < NCH; ++i) {
+            const int c = min(tid + 256 * i, NCHUNK - 1), t = c >> 7, off = (c & 127) * 16;
+            *(int4v *)(&xs[buf][t * GK_LDS_PITCH + off]) = xr[i];
+        }
+    };
+    MxSb cur;
+    fill_load(0);
+    if (cnt > 0) mx_fetch(wr, kw, h, cur);
+    fill_store(0);
+    __syncthreads();
+    // full rounds (every wave has its superblock kw + 8 r): one basic block per round, so the waits stay exact
+    // (s_waitcnt vmcnt is in order: xp first, then the next round's panel loads, then the weight prefetch; compute
+    // waits for xp only, the store for the panel only, the prefetch stays in flight across the barrier). The last
+    // full round reloads round R - 1 into the free buffer instead of branching (a few KB from L2, never read).
+    const int full = nsb / 8;
+    for (int r = 0; r < full; ++r) {
+        MxX<NT> xx;
+        mx_xload_lds<NT>(kw + 8 * r, h, &xs[r & 1][tn * GK_LDS_PITCH + kw * 256], xp, nb32, xx);
+        fill_load(min(r + 1, R - 1));
+        const MxSb rr = cur;
+        mx_fetch(wr, min(kw + 8 * (r + 1), nsb - 1), h, cur);
+        GK_SCHED_FENCE();
+        mx_sb_x<NT>(rr, xx, h, acc);
+        GK_SCHED_FENCE();
+        fill_store((r + 1) & 1);
+        __syncthreads();
+    }
+    // tail round (nsb % 8 superblocks; the last round, nothing left to fill): waves kw < nsb % 8 only
+    if (full < R && kw + 8 * full < nsb) {
+        MxX<NT> xx;
+        mx_xload_lds<NT>(kw + 8 * full, h, &xs[full & 1][tn * GK_LDS_PITCH + kw * 256], xp, nb32, xx);
+        const MxSb rr = cur;
+        GK_SCHED_FENCE();
+        mx_sb_x<NT>(rr, xx, h, acc);
+        GK_SCHED_FENCE();
+    }
+    // v7's store and LDS tree (KW 8: acc group kw, tile rt = 0)
+#pragma unroll
+    for (int v = 0; v < NTV; ++v) {
+        const int t = 2 * v + h;
+        if (t < NT) red[kw][t][n] = (acc[0][v] + acc[1][v]) + (acc[2][v] + acc[3][v]);
+    }
+    __syncthreads();
+    for (int i = tid; i < NT * ROWS; i += blockDim.x) {
+        const int t = i / ROWS, nn = i % ROWS, row = r0 + nn;
+        const float s = ((red[0][t][nn] + red[1][t][nn]) + (red[2][t][nn] + red[3][t][nn])) +
+                        ((red[4][t][nn] + red[5][t][nn]) + (red[6][t][nn] + red[7][t][nn]));
+        if (row < nrows) {
+            float *dst = y + (size_t)t * nrows + row;
+            *dst = accumulate ? *dst + s : s;
+        }
+    }
+}
+
 // plain entry (one matrix) and grouped twin (GvArgs, up to 3 matrices sharing the input; kernels.md §4: separate
 // entries, the impl force-inlined, the weight pointer only through gv_sel)
 #define GEMVK_ENTRY(NT, V, KW, PF)                                                                         \
@@ -289,6 +414,17 @@ __device__ __forceinline__ void gemvk_mx_impl(const uint8_t *__restrict__ W, uin
         const GvSel gs = gv_sel(g);                                                                        \
         gemvk_mx_impl<NT, KW, PF>(gs.W, gs.rb, xq, xd, gs.y, ncols, gs.nrows, accumulate, skip, gs.b);     \
     }
+// v10 (v0252-gemvlds): the LDS activation panel (gemvk_lds_impl; host kGemvkKW / kGemvkPF = v7's 8 / 2)
+#define GEMVK_ENTRY_LDS(NT, V)                                                                             \
+    extern "C" __global__ void __launch_bounds__(256)                                                      \
+        gemvk_nt##NT##v##V##_mxfp4(const uint8_t *W, uint64_t row_bytes, const int8_t *xq, const float *xd, \
+                                   float *y, int ncols, int nrows, int accumulate, const int *skip) {     \
+        gemvk_lds_impl<NT>(W, row_bytes, xq, xd, y, ncols, nrows, accumulate, skip);                       \
+    }                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) ggemvk_nt##NT##v##V##_mxfp4(GV_PARAMS) {             \
+        const GvSel gs = gv_sel(g);                                                                        \
+        gemvk_lds_impl<NT>(gs.W, gs.rb, xq, xd, gs.y, ncols, gs.nrows, accumulate, skip, gs.b);            \
+    }
 #define GEMVK_VARIANTS(NT)   \
     GEMVK_ENTRY(NT, 1, 8, 1) \
     GEMVK_ENTRY(NT, 2, 4, 0) \
@@ -298,7 +434,8 @@ __device__ __forceinline__ void gemvk_mx_impl(const uint8_t *__restrict__ W, uin
     GEMVK_ENTRY(NT, 6, 8, 0) \
     GEMVK_ENTRY(NT, 7, 8, 2) \
     GEMVK_ENTRY(NT, 8, 4, 2) \
-    GEMVK_ENTRY(NT, 9, 2, 2)
+    GEMVK_ENTRY(NT, 9, 2, 2) \
+    GEMVK_ENTRY_LDS(NT, 10)
 // verify rows that occur in balance decode on the 8060S (MTP drafts 1..7 -> 2..8 rows); host table is 2..16
 GEMVK_VARIANTS(2)
 GEMVK_VARIANTS(3)

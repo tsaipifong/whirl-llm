@@ -236,6 +236,10 @@ struct Profile {
     // (gfx1151, Caps::gdn_replay_twins); the gfx1201 object replays in every mode through its shipping entries
     // (Caps::gdn_replay) and keeps false here. WHIRL_GDN_REPLAY=0 = snapshot mode, =1 = replay whatever this says.
     bool gdn_replay_dense_fast;
+    // v0252-gdnrepbd (PLAN V1-136): the same for a DENSE model in BALANCE mode. There the dense E1 default runs (e1_dense), and
+    // replay WINS over its select mode: E1 keeps running on replay rows (qwen35::gdnReplayDefault; screen gdnrep-sb arm B).
+    // Precise keeps snapshot sets + E1 select in every row. gfx1201 false for the reason above.
+    bool gdn_replay_dense_balance;
     // v0252-w4a4def (PLAN V1-144): the WHIRL_W4A4 value a FAST plan of a DENSE model with MXFP4 tensors takes when WHIRL_W4A4
     // is not set (numerics::Target::w4a4_dense_fast_profile; numerics.cpp w4a4DefaultTaken): 0 = off (the int8-activation
     // prefill GEMM), 3 = the copy-free W4A4 iu4 GEMM (LUT form + activation reuse per matmul group; the w4q kernels are in the
@@ -359,6 +363,7 @@ inline constexpr Profile k_profile_gfx1201{
     .e1_dense_fast = 0,     // v0252-swe1: dense keeps the synchronous cycle by default (R9700 Swift balance -1.37 / +0.09 %: no gain)
     .e1_ctx_max_dense = 0,
     .gdn_replay_dense_fast = false,  // v0252-gdnrep: the shipping entries replay in every mode here (Caps::gdn_replay)
+    .gdn_replay_dense_balance = false,  // v0252-gdnrepbd: same reason
     .w4a4_dense_fast = 0,  // v0252-w4a4def: no w4q kernels in the gfx1201 object
     .w4a4_dense_fast_copy = 0,  // v0252-w4a4vram: no w4q kernels in the gfx1201 object
     // v0252-pp2k2: the 2k cell's 2058-row forward ran a 9th 256-token tile for 10 rows (+10.4 % time for +0.8 % rows,
@@ -500,6 +505,7 @@ inline constexpr Profile k_profile_gfx1151{
     .e1_dense_fast = 0,     // v0252-swe1: swe1-fast 20261127-0354 OPEN (cycd confounded, tg2048 -6.34 % +-7.23): nothing flipped
     .e1_ctx_max_dense = 33025,  // v0252-swe1 round 2: 32768 + 256 + 1, the largest measured length with a gain (swe1-bal cycd32768 +1.00 % +-0.78)
     .gdn_replay_dense_fast = true,  // v0252-gdnrep: screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05 (speed_defaults gdn-replay-dense-fast-gfx1151)
+    .gdn_replay_dense_balance = true,  // v0252-gdnrepbd: screen gdnrep-sb 12-01 13:18 KEEP, Swift balance tg8192 +3.04 % +-2.40 (speed_defaults gdn-replay-dense-balance-gfx1151)
     // v0252-w4a4def: WHIRL_W4A4=3 against the fast default, screen w4a4p-pp2 (11-27): pp2048 +1.64 % +-1.57, pp8192 +5.35 % +-1.53
     // (speed_defaults w4a4-iu4-dense-fast-gfx1151; the 2k / 32k / 98k default screens w4a4def-pp / -long and the task-accuracy
     // run w4a4c-taskacc are the acceptance). =5 (w4q_gemm_m8) ended OPEN (v0252-w4a4r3), so the default is 3

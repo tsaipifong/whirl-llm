@@ -43,6 +43,9 @@ void testProfiles() {
     // (screen gdnrep-sf 20261130-2026 KEEP, Swift fast tg2048 +4.57 % +-3.05); the gfx1201 row is off because its shipping
     // entries replay in every mode anyway (Caps::gdn_replay, not this field)
     CHECK(!a.gdn_replay_dense_fast && b.gdn_replay_dense_fast);
+    // v0252-gdnrepbd (PLAN V1-136): BALANCE too for DENSE models on the 8060S (screen gdnrep-sb 12-01 13:18 KEEP, Swift balance
+    // tg8192 +3.04 % +-2.40; evidence speed_defaults gdn-replay-dense-balance-gfx1151); off on gfx1201 for the same reason
+    CHECK(!a.gdn_replay_dense_balance && b.gdn_replay_dense_balance);
     // v0252-w4a4def (PLAN V1-144): the dense FAST prefill GEMM runs the copy-free W4A4 iu4 form (WHIRL_W4A4=3) by default on
     // the 8060S (numerics::Target::w4a4_dense_fast_profile; WHIRL_W4A4=0 = the int8-activation GEMM); the gfx1201 object has
     // no w4q kernels (0 = off)

@@ -144,6 +144,14 @@ GemvWide chooseGemvWide(const MatShape& w0, std::size_t n_mats, const kernels::M
 Dim3 gemvxGrid(std::uint32_t nrows) { return D((nrows + 15) / 16); }
 Dim3 headSplitGrid(std::uint32_t chunk_rows) { return D((chunk_rows + 31) / 32); }
 
+// v0252-headq (matmul.h)
+HeadSrc chooseHeadSrc(const HeadqProblem& p) {
+    const bool ok = p.on && p.head_ty == GgmlType::q6_k && p.ncols > 0 && p.ncols % 256 == 0 && p.k_requant && p.k_gemv_q4k;
+    return ok ? HeadSrc::q4k_copy : HeadSrc::model;
+}
+
+std::uint64_t headQ4kBytes(std::uint32_t nrows, std::uint32_t ncols) { return static_cast<std::uint64_t>(nrows) * (ncols / 256) * 144; }
+
 
 std::size_t gemm8Cfg(std::uint32_t n) { return n <= 64 ? 3 : n <= 256 ? 1 : 0; }
 std::size_t gemm8tCfg(std::uint32_t n) { return n <= 32 ? 3 : n <= 48 ? 4 : n <= 64 ? 2 : n <= 192 ? 1 : 0; }

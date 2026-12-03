@@ -36,6 +36,10 @@ constexpr std::array<ItemInfo, n_items> k_items = {{
     {"a4", "int4 activations for prefill (W4A4)"},
 }};
 
+// v0252-headq: the plan note of headq (no parenthesis or semicolon: tests cut an item entry at its closing one and the
+// plan line joins its sections with "; ")
+constexpr const char* k_headq_note = "Q4_K copy of the Q6_K output head for the decode and verify logits, draft head unchanged";
+
 constexpr const char* k_q8dec = "q8dec (int8 activations in the decode / verify GEMV, as llama.cpp's q8_1)";
 constexpr const char* k_f16dec = "f16 decode / verify activations into the f16 GEMM, f32 accumulation (no int8)";
 
@@ -243,6 +247,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"DQ4_SPLITS", &S::dq4_splits},  // v0252-8sq5 (measured split table)
         {"W4A4_SIM", &S::w4a4_sim},  // v0252-w4a4k2 (W4A4 fake-quant research arm)
         {"W4A4", &S::w4a4},          // v0252-w4a4p (product W4A4 iu4 GEMM, fast opt-in)
+        {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
     }};
     return t;
 }
@@ -389,6 +394,16 @@ bool w4a4DefaultTaken(const Request& r, const Target& t) {
     const Raw& sim = r.env.w4a4_sim;
     const bool sim_set = sim && !sim->empty() && *sim != "0";
     return w4a4SimTaken(r, t) && !r.env.w4a4 && !sim_set && t.w4a4_dense_fast_profile != 0;
+}
+
+// v0252-headq (PLAN V1-143): why the fast item headq does not apply to this target ("" = it applies). The Radeon 8060S and
+// dense models only: the copy is screened there (8060S fast decode, Swift); the R9700 and MoE models keep the Q6_K head
+// until a screen of their own (one note, never an error).
+std::string headqWhy(const Target& t) {
+    if (!t.gfx1151) return "the Q4_K output-head copy is screened on the Radeon 8060S only";
+    if (t.moe) return "dense models only (MoE models keep their head)";
+    if (!t.k_head_q4k) return "the output head is not a Q6_K head with a Q4_K requantizer in this code object";
+    return std::string();
 }
 
 // "if (v) x = *v != "0"" (tune.cpp:853, :876-885, :896)
@@ -780,6 +795,20 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
             applyOverride(p, Item::moeskip, "MOESKIP", *v, skv->thr > 0.f, t.moe && t.moe_mxfp4 && t.k_moe_skip);
         }
     }
+    // v0252-headq (PLAN V1-143): WHIRL_HEADQ is fast-only (precise / balance: plan untouched, one note for any value but "0");
+    // in fast a value but "0" requests headq where it applies (else one note: why not), "0" turns a listed headq off. No Flags
+    // field: the Model reads the item (Model::applyHeadq), and bitsKey carries it (headq=1).
+    if (const Raw& v = e.headq; items && v && !v->empty()) {
+        const bool forced = *v != "0";
+        if (p.mode != Mode::fast) {
+            if (std::string ign = applyFastOnlyOverride(p, Item::headq, "HEADQ", *v, forced, true); !ign.empty()) p.ignored.push_back(std::move(ign));
+        } else if (const std::string why = headqWhy(t); forced && !why.empty()) {
+            p.ignored.push_back(std::format("WHIRL_HEADQ={} ignored: {}", *v, why));
+        } else {
+            applyOverride(p, Item::headq, "HEADQ", *v, forced, why.empty());
+            if (p.on(Item::headq)) p.items[static_cast<std::size_t>(Item::headq)].note += std::format(" [{}]", k_headq_note);
+        }
+    }
     F.moe_skip_thr = 0.f;
     F.moe_skip_min = moeskip_value_min;
     if (p.mode == Mode::fast && p.on(Item::moeskip) && !F.prec_dec) {
@@ -1151,6 +1180,11 @@ Plan plan(const Request& r_in, const Target& t) {
                 }
                 note = "drafts accepted when close to the target (greedy: top-k + p ratio; sampling: typical acceptance)";
                 break;
+            case Item::headq:
+                // v0252-headq (PLAN V1-143): the Model builds the copy at load from this item (Model::applyHeadq)
+                why = headqWhy(t);
+                if (why.empty()) note = k_headq_note;
+                break;
             case Item::moeskip:
                 // v0252-f5 (feat027-moeskip-r1 4b6474b): the routing entry points in this code object; the per-path decode /
                 // prefill entry points are ops::chooseMoe's (a block without them runs moe_topk: no id -1 there)
@@ -1281,7 +1315,7 @@ std::string logLine(const Plan& p) {
         l += std::string(" - f16/f32 prefill activations, ") + (p.q8dec ? "" : "f16 decode / verify activations, ") + "f32 DeltaNet, f16 KV";
     else l += " - enabled: " + (en.empty() ? std::string("none") : en);
     if (p.mode != Mode::precise || !sk.empty()) l += "; skipped: " + (sk.empty() ? std::string("none") : sk);
-    if (p.mode == Mode::fast && !p.on(Item::kvq4) && !p.on(Item::relaxacc) && !p.on(Item::moeskip))
+    if (p.mode == Mode::fast && !p.on(Item::kvq4) && !p.on(Item::relaxacc) && !p.on(Item::moeskip) && !p.on(Item::headq))
         l += "; no fast item applies here: fast runs as balance";
     for (const std::string& o : p.overrides) l += "; " + o;
     l += std::string("; decode: ") + (p.q8dec ? k_q8dec : k_f16dec);

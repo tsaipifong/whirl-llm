@@ -52,7 +52,9 @@ enum class Item : std::uint8_t {
     // fast items (kvq4 and relaxacc implemented, the rest not yet)
     kvq4,     // 4-bit KV (gfx1151: q4 = int4 + f16 scale / 32, Hadamard-rotated q/k; dense and MoE)
     relaxacc, // relaxed / typical speculative acceptance (whirl/relax_accept.h; changes greedy output)
-    headq,    // low-bit output head in the main decode
+    headq,    // low-bit output head in the main decode: v0252-headq, a Q4_K copy of a Q6_K head (requant_q6k_q4k at load) read by
+              // the decode / verify / prompt-end logits; the draft head is unchanged. Fast-only, opt-in (WHIRL_HEADQ=1), the
+              // Radeon 8060S and dense models only (Target::k_head_q4k + plan(); not screened elsewhere)
     moeskip,  // skip low-weight MoE experts (v0252-f5: renormalized top-K weight < Flags::moe_skip_thr dropped, top
               // Flags::moe_skip_min kept, kept weights renormalized; fast-only, opt-in; new kernel entry points only)
     a8,       // int8 activations for Q4_K / Q5_K / Q6_K prefill (W4A8)
@@ -72,11 +74,14 @@ inline constexpr std::uint32_t fast_only_items =
 // (MOE-BAL 2026-10-13 had moved them here). Kept as the per-model-type hook of forModel.
 inline constexpr std::uint32_t moe_fast_items = 0;
 // implemented items (the rest are "not yet implemented": skipped, the mode runs as balance)
-inline constexpr std::uint32_t implemented_items = balance_items | bit(Item::kvq4) | bit(Item::relaxacc) | bit(Item::moeskip);
+inline constexpr std::uint32_t implemented_items =
+    balance_items | bit(Item::kvq4) | bit(Item::relaxacc) | bit(Item::moeskip) | bit(Item::headq);  // headq: v0252-headq
 // v0252-f5 (moeskip, from feat027-moeskip-r1 4b6474b; the F4 port v0252-f4 introduces the same set for moeshx: at the merge
 // the set is the union): fast items a plain --fast does not request (only an explicit list, "all", their WHIRL_ switch or
 // the per-card fast default rule below): implemented, waiting for their GPU kernel tests / task-accuracy screen (G5 / G6)
-inline constexpr std::uint32_t fast_optin_items = bit(Item::moeskip);
+// v0252-headq (PLAN V1-143): headq is opt-in as well (WHIRL_HEADQ=1 or an explicit item list), until its fast screen and the
+// fast task-accuracy run accept it as the 8060S default.
+inline constexpr std::uint32_t fast_optin_items = bit(Item::moeskip) | bit(Item::headq);
 // v0252-f5 (DISCOVERY v4 F5): the per-card fast default rule of moeskip - plain --fast requests it for MoE models with MXFP4
 // experts on the card whose constant is true (Target::moeskip_default, filled by the loader). Both shipped false until the
 // G5 (R9700) / G6 (8060S) screens (speed ABBA + taskacc v2 S arms >= 92 % of precise) accepted an arm; flipping one is
@@ -168,6 +173,9 @@ struct EnvValues {
     // v0252-w4a4p (PLAN V1-144 round 1): w4a4 (WHIRL_W4A4=1: the PRODUCT W4A4 iu4 GEMM of the fast gfx1151 dense prefill =
     // Flags::w4a4_sim = wga | w4a4_iu4; parseW4a4; fast only, gfx1151, dense MXFP4 models; default off)
     Raw w4a4;
+    // v0252-headq (PLAN V1-143): headq (WHIRL_HEADQ: "0" / "" off, any other value requests the fast item headq, the Q4_K copy
+    // of the output head; fast-only through applyFastOnlyOverride - precise / balance: plan untouched, one Plan::ignored note)
+    Raw headq;
     // numerics::noteSwitches (k_numerics_switches, same order): recorded as overrides only
     std::array<Raw, 13> switches{};
 
@@ -175,7 +183,7 @@ struct EnvValues {
         const char* name;  // without the WHIRL_ prefix
         Raw EnvValues::* field;
     };
-    static constexpr std::size_t n_fields = 54;  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 55;  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -312,6 +320,9 @@ struct Target {
     std::uint32_t dq4_min_keys_profile = 0;
     // v0252-8sdec (PLAN V1-142): device::Profile::gemvh_group_dense (the gfx1151 row): numerics flag gemvh_grp on dense models
     bool gemvh_grp_profile = false;
+    // v0252-headq (PLAN V1-143): the model's output head can get a Q4_K copy for the decode (ops::chooseHeadSrc with the item on:
+    // a Q6_K head with whole 256-value superblocks, requant_q6k_q4k and the q4_k decode GEMV in the code object)
+    bool k_head_q4k = false;
 };
 
 // ---- v0252-f2: the fast MoE relaxacc arms (the G3a / G4a screen arms) and the shipped default per GPU.

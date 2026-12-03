@@ -212,6 +212,12 @@ public:
     void requantMtpQ4();
     enum class DraftHeadKind { q4, d2 };
     void buildDraftHeadEx(DraftHeadKind kind);
+    // v0252-headq (PLAN V1-143): the fast item headq (numerics plan) -> `output` becomes a Q4_K copy of the Q6_K head
+    // (ops::chooseHeadSrc, requant_q6k_q4k), read by the decode / verify / prompt-end logits; the Q6_K head is kept in
+    // head_q6_src until buildDraftHeadEx has built the draft head from it (the draft head stays what it was), then freed.
+    // Called by loadOrTune after the tune (CLI and server alike); a no-op unless the plan has headq on. Appends one load-log
+    // line. Returns true when the copy was made.
+    bool applyHeadq(std::string& log);
     // Keep only these rows (ascending token ids, see draftVocabIds) of the 2-bit draft head;
     // drafts map back to token ids, the trunk and its output head are untouched. False (and no
     // change) without the 2-bit head or the copy_rows_map kernel.
@@ -281,7 +287,7 @@ void parseGemvWHead(Model& m, std::string_view list);
 void applyGemvEnv(Model& m);
 // v0251-a6port (feat026-ggemv): the gfx1151 MXFP4 gemvk table (TuneTable::gemv_k). defaultGemvK = the device
 // profile's row of the model class (gemvk_dense / gemvk_moe; all 0 off the 8060S), set by the load.
-// WHIRL_GEMV_K=nt:v,... REPLACES the table (v 1..9, 15 = auto by K through ops::gemvkAuto, "nt" alone = auto,
+// WHIRL_GEMV_K=nt:v,... REPLACES the table (v 1..10, 15 = auto by K through ops::gemvkAuto, "nt" alone = auto,
 // nt 2..kGemvkMaxNt); "off" or "0" = all 0 = the 0.2.5 path; "" = not set. Every variant is bitwise == the
 // gemvq path (checkGemvBitwise, kt gemvk), so the table moves speed only. applyGemvEnv reads it for the CLI.
 GemvR defaultGemvK(hip::Arch arch, bool moe);

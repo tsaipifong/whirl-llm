@@ -443,7 +443,7 @@ PowerShell 中先用 `$env:WHIRL_MODE = "precise"` 設定再啟動程式。**一
 | `WHIRL_SEG_PREFILL=0` | 每個請求各自 prefill，不把多個請求放進同一次 forward |
 | `WHIRL_GATHER_MS=MS` | 收集一波新請求的等待時間窗（預設 30，0 = 關閉） |
 | `WHIRL_DECODE_MIN_TPS=N` | 其他請求 prefill 時，每個串流請求的 decode 保底速度（= `--decode-min-tps`，預設 20，0 = 關閉） |
-| `WHIRL_GDN_REPLAY=0` | DeltaNet 驗證改用快照組，不重播保留的列 |
+| `WHIRL_GDN_REPLAY=0` | DeltaNet 驗證改用快照組，不重播保留的列。未設定時：R9700 各模式都重播；Radeon 8060S 的密集模型（Swift）在平衡與快速模式重播，精確模式、MoE 模型（Ornith）與設了 `WHIRL_E1` 時用快照組。平衡模式下重播取代預設 E1 預看的 select 模式（E1 照跑，改走重播列）。`=1` 在有重播內核的建置上各模式都重播。8060S 啟動時記一行 `DeltaNet verify mode: ...` 說明用哪一種與原因 |
 | `WHIRL_SNAP_SETS=N` | 遞迴狀態快照組的最少數量（搭配 `WHIRL_GDN_REPLAY=0`） |
 | `WHIRL_SLOT_DRAFTS=1` | 依預期接受率在 slot 之間分配草稿預算 |
 | `WHIRL_TIMING_RESET=0` | 跨請求保留 MTP 計時表（不建議） |

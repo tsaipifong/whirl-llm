@@ -202,7 +202,7 @@ struct BenchOpts {
     int moe_layers = 2;                  // --moe-layers: real expert layers rotated (with 64 routing sets)
     bool no_anchor = false;              // --no-anchor
     std::vector<int> ggemv_nt;           // --bench-nt: subset of kt::ggemvBenchNts() (kt_ggemv_widths.h); empty = all
-    std::vector<int> ggemv_v;            // --bench-v: gemvk variants 1..9 timed next to production (v0251-a6port); empty = all
+    std::vector<int> ggemv_v;            // --bench-v: gemvk variants 1..10 timed next to production (v0251-a6port); empty = all
     std::string state = "burst";         // declared power state (DESIGN (d))
     // family fdq (v0251-a3port): rows per cell (--fdq-n, default 1024,1280,2048,4096) and gemmfq slots (--fdq-v,
     // default c2,t2 = kernels::kGemmFqNames); A = the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair, B = the slot
@@ -210,7 +210,7 @@ struct BenchOpts {
     std::vector<std::string> fdq_v;
     std::string tool_ver, code_hash, code_hash_b, gpu_arch, gpu_pci;
 };
-extern const char* const kBenchFamilies[17];  // v0252-8sdet: + moepc; v0252-8sq5: + dq4s; v0252-8sws: + ws4s; v0252-w4a4: + w4a4p; v0252-w4a4p r2: + w4q
+extern const char* const kBenchFamilies[18];  // v0252-8sdet: + moepc; v0252-8sq5: + dq4s; v0252-8sws: + ws4s; v0252-w4a4: + w4a4p; v0252-w4a4p r2: + w4q; v0252-headq: + headq
 bool benchFamilyKnown(const std::string& f);
 struct Ctx;
 void runBench(Ctx& c, const BenchOpts& o);
