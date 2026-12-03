@@ -26,6 +26,7 @@ mutsym    archtable
 src       src/model/config.cpp
 src       src/model/device.cpp
 src       src/model/dflash.cpp
+src       src/model/dspine.cpp
 src       src/model/draft_vocab_embed.cpp
 src       src/model/exec_dump.cpp
 src       src/model/kernels.cpp
@@ -81,6 +82,7 @@ hdr       include/whirl/device_mem.h
 hdr       include/whirl/device_profile.h
 hdr       include/whirl/device_profile.h
 hdr       include/whirl/dflash_policy.h
+hdr       include/whirl/dspine_policy.h
 hdr       include/whirl/dump.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/gguf.h

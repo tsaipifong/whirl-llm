@@ -324,6 +324,47 @@ void testDSpinePolicy() {
         // n = 0: nothing
         CHECK(d::chainWalk(t, cand, 0, K, 0.f, 0).empty());
     }
+    // v0252-dspine-p3 (U10): --draft dspine is the block-drafter path (Source::dflash) and needs a DSpine file; --draft dflash
+    // takes either drafter by its arch
+    {
+        namespace f = whirl::dflash;
+        CHECK(f::parseSource("dspine") == f::Source::dflash);
+        CHECK(!f::parseSource("DSpine") && !f::parseSource("dspine2"));
+        CHECK(f::archMismatch("dspine", "dspine").empty());
+        CHECK(f::archMismatch("dflash", "dspine").empty());
+        CHECK(f::archMismatch("dflash", "dflash").empty());
+        CHECK(f::archMismatch("mtp", "dflash").empty());
+        const std::string why = f::archMismatch("dspine", "dflash");
+        CHECK(why.find("--draft dspine") != std::string::npos && why.find("'dflash'") != std::string::npos);
+        const f::Choice ch = f::choose(f::Source::dflash, std::string("dflash2.gguf"), why, true);
+        CHECK(ch.source == f::Source::mtp && ch.warning.find("using MTP drafts") != std::string::npos);
+    }
+    // v0252-dspine-p3 (U10): the DSpine VRAM estimate, every Model::dspineSetup allocation counted once (hand sum below)
+    {
+        d::MemInput in;
+        in.weights = 1000;
+        in.n_layer = 1, in.n_embd = 4, in.n_head = 2, in.n_head_kv = 1, in.head_dim = 2, in.n_ff = 6;
+        in.block = 3, in.window = 0, in.code_size = 2, in.rank = 1, in.head_topk = 2;
+        in.n_target_layers = 2, in.target_embd = 4, in.vocab = 10, in.capture_rows = 8, in.slots = 1;
+        in.snap_sets = 3, in.snap_set_bytes = 100;
+        const whirl::dflash::Mem m = d::memory(in);
+        CHECK_EQ(m.weights, 1000u);
+        CHECK_EQ(m.capture, 2u * 8 * 4 * 4);                 // target layers x capture rows x target embd x f32
+        CHECK_EQ(m.rings, 1u * (1 * 2 * 2048 * 2 * 4 + 2048 * 4));  // window 0 -> ring 2048; K and V per layer + positions
+        // block rows B = 3: ids, pos (2); x, xin, h, o, nrm, delta, raw (7 E = 28); q, att (2 qw = 8); kb, vb (2 kvw = 4);
+        // g, u (2 F = 12); rms (1); proj, z (2 C = 4); packed (3 R = 3); msg (R = 1) -> 63 floats a row = 756 B; anchor code
+        // C = 8 B. Tail, n K = 2 x 2 = 4: logits 2 x 10 (80 B), ckey / cval / cand / sid (64), ecb (32), gv (32), mgv (16),
+        // dref / refn / hrows (192), table (32), out 3 (12) = 460 B. Ingest rows min(8, 2048) = 8: 8 x (E 4 + 2 kvw 4 + 1) x 4 = 288.
+        CHECK_EQ(m.scratch, 756u + 8 + 460 + 8 * (4 + 2 * 2 + 1) * 4);
+        CHECK_EQ(m.snapshots, 300u);
+        CHECK_EQ(m.total(), m.weights + m.capture + m.rings + m.scratch + m.snapshots);
+        // the real DSpine-b16 on the 27B: rings 5 layers x K, V x 8192 rows x 8 x 128 f32 + positions = 335,577,088 B a slot
+        d::MemInput r;
+        r.n_layer = 5, r.n_embd = 5120, r.n_head = 32, r.n_head_kv = 8, r.head_dim = 128, r.n_ff = 17408;
+        r.block = 16, r.window = 8192, r.code_size = 1024, r.rank = 512, r.head_topk = 16;
+        r.n_target_layers = 5, r.target_embd = 5120, r.vocab = 248320, r.capture_rows = 2048, r.slots = 2;
+        CHECK_EQ(d::memory(r).rings, 2ull * 335577088ull);
+    }
 }
 
 }  // namespace

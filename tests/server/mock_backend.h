@@ -73,6 +73,9 @@ struct MockConfig {
     // before pos counts in dflHoles() (the engine called the slot ready with rows the ring no longer has)
     std::uint32_t dfl_ring = 0;
     std::uint32_t dfl_need_ctx = 0;
+    // v0252-dspine-p3: a DSpine-like drafter (block-causal): a draft block of width w (> 0) runs only w + 1 rows and returns
+    // at most w drafts, the first rows of the full block (Model::dspineDraft); false = DFlash2 (width ignored, whole block)
+    bool dfl_causal = false;
     // FR-SRV P2-5: false = the DeltaNet verify keeps snapshot sets instead of replaying kept rows
     // (gfx1151 / Radeon 8060S, WHIRL_GDN_REPLAY=0): the state after a verify holds every row, and
     // restoreSeqSnapshot(s, j) rolls it back to snapshot set j. Sets are allocated lazily by a verify
@@ -221,7 +224,7 @@ public:
     std::uint32_t captureN() const override;
     void dflashIngest(std::uint32_t s, std::uint32_t row0, std::uint32_t n, std::uint32_t pos0) override;
     std::vector<std::uint32_t> dflashDraft(std::uint32_t s, std::uint32_t anchor, std::uint32_t pos, float p_min,
-                                           std::uint32_t n_min) override;
+                                           std::uint32_t n_min, std::uint32_t width) override;
     void dflashTrim(std::uint32_t s, std::uint32_t keep) override;
     std::uint32_t dflashRing() const override { return mc_.dfl_ring; }
     std::uint64_t dflHoles() const { return dfl_holes_; }
@@ -230,6 +233,11 @@ public:
     std::uint64_t dflBad() const { return dfl_bad_; }
     std::uint64_t dflStale() const { return dfl_stale_; }
     std::uint64_t dflBlocks() const { return dfl_blocks_; }
+    // v0252-dspine-p3: the width argument of the draft blocks: blocks with width 0 (the engine gave no limit), with a width
+    // above dflashMaxDrafts(), and the largest width seen
+    std::uint64_t dflWidthZero() const { return dfl_width_zero_; }
+    std::uint64_t dflWidthOver() const { return dfl_width_over_; }
+    std::uint32_t dflWidthMax() const { return dfl_width_max_; }
 
     // Reference: greedy continuation of `prompt` computed from scratch
     // (independent of the engine), stopping at <|im_end|> / <|endoftext|>
@@ -383,6 +391,8 @@ private:
     std::vector<CapRow> cap_;
     std::vector<std::map<std::uint32_t, State>> dfl_ctx_;
     std::uint64_t dfl_bad_ = 0, dfl_stale_ = 0, dfl_blocks_ = 0, dfl_holes_ = 0;
+    std::uint64_t dfl_width_zero_ = 0, dfl_width_over_ = 0;
+    std::uint32_t dfl_width_max_ = 0;
 
     server::DevPtr rr_stats_ = 0;  // v0252-f1: the pending one-pass request (one-shot)
     std::uint32_t rr_mask_ = 0, rr_stride_ = 0;

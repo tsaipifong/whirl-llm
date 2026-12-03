@@ -1051,8 +1051,14 @@ void MockModel::dflashTrim(std::uint32_t s, std::uint32_t keep) {
     m.erase(m.lower_bound(keep), m.end());
 }
 
-std::vector<std::uint32_t> MockModel::dflashDraft(std::uint32_t s, std::uint32_t anchor, std::uint32_t pos, float, std::uint32_t) {
+std::vector<std::uint32_t> MockModel::dflashDraft(std::uint32_t s, std::uint32_t anchor, std::uint32_t pos, float, std::uint32_t,
+                                                   std::uint32_t width) {
     dfl_blocks_ += 1;
+    if (width == 0) dfl_width_zero_ += 1;
+    if (width > dflashMaxDrafts()) dfl_width_over_ += 1;
+    dfl_width_max_ = std::max(dfl_width_max_, width);
+    // rows of this block: the whole block (DFlash2), or width + 1 for the block-causal (DSpine-like) drafter
+    const std::uint32_t n_rows = mc_.dfl_causal && width > 0 ? std::min(width + 1, mc_.dfl_block) : mc_.dfl_block;
     std::vector<std::uint32_t> out;
     const auto& m = dfl_ctx_[s];
     if (mc_.dfl_need_ctx > 0)
@@ -1064,7 +1070,7 @@ std::vector<std::uint32_t> MockModel::dflashDraft(std::uint32_t s, std::uint32_t
     auto it = pos > 0 ? m.find(pos - 1) : m.end();
     if (it == m.end()) {
         // no context row before the anchor: guesses
-        for (std::uint32_t r = 0; r + 1 < mc_.dfl_block; ++r) out.push_back(text_ids_[mix(anchor, pos, r) % text_ids_.size()]);
+        for (std::uint32_t r = 0; r + 1 < n_rows; ++r) out.push_back(text_ids_[mix(anchor, pos, r) % text_ids_.size()]);
         return out;
     }
     // every context row must be this sequence's own (its KV rows hold the same state)
@@ -1086,7 +1092,7 @@ std::vector<std::uint32_t> MockModel::dflashDraft(std::uint32_t s, std::uint32_t
     ch.h = stepH(ch.h, anchor, pos);
     ch.kv = mix(ch.kv, kvRow(anchor, pos, ch.h), pos);
     std::uint32_t p = pos;
-    for (std::uint32_t r = 0; r + 1 < mc_.dfl_block; ++r) {
+    for (std::uint32_t r = 0; r + 1 < n_rows; ++r) {
         const std::uint32_t truth = nextToken(ch.h, ch.kv);
         const double u = static_cast<double>(mix(ch.h, 0xDF, p) >> 11) * (1.0 / 9007199254740992.0);
         std::uint32_t d = u < mc_.dfl_miss ? text_ids_[mix(ch.h, 0xD2, p) % text_ids_.size()] : truth;

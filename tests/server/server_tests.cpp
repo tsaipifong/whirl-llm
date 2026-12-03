@@ -2565,6 +2565,40 @@ ServerSetup dflashSetup(bool ngram) {
     return su;
 }
 
+// v0252-dspine-p3 (PLAN V1-151 U13, dspine_greedy): a DSpine-like drafter (block 16, block-causal: a block of width w runs
+// w + 1 rows) on the --draft dflash / dspine engine path. Correctness check of speculative verification, not a mode-quality
+// bar: with greedy verification the output equals the plain decode (the mock's greedy reference) whatever the drafts are,
+// right or wrong. Also: the engine always passes the drafter a width (never 0 = "whole block", never above
+// dflashMaxDrafts()), so a DSpine drafter never runs rows nobody verifies.
+void testDSpineGreedy() {
+    for (double miss : {0.0, 0.3}) {
+        ServerSetup su = dflashSetup(false);
+        su.mc.dfl_block = 16;
+        su.mc.dfl_causal = true;
+        su.mc.dfl_miss = miss;
+        TestServer srv(su);
+        for (std::uint32_t n : {5u, 300u, 1500u}) {
+            const auto p = makePrompt(n, 70 + n);
+            const auto ref = srv.model().greedyReference(p, 120, true);
+            auto r = srv.post("/v1/completions", completionBody(p, 120, n == 300));
+            CHECK_EQ(r.status, 200);
+            CHECK_EQ(n == 300 ? streamText(r, false) : completionText(r), decode(ref));
+        }
+        const Engine::Stats st = srv.engine().stats();
+        CHECK(st.dfl_cycles > 0);
+        CHECK(st.dfl_drafted > 0);
+        if (miss == 0.0) CHECK(st.dfl_accepted * 10 >= st.dfl_drafted * 9);
+        if (miss > 0) CHECK(st.dfl_accepted > 0 && st.dfl_accepted < st.dfl_drafted);
+        CHECK(srv.model().dflBlocks() > 0);
+        CHECK_EQ(srv.model().dflWidthZero(), 0u);
+        CHECK_EQ(srv.model().dflWidthOver(), 0u);
+        CHECK(srv.model().dflWidthMax() >= 1 && srv.model().dflWidthMax() <= 15);
+        CHECK_EQ(srv.model().poison(), 0u);
+        CHECK_EQ(srv.model().dflBad(), 0u);
+        CHECK_EQ(srv.model().dflStale(), 0u);
+    }
+}
+
 // DFlash2 drafts: outputs == the greedy reference, the drafter context only ever holds the
 // sequence's own rows, drafts are used and mostly accepted
 void testDFlashGreedy() {
@@ -6909,6 +6943,35 @@ void testFrDFlashNoReplay() {
     }
 }
 
+// v0252-dspine-p3 (PLAN V1-151 U10): the VRAM fit check counts a DSpine drafter by its own config (dspineFitBytes ->
+// dspine::memory): Qwen3.8-27B-DSpine-b16 Q8_0 (2.4 GB weights), 2048 capture rows, 2 slots of an 8192-row ring
+void testDSpineFit() {
+    constexpr std::uint64_t MiB = 1ull << 20;
+    qwen35::DSpineConfig sc;
+    sc.n_layer = 5, sc.n_embd = 5120, sc.n_head = 32, sc.n_head_kv = 8, sc.head_dim = 128, sc.n_ff = 17408;
+    sc.block = 16, sc.window = 8192, sc.code_size = 1024, sc.rank = 512, sc.head_topk = 16;
+    sc.target_layers = {2, 17, 32, 47, 62};
+    qwen35::Config t;
+    t.n_embd = 5120;
+    t.n_vocab = 248320;
+    const std::uint64_t w = 2400 * MiB;
+    const whirl::dflash::Mem m = dspineFitBytes(sc, w, t, 2048, 2, 15, 150 * MiB);
+    CHECK_EQ(m.weights, w);
+    CHECK_EQ(m.capture, 200 * MiB);                          // 5 target layers x 2048 rows x 5120 x f32
+    CHECK_EQ(m.rings, 2 * (320 * MiB + 8192 * 4));           // per slot: 5 layers x K,V x 8192 rows x 8 x 128 x f32 + positions
+    // dspineSetup: block rows 5,443,776 B (16 rows x 84,995 f32 + the anchor code) + tail 32,121,664 B (15 x 248,320 logits,
+    // 240 refinement rows) + 2048 ingest rows x (5120 + 2 x 1024 + 1) x 4 = 58,728,448 B
+    CHECK_EQ(m.scratch, 96293888u);
+    CHECK_EQ(m.snapshots, 15 * 150 * MiB);
+    // every field of the config reaches the formula: a rank / code-size swap or a missing target layer changes the bytes
+    qwen35::DSpineConfig s2 = sc;
+    std::swap(s2.code_size, s2.rank);
+    CHECK(dspineFitBytes(s2, w, t, 2048, 2, 15, 150 * MiB).scratch != m.scratch);
+    s2 = sc;
+    s2.target_layers.pop_back();
+    CHECK(dspineFitBytes(s2, w, t, 2048, 2, 15, 150 * MiB).capture != m.capture);
+}
+
 // FR-DFL P3-1: the VRAM fit check counts the DFlash2 drafter (official 27B drafter: weights ~1.9 GiB,
 // capture 200 MiB, 80 MiB of context ring per slot, ~65 MiB scratch, snapshot sets without replay)
 void testDFlashFit() {
@@ -7514,7 +7577,7 @@ void testServerArgsTable() {
     CHECK_EQ(err({"m", "--kv-ssd-delay", "q"}), std::string("invalid --kv-ssd-delay q"));
     CHECK_EQ(err({"m", "--vis-idle-s", "q"}), std::string("invalid --vis-idle-s q"));
     CHECK_EQ(err({"m", "--vis-cache-mb", "q"}), std::string("invalid --vis-cache-mb q"));
-    CHECK_EQ(err({"m", "--draft", "x"}), std::string("invalid --draft x (mtp or dflash)"));
+    CHECK_EQ(err({"m", "--draft", "x"}), std::string("invalid --draft x (mtp, dflash or dspine)"));
     CHECK_EQ(err({"m", "--kv-ssd-dir", ""}),
              std::string("--kv-ssd-dir is empty (give a folder; to turn the SSD tier off use --kv-ssd-gb 0 or --kv-ssd-mode off)"));
     CHECK_EQ(err({"m", "--kv-ssd-mode", "never"}), std::string("invalid --kv-ssd-mode never (expected always, shutdown or off)"));
@@ -7594,8 +7657,10 @@ void testServerHelpBody() {
     // v0252-ornkv2 (2026-11-12): "MoE f16 KV" -> "MoE f16 KV (8060S: q8h)" in the mode help (+13 bytes; int8 KV for MoE
     // models in balance on the Radeon 8060S). Was 6669 / 0xf3f8420410023c7a; the new values are computed from the literal
     // (scratch\v0252_ornkv2\helppin.py, which gives the old pair on the old text).
-    CHECK_EQ(body.size(), std::size_t{6682});
-    CHECK_EQ(fnv1a(body), 0x8ab608283875d8ddull);
+    // v0252-dspine-p3 (2026-12-03): + the --draft dspine lines and "DFlash2 / DSpine drafter GGUF for --draft dflash / dspine"
+    // (+216 bytes). Was 6682 / 0x8ab608283875d8dd; new pair from scratch\v0252_dspine\p3\helppin_p3.py (old pair on the old text).
+    CHECK_EQ(body.size(), std::size_t{6898});
+    CHECK_EQ(fnv1a(body), 0x4f881af561c4bb8dull);
     CHECK(body.find("decode activations; MoE f16 KV (8060S: q8h); --precise: f16/f32 activations,\n") != std::string_view::npos);
     CHECK(body.starts_with("Loads a qwen35 / qwen35moe GGUF model on the GPU"));
     CHECK(body.ends_with("  -V, --version            show the version\n"));
@@ -9901,6 +9966,7 @@ int main(int argc, char** argv) {
         {"mtp_step_join_rows", testMtpStepJoinRows},  // v0252-btl
         {"seg_join_min", testSegJoinMin},  // v0252-precfix
         {"dflash_greedy", testDFlashGreedy},
+        {"dspine_greedy", testDSpineGreedy},  // v0252-dspine-p3
         {"dflash_relax_exact", testDFlashRelaxExact},
         {"relax_mtp_runner_up", testRelaxMtpRunnerUp},  // arch025-mutgap2
         {"relax_one_pass", testRelaxOnePass},  // v0252-f1
@@ -9985,6 +10051,7 @@ int main(int argc, char** argv) {
         {"fr_cross_origin", testFrCrossOrigin},
         {"fr_dflash_noreplay", testFrDFlashNoReplay},
         {"dflash_fit", testDFlashFit},
+        {"dspine_fit", testDSpineFit},  // v0252-dspine-p3
         {"fake_arch_fit", testFakeArchFit},  // arch025-M5
         {"startup_order_fit", testStartupOrderFit},      // arch025-C0
         {"startup_order_slots", testStartupOrderSlots},  // arch025-C0

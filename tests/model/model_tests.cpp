@@ -5443,7 +5443,8 @@ void testDSpineTensors() {
     }
 }
 
-// the --draft dflash path: a DSpine GGUF is recognised by arch and refused with what is missing (-> warning + MTP)
+// the --draft dflash path: a DSpine GGUF is recognised by arch; v0252-dspine-p3 (U13 loader cases): a fitting one is accepted,
+// a malformed one is refused with its defect (-> warning + MTP), --draft dspine refuses a DFlash2 file
 void testDSpineRefusal() {
     const auto dense = targetImage("qwen35", 256, 100, 8).build();
     const gguf::File tf = gguf::File::parse(dense);
@@ -5451,19 +5452,25 @@ void testDSpineRefusal() {
     const gguf::File df = gguf::File::parse(img);
     check(q::drafterArch(df) == "dspine", "DSpine refusal: drafterArch");
     const std::string why = q::dflashIncompatible(tf, df);
-    check(why == q::kDSpineForwardMissing, "DSpine refusal: a valid DSpine drafter -> the 'forward missing' reason (" + why + ")");
-    check(why.find("dspine") != std::string::npos && why.find("missing") != std::string::npos && why.find("Model::dspineDraft") != std::string::npos,
-          "DSpine refusal: the reason names the arch and what is missing");
+    check(why.empty(), "DSpine accept: a valid DSpine drafter fits the --draft dflash path (" + why + ")");
     const auto ch = whirl::dflash::choose(whirl::dflash::Source::dflash, std::string("dspine.gguf"), why, true);
-    check(ch.source == whirl::dflash::Source::mtp && ch.warning.find("dspine.gguf") != std::string::npos &&
-              ch.warning.find("no DSpine forward") != std::string::npos && ch.warning.find("using MTP drafts") != std::string::npos,
-          "DSpine refusal: the fall-back is MTP with a warning line that says why (" + ch.warning + ")");
+    check(ch.source == whirl::dflash::Source::dflash && ch.warning.empty(), "DSpine accept: the drafter is used, no warning (" + ch.warning + ")");
+    // --draft dspine: the DSpine file passes the arch rule, a DFlash2 file does not (warning + MTP)
+    check(whirl::dflash::archMismatch("dspine", q::drafterArch(df)).empty(), "DSpine accept: --draft dspine takes the DSpine file");
+    {
+        const auto dimg = dflashImage(256, 100).build();
+        const gguf::File dff = gguf::File::parse(dimg);
+        const std::string wd = whirl::dflash::archMismatch("dspine", q::drafterArch(dff));
+        const auto cd = whirl::dflash::choose(whirl::dflash::Source::dflash, std::string("dflash2.gguf"), wd, true);
+        check(!wd.empty() && cd.source == whirl::dflash::Source::mtp && cd.warning.find("--draft dspine") != std::string::npos,
+              "DSpine refusal: --draft dspine with a DFlash2 file falls back to MTP with the reason (" + cd.warning + ")");
+    }
     // a malformed DSpine file: the specific defect is the reason (not the generic 'forward missing')
     DSpineSpec bad;
     bad.edits = {{"spine.gate_p.weight", {}, 0, true}};
     const auto bimg = dspineImage(bad);
     const std::string wb = q::dflashIncompatible(tf, gguf::File::parse(bimg));
-    check(wb.find("spine.gate_p.weight") != std::string::npos && wb != q::kDSpineForwardMissing,
+    check(wb.find("spine.gate_p.weight") != std::string::npos,
           "DSpine refusal: a malformed DSpine drafter names its defect (" + wb + ")");
     DSpineSpec v2;
     v2.keys["terminal_disabled_version"] = 2;
@@ -5585,24 +5592,51 @@ void testDSpineWeightLoader() {
     std::filesystem::remove(p, ec);
 }
 
-// Model::loadDrafter dispatch (U3): a DSpine GGUF is validated and refused before anything is allocated; the reason
-// is kDSpineForwardMissing or the file's defect. Model::loadDrafter needs a loaded target, so its first lines are
-// checked here through the same calls in the same order (the source pin below keeps them in loadDrafter).
+// Model::loadDrafter dispatch (U3; v0252-dspine-p3 U10): a DSpine GGUF goes to loadDSpine (validated in full there, then
+// bound) before the DFlash2 path. Model::loadDrafter needs a loaded target, so the order is pinned in the source.
 void testDSpineLoadDrafterDispatch() {
     const std::filesystem::path src = std::filesystem::path(WHIRL_SOURCE_DIR) / "src" / "model" / "loader.cpp";
     std::ifstream in(src);
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const std::size_t at = text.find("u64 Model::loadDrafter(");
     const std::size_t dsp = text.find("if (drafterArch(f) == \"dspine\") {", at);
-    const std::size_t val = text.find("DSpineConfig::fromGguf(f).validate(cfg, f);", at);
-    const std::size_t thr = text.find("throw ModelError(\"DraftModelMismatch\", kDSpineForwardMissing);", at);
+    const std::size_t bind = text.find("return loadDSpine(f, stats);", at);
     const std::size_t dfl = text.find("DFlashConfig dc = DFlashConfig::fromGguf(f);", at);
-    check(at != std::string::npos && dsp < val && val < thr && thr < dfl && dfl != std::string::npos,
-          "DSpine loadDrafter: arch dispatch -> validate -> refuse, before the DFlash2 path (" + src.string() + ")");
+    check(at != std::string::npos && dsp < bind && bind < dfl && dfl != std::string::npos,
+          "DSpine loadDrafter: arch dispatch -> loadDSpine, before the DFlash2 path (" + src.string() + ")");
+    // loadDSpine validates the whole file before binding anything
+    const std::size_t ld = text.find("u64 Model::loadDSpine(");
+    const std::size_t val = text.find("dc.validate(cfg, f);", ld);
+    const std::size_t wl = text.find("ld.dspine(dc)", ld);
+    check(ld != std::string::npos && val < wl && wl != std::string::npos, "DSpine loadDSpine: validate before the weight binding");
+}
+
+// v0252-dspine-p3 (U10): every Model::dflash* entry point hands a DSpine drafter to its dspine* counterpart as its first
+// statement (src/model/dflash.cpp), so the engine / CLI loops written for DFlash2 drive DSpine without a branch of their own;
+// the DFlash2 body after it is unchanged. The forward needs a GPU, so the dispatch is pinned in the source.
+void testDSpineDflashDispatch() {
+    const std::filesystem::path src = std::filesystem::path(WHIRL_SOURCE_DIR) / "src" / "model" / "dflash.cpp";
+    std::ifstream in(src);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::pair<const char*, const char*> entry[] = {
+        {"std::string Model::dflashMissingKernel() const {", "    if (dspine) return dspineMissingKernel();"},
+        {"void Model::dflashSetup(u32 slots, u32 ingest_rows, bool debug) {", "    if (dspine) return dspineSetup(slots, ingest_rows, debug);"},
+        {"u64 Model::dflashSlotBytes() const {", "    if (dspine) return dspineSlotBytes();"},
+        {"void Model::dflashIngest(u32 slot, DevPtr feats, u32 stride, u32 row0, u32 n, u32 pos0) {",
+         "    if (dspine) return dspineIngest(slot, feats, stride, row0, n, pos0);"},
+        {"void Model::dflashTrim(u32 slot, u32 keep) {", "    if (dspine) return dspineTrim(slot, keep);"},
+        {"std::vector<u32> Model::dflashDraft(u32 slot, u32 anchor, u32 pos, float p_min, u32 n_min, u32 width) {",
+         "    if (dspine) return dspineDraft(slot, anchor, pos, width, p_min, n_min);"},
+    };
+    for (const auto& [sig, first] : entry) {
+        const std::size_t at = text.find(sig);
+        const bool ok = at != std::string::npos && text.compare(at + std::strlen(sig) + 1, std::strlen(first), first) == 0;
+        check(ok, std::string("DSpine dispatch: the first statement of ") + sig + " is '" + first + "' (" + src.string() + ")");
+    }
 }
 
 // CPU-only check of a real converted drafter (model_tests --dspine-check DRAFTER.gguf TARGET.gguf): header validation
-// against the target, the 'forward missing' refusal, and the full WeightLoader::dspine binding into host memory.
+// against the target, the --draft dflash acceptance (v0252-dspine-p3), and the full WeightLoader::dspine binding into host memory.
 int dspineCheckMain(const char* draft_path, const char* target_path) {
     try {
         const gguf::File tf = gguf::File::open(target_path);
@@ -5617,8 +5651,8 @@ int dspineCheckMain(const char* draft_path, const char* target_path) {
         for (std::uint32_t l : dc.target_layers) std::printf(" %u", l);
         std::printf("; tensors %zu\n", df.tensors().size());
         const std::string why = q::dflashIncompatible(tf, df);
-        std::printf("dspine-check: --draft dflash reason: %s\n", why.c_str());
-        if (why != q::kDSpineForwardMissing) return 1;
+        std::printf("dspine-check: --draft dflash reason: %s\n", why.empty() ? "(fits)" : why.c_str());
+        if (!why.empty()) return 1;
         const auto r = runDSpineLoader(df, t, dc);
         if (!r->err.empty()) {
             std::printf("dspine-check: WeightLoader::dspine FAILED: %s\n", r->err.c_str());
@@ -5689,6 +5723,7 @@ int main(int argc, char** argv) {
     testDSpineRefusal();              // v0252-dspine-p1 U3 (dflashIncompatible dispatch)
     testDSpineWeightLoader();         // v0252-dspine-p1 U3
     testDSpineLoadDrafterDispatch();  // v0252-dspine-p1 U3
+    testDSpineDflashDispatch();       // v0252-dspine-p3 U10
     testCycleCost();
     testSlotAccept();
     testNgramPolicy();

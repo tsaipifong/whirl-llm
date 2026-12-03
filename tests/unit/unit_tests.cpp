@@ -94,6 +94,7 @@ const OrderRow kOrder[] = {
     {"hip.runtime", "testLogNamesUnique"},
     {"platform.paths", "testPlatformPaths"},
     {"cli", "testDFlashDumpDir"},
+    {"cli", "testDSpineCheckRules"},  // v0252-dspine-p3
 #if defined(_WIN32)
     {"platform.paths", "testLocalAppDataChild"},
 #endif
