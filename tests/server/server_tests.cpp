@@ -2654,6 +2654,49 @@ void testDSpineWidthAuto() {
         CHECK(steep >= 1 && steep < mid);
         if (g_verbose) std::printf("  dspine_width_auto: picks mid %u flat %u steep %u\n", mid, flat, steep);
     }
+    // v0252-dspine-p8: spec::dflashWidth = the auto width. A full acceptance is censored (the run may go on past the
+    // width), so it widens instead of trusting pickDrafts' never-observed positions: first DFlash cycle of a request ->
+    // min(max, 8); a cycle that accepted all of its w >= 4 offered drafts -> min(max, 2 w); otherwise pickDrafts unchanged
+    // (scratch/v0252_dspine/p8/sim_rule2.txt: rule g2s8m4).
+    {
+        qwen35::DraftAccept acc;
+        for (auto& a : acc.alpha) a = 0.8f;
+        const qwen35::DraftAccept* accs[1] = {&acc};
+        qwen35::DraftTiming tm;
+        for (std::uint32_t w = 1; w <= 15; ++w) tm.update(w, 63.0f + 6.3f * static_cast<float>(w + 1));
+        const std::uint32_t base = qwen35::pickDrafts(accs, tm, 15, 5, 6);
+        CHECK(base >= 2 && base <= 10);
+        // first cycle: 8, capped by the slot's room; no timing needed
+        qwen35::DraftTiming empty;
+        CHECK_EQ(qwen35::dflashWidth(accs, empty, 15, 0, 0, 0, 0), 8u);
+        CHECK_EQ(qwen35::dflashWidth(accs, empty, 5, 0, 0, 0, 0), 5u);
+        CHECK_EQ(qwen35::dflashWidth(accs, empty, 1, 0, 0, 0, 0), 1u);
+        // full acceptance of >= 4 drafts: double, up to max
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 4, 4, 4), 8u);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 6, 6, 6), 12u);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 8, 8, 8), 15u);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 15, 15, 15), 15u);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 10, 5, 8, 8, 8), 10u);
+        // short full acceptance (< 4), a miss, or no DFlash drafts last cycle: pickDrafts as is
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 6, 3, 3), base);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 6, 12, 11), base);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 6, 0, 0), base);
+        CHECK_EQ(qwen35::dflashWidth(accs, tm, 15, 5, 6, 8, 0), base);
+        // every draft accepted from the first cycle: 8 -> 15 and it stays at 15
+        qwen35::DraftAccept all;
+        const qwen35::DraftAccept* accs_all[1] = {&all};
+        std::uint32_t w = 0, prev = 0, last = 0, last_acc = 0;
+        std::vector<std::uint32_t> seq;
+        for (std::uint32_t c = 0; c < 12; ++c) {
+            w = qwen35::dflashWidth(accs_all, tm, 15, c, prev, last, last_acc);
+            seq.push_back(w);
+            all.update(w, w);
+            prev = last = last_acc = w;
+        }
+        CHECK_EQ(seq[0], 8u);
+        CHECK_EQ(seq[1], 15u);
+        for (std::size_t i = 1; i < seq.size(); ++i) CHECK_EQ(seq[i], 15u);
+    }
     for (double miss : {0.0, 0.3}) {
         ServerSetup su = dflashSetup(false);
         su.mc.dfl_block = 16;
@@ -2674,6 +2717,8 @@ void testDSpineWidthAuto() {
         CHECK_EQ(srv.model().dflWidthZero(), 0u);
         CHECK_EQ(srv.model().dflWidthOver(), 0u);
         CHECK(srv.model().dflWidthMax() >= 1 && srv.model().dflWidthMax() <= 15);
+        // v0252-dspine-p8: without wrong drafts every draft is accepted, so the width reaches the whole block
+        if (miss == 0.0) CHECK_EQ(srv.model().dflWidthMax(), 15u);
         CHECK_EQ(srv.model().poison(), 0u);
         CHECK_EQ(srv.model().dflBad(), 0u);
         CHECK_EQ(srv.model().dflStale(), 0u);
