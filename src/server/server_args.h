@@ -31,6 +31,7 @@ struct Options {
     std::optional<std::uint32_t> ctx_per_slot;
     std::optional<std::uint32_t> mtp_drafts;
     std::string draft = "mtp";
+    bool draft_given = false;  // --draft on the command line (v0252-dspine-p4: then WHIRL_DRAFT is not read)
     std::string draft_model;  // --draft-model FILE (wins over WHIRL_DRAFT_MODEL)
     std::optional<std::uint32_t> decode_min_tps;
     std::optional<std::string> log_file;
@@ -81,6 +82,12 @@ ResolvedConfig resolveServerConfig(Options opt, std::optional<std::string> mode_
 // WHIRL_KV_SSD_DIR (nullopt = unset). Throws ArgError; serveMain runs it after resolveServerConfig, before the model
 // file check (arch025-gaptests G18: moved out of serveMain unchanged so server-tests can pin it).
 void checkKvSsdDirEnv(const Options& opt, const std::optional<std::string>& kv_ssd_dir_env);
+
+// v0252-dspine-p4: WHIRL_DRAFT = --draft (mtp | dflash | dspine), so an A/B screen can pick the drafter by environment on
+// one exe (llama.cpp --spec-type / LLAMA_ARG_SPEC_TYPE). draft_env is the value of WHIRL_DRAFT (nullopt or "" = unset);
+// --draft wins (the variable is then not read); a bad value throws ArgError with the flag's text. serveMain runs it after
+// resolveServerConfig, before the drafter check.
+void applyDraftEnv(Options& opt, const std::optional<std::string>& draft_env);
 
 // The model name of /v1/models, /props and the startup lines (arch025-lane1 leg 8: was serveMain's, 5728296
 // server_main.cpp:953-958): --alias as given, else the GGUF file name without a final ".gguf" (any case).

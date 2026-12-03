@@ -1946,6 +1946,8 @@ int serveMain(int argc, char** argv, const char* program) {
     // no --kv-ssd-dir was given, as before.
     try {
         if (!opt.kv_ssd_dir) checkKvSsdDirEnv(opt, settings::envGet("KV_SSD_DIR"));
+        // v0252-dspine-p4: WHIRL_DRAFT = --draft when the flag is not given (server_args.cpp applyDraftEnv)
+        if (!opt.draft_given) applyDraftEnv(opt, settings::envGet("DRAFT"));
     } catch (const ArgError& ex) {
         die(ex.what());
     }

@@ -63,7 +63,6 @@ DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt
                         std::span<const u32> prompt_ids) {
     DecodeResult res;
     const u64 E = model.cfg.n_embd;
-    constexpr u32 MD = q::max_drafts;
     Streamer st{tok, opt.stream};
     std::vector<u32>& generated = res.tokens;
     u32 next = first;
@@ -84,7 +83,7 @@ DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt
     model.draft_n_min = n_min;
     model.ensureSnapshots(n_draft);
     u32 drafted = 0;
-    std::array<u32, MD> pos_tries{}, pos_hits{};
+    whirl::spec::rules::DraftPositions pos;  // v0252-dspine-p4: sized for every drafter's width
     float acc_ema = static_cast<float>(n_draft);
     q::DraftAccept acc_model;
     u32 prev_nd = 0;
@@ -250,8 +249,7 @@ DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt
             ng_accepted += acc;
             ngp.timing.update(nd_host, cyc_ms);
         } else {
-            for (u32 kk = 0; kk < std::min(acc + 1, nd); ++kk) pos_tries[kk] += 1;
-            for (u32 kk = 0; kk < acc; ++kk) pos_hits[kk] += 1;
+            pos.record(nd, acc);
             acc_ema = spec::rules::accEma(acc_ema, acc);
             acc_model.update(nd, acc);
             timing.update(nd_host, cyc_ms);
@@ -285,8 +283,7 @@ DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt
     res.accepted = accepted;
     res.drafted = drafted;
     res.verify_tokens = verify_tokens;
-    res.pos_tries = pos_tries;
-    res.pos_hits = pos_hits;
+    res.pos = pos;
     res.ng_cycles = ng_cycles;
     res.ng_drafted = ng_drafted;
     res.ng_accepted = ng_accepted;
@@ -329,7 +326,7 @@ DecodeResult dflashDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prom
     q::DraftAccept dacc;
     q::DraftTiming timing;  // DFlash2 cycle times (drafting included) by draft count
     float nd_ema = static_cast<float>(d_max);
-    std::array<u32, q::max_drafts> pos_tries{}, pos_hits{};
+    whirl::spec::rules::DraftPositions pos;  // v0252-dspine-p4: sized for every drafter's width
     q::NgramPolicy ngp;
     ngp.verify_slope = opt.ngram_slope;
     ngp.reset();
@@ -395,8 +392,7 @@ DecodeResult dflashDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prom
             ng_accepted += acc;
             ngp.timing.update(nd, static_cast<float>(c2 - c0));
         } else {
-            for (u32 kk = 0; kk < std::min(acc + 1, nd); ++kk) pos_tries[kk] += 1;
-            for (u32 kk = 0; kk < acc; ++kk) pos_hits[kk] += 1;
+            pos.record(nd, acc);
             if (nd > 0) dacc.update(nd, acc);
             timing.update(nd, static_cast<float>(c2 - c0));
         }
@@ -420,8 +416,7 @@ DecodeResult dflashDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prom
     res.accepted = accepted;
     res.drafted = drafted;
     res.verify_tokens = verify_tokens;
-    res.pos_tries = pos_tries;
-    res.pos_hits = pos_hits;
+    res.pos = pos;
     res.ng_cycles = ng_cycles;
     res.ng_drafted = ng_drafted;
     res.ng_accepted = ng_accepted;
@@ -496,12 +491,7 @@ void printSpecSummary(const DecodeResult& r, std::size_t n_prompt, double prefil
             kind, r.n_draft, r.n_min, r.p_min, !mtp ? "" : opt.mtp_auto ? " auto" : opt.mtp_adapt > 0 ? " adaptive" : "", n_gen, r.decode_ms, n_gen * 1000.0 / r.decode_ms,
             r.cycles, r.accepted, r.drafted, r.cycles > 0 ? static_cast<double>(n_gen) / r.cycles : 0.0));
     if (r.cycles > 0) {
-        std::string line = "  acceptance by draft position (accepted/reached):";
-        for (u32 kk = 0; kk < r.n_draft; ++kk) {
-            if (r.pos_tries[kk] == 0) break;
-            line += fmt(" %u:%.0f%%(%u)", kk + 1, 100.0 * r.pos_hits[kk] / r.pos_tries[kk], r.pos_tries[kk]);
-        }
-        out(line + "\n");
+        out("  acceptance by draft position (accepted/reached):" + whirl::spec::rules::draftPositionsText(r.pos, r.n_draft) + "\n");
         if (opt.ngram)
             out(fmt("  n-gram drafts: %u of %u cycles, drafts %u/%u accepted; n-gram acceptance model (<8 / 8-23 / >=24 matched): %.2f %.2f %.2f\n",
                     r.ng_cycles, r.cycles, r.ng_accepted, r.ng_drafted, r.ng_alpha[0], r.ng_alpha[1], r.ng_alpha[2]));

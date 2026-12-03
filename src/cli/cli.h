@@ -28,6 +28,7 @@
 #include "whirl/uma_mem.h"
 #include "whirl/vram_limit.h"
 #include "config/run_settings.h"  // the run settings the CLI shares with the server (arch025-N15)
+#include "spec/spec_rules.h"     // DraftPositions (v0252-dspine-p4)
 
 #if WHIRL_HAVE_SERVER
 #include "server/server_main.h"
@@ -190,7 +191,7 @@ struct DecodeResult {
     u32 steps = 0;  // plain: decode steps timed (n_gen - 1)
     u32 cycles = 0, accepted = 0, drafted = 0;
     std::size_t verify_tokens = 0;
-    std::array<u32, q::max_drafts> pos_tries{}, pos_hits{};
+    whirl::spec::rules::DraftPositions pos;  // acceptance by draft position (v0252-dspine-p4: every drafter's width)
     u32 ng_cycles = 0, ng_drafted = 0, ng_accepted = 0;
     std::array<float, 3> ng_alpha{};
     double t_draft = 0, t_verify = 0;

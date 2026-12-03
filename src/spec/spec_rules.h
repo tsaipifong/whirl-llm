@@ -63,6 +63,32 @@ inline std::uint32_t soloDraftCap(std::uint32_t drafts, bool fused) {
     return server::slotDraftCap(qwen35::max_drafts, drafts, fused, false, 1, qwen35::max_small_batch);
 }
 
+// v0252-dspine-p4: per-position draft acceptance of the CLI summary ("acceptance by draft position (accepted/reached)").
+// Sized for every drafter's widest cycle: MTP max_drafts, DFlash2 / DSpine block - 1 <= max_ng_drafts (the CLI loop's
+// max_d); the old std::array<u32, max_drafts> took DSpine's positions 11..15 past its end. A wider cycle is clamped (never
+// written outside), as llama.cpp's n_acc_tokens_per_pos never indexes past its size (common/speculative.cpp:2980).
+struct DraftPositions {
+    static constexpr std::uint32_t n = std::max(qwen35::max_drafts, qwen35::max_ng_drafts);
+    std::array<std::uint32_t, n> tries{}, hits{};
+    // one cycle of nd drafts with acc kept: positions 1 .. min(acc + 1, nd) were reached, 1 .. acc hit
+    void record(std::uint32_t nd, std::uint32_t acc) {
+        const std::uint32_t w = std::min(nd, n);
+        const std::uint32_t reached = std::min(acc + 1, w);
+        for (std::uint32_t k = 0; k < reached; ++k) tries[k] += 1;
+        for (std::uint32_t k = 0; k < std::min(acc, reached); ++k) hits[k] += 1;
+    }
+};
+
+// " 1:86%(49) 2:95%(42) ..." for positions 1 .. width, ending at the first position no cycle reached
+inline std::string draftPositionsText(const DraftPositions& p, std::uint32_t width) {
+    std::string s;
+    for (std::uint32_t k = 0; k < std::min(width, DraftPositions::n); ++k) {
+        if (p.tries[k] == 0) break;
+        s += std::format(" {}:{:.0f}%({})", k + 1, 100.0 * p.hits[k] / p.tries[k], p.tries[k]);
+    }
+    return s;
+}
+
 // D2: the MTP draft count an n-gram proposal is scored against: the last automatic pick (0: none yet -> 3), within the
 // cycle's MTP draft cap, at least 1. It is decided BEFORE this cycle's MTP draft count.
 inline std::uint32_t ngramAltDrafts(std::uint32_t prev_nd, std::uint32_t cap) {

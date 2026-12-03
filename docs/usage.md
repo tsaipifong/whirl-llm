@@ -546,6 +546,7 @@ The output always equals plain greedy decoding (with sampling: the same distribu
 | `WHIRL_DRAFT_VOCAB=off\|64k\|48k\|FILE\|N` | MTP draft head over a frequency subset of the vocabulary. Default: the 64k subset embedded in the executable, used for qwen35 models, dense and MoE (MoE since 0.2.5.2), with the 2-bit draft head and a 248,320-token vocabulary (outputs unchanged). `off` = full draft head; `48k` = `draft_vocab\subset_48k.bin` next to the exe; FILE = uint32 little-endian token ids; N = the first N rows |
 | `WHIRL_NGRAM=0` | no n-gram (prompt-lookup) drafts |
 | `WHIRL_DRAFT_MODEL=FILE` | DFlash2 drafter GGUF for `--draft dflash` when `--draft-model` is not given (debug override; `--draft-model` wins) |
+| `WHIRL_DRAFT=mtp\|dflash\|dspine` | whirl-server: the drafter when `--draft` is not given (`--draft` wins; another value is refused at startup). With `WHIRL_DRAFT_MODEL` it equals `--draft dspine --draft-model FILE` *(debug)* |
 | `WHIRL_DFLASH_PMIN=P` | `--draft dflash`: end the DFlash2 draft walk at a token whose probability is below P, 0..1 (default 0: the whole block) *(debug)* |
 | `WHIRL_DFLASH_NMIN=N` | `--draft dflash`: fewer than N drafts in a block = no drafts that cycle (default 0) *(debug)* |
 | `WHIRL_DFLASH_WARM=N` | server, `--draft dflash`: rows a slot's drafter context needs after a restore / reset before it drafts again (default 64) *(debug)* |

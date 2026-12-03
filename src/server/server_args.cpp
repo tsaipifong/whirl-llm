@@ -166,6 +166,7 @@ Options parseServerArgs(const std::vector<std::string>& args, VisModeOk vis_mode
         else if (auto v5c = argValue(args, i, "--draft")) {
             if (*v5c != "mtp" && *v5c != "dflash" && *v5c != "dspine") throw ArgError("invalid --draft " + *v5c + " (mtp, dflash or dspine)");
             opt.draft = *v5c;
+            opt.draft_given = true;
         } else if (auto v5b = argValue(args, i, "--decode-min-tps"))
             opt.decode_min_tps = parseNum<std::uint32_t>(*v5b, "--decode-min-tps");
         else if (auto v6 = argValue(args, i, "--ctx-per-slot")) opt.ctx_per_slot = parseNum<std::uint32_t>(*v6, "--ctx-per-slot");
@@ -228,6 +229,13 @@ ResolvedConfig resolveServerConfig(Options opt, std::optional<std::string> mode_
     }
     if (opt.parallel < 1 || opt.parallel > qwen35::gdn_max_seg) throw ArgError("--parallel must be 1..16");
     return ResolvedConfig{std::move(opt), std::move(nreq)};
+}
+
+void applyDraftEnv(Options& opt, const std::optional<std::string>& draft_env) {
+    if (opt.draft_given || !draft_env || draft_env->empty()) return;
+    if (*draft_env != "mtp" && *draft_env != "dflash" && *draft_env != "dspine")
+        throw ArgError("invalid WHIRL_DRAFT " + *draft_env + " (mtp, dflash or dspine)");
+    opt.draft = *draft_env;
 }
 
 void checkKvSsdDirEnv(const Options& opt, const std::optional<std::string>& kv_ssd_dir_env) {
