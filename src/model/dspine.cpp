@@ -252,7 +252,9 @@ std::vector<u32> Model::dspineDraft(u32 slot, u32 anchor, u32 pos, u32 width, fl
     gp.ptr += static_cast<u64>(R) * gp.row_bytes;
     gp.nrows = 2 * R;
     mm(gp, r.ecb, r.gv, NK);
-    hip::launch(k.dspine_gate_value, D((R + 255) / 256, NK), D(256), 0, stream, r.packed, dspine->gate_bias, r.gv, r.mgv, I(R), I(K), I(P),
+    // dspine_gate_value(packed, gv, bias, m, ...): hip::launch does not type-check the order (DevPtr is uint64_t);
+    // tools/gates/kernel_abi_check.py binds the names (v0252-dspine-p2tail: gv / bias were swapped here)
+    hip::launch(k.dspine_gate_value, D((R + 255) / 256, NK), D(256), 0, stream, r.packed, r.gv, dspine->gate_bias, r.mgv, I(R), I(K), I(P),
                 code_scale);
     mm(dspine->layers[L - 1].write, r.mgv, r.dref, NK);
     hip::launch(k.dspine_refine, D(NK), D(256), 0, stream, r.raw, r.rms, r.dref, dspine->out_norm, r.refn, I(E), I(K), I(P), c.eps);
