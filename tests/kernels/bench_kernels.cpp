@@ -1295,6 +1295,124 @@ void benchGdn(Env& e) {
     runCell(e, k);
 }
 
+// ---------------------------------------------------------------- dfattn (v0252-dspine-p5): the DSpine drafter attention
+// dflash_attn_long_bc at DSpine's launch (src/model/dspine.cpp: grid nh x B, block hd, window 8192, block 16, causal 1)
+// with the context ring filled to `fill` rows (ring row p % ring holds position p; the rest cpos -1, never written: the
+// state of a ring below 8192 tokens of context). Cells:
+//   ring8192.fill<F>  the production call (W = 8192 ring rows scanned, F of them visible), F = 0 .. 8192;
+//   ring<F>.fill<F>   the same keys with W = F: only the filled rows are scanned (llama.cpp get_n_kv's choice,
+//                     progress\v0252-dspine-p5.PRIOR_ART.md). ring8192.fill<F> - ring<F>.fill<F> = the cost of the empty rows.
+// Each cell is checked against the block-causal CPU attention (test_dflash.cpp attnCase) before it is timed. The ring K / V
+// (64 MB) are rotated past the MALL like the production layers (5 drafter layers of cold rings per cycle).
+namespace dfa {  // DSpine drafter attention shape (dspine.cpp, Qwen3.8-27B-DSpine-b16)
+constexpr int nh = 32, nkv = 8, hd = 128, B = 16, ring = 8192, window = 8192;
+}  // namespace dfa
+
+void benchDfattn(Env& e) {
+    using namespace dfa;
+    Ctx& c = e.c;
+    c.rep.family = "dfattn";
+    if (!c.k.dflash_attn_long_bc) {
+        Result r;
+        r.name = "bench dfattn: dflash_attn_long_bc not in this code object";
+        r.pass = false;  // the family exists to time it: a missing kernel is a failure, never a silent skip
+        c.rep.add(r);
+        return;
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const std::size_t kvw = static_cast<std::size_t>(nkv) * hd;
+    const std::vector<float> q = c.randn(static_cast<std::size_t>(B) * nh * hd), kb = c.randn(static_cast<std::size_t>(B) * kvw),
+                             vb = c.randn(static_cast<std::size_t>(B) * kvw), kc = c.randn(static_cast<std::size_t>(ring) * kvw),
+                             vc = c.randn(static_cast<std::size_t>(ring) * kvw);
+    auto dq = std::make_shared<Buf>(q), dkb = std::make_shared<Buf>(kb), dvb = std::make_shared<Buf>(vb);
+    auto out = std::make_shared<Buf>(q.size() * 4);
+    const std::uint64_t ring_bytes = 2ull * kc.size() * 4;
+    const int R = rotationCopies(ring_bytes, e.target, e.o.rot_cap);
+    auto kcs = std::make_shared<std::vector<Buf>>(), vcs = std::make_shared<std::vector<Buf>>();
+    for (int i = 0; i < R; ++i) {
+        kcs->emplace_back(kc);
+        vcs->emplace_back(vc);
+    }
+    struct Shape {
+        int W, fill;
+    };
+    const Shape shapes[] = {{ring, 0},    {ring, 512},  {ring, 1024}, {ring, 2048}, {ring, 3072},
+                            {ring, 4096}, {ring, 8192}, {2048, 2048}, {3072, 3072}, {4096, 4096}};
+    for (const Shape sh : shapes) {
+        const int W = sh.W, fill = sh.fill, qpos = fill;
+        std::vector<int> cpos(static_cast<std::size_t>(W), -1);
+        for (int p = 0; p < fill; ++p) cpos[static_cast<std::size_t>(p % W)] = p;
+        auto dcp = std::make_shared<Buf>(cpos);
+        Cell k;
+        k.ci = e.info("dfattn", "dflash_attn_long_bc", "dspine.ring" + std::to_string(W) + ".fill" + std::to_string(fill),
+                      "nh32_nkv8_hd128_B16_W" + std::to_string(W) + "_fill" + std::to_string(fill) + "_causal1");
+        k.ci.settings = e.settings(ring_bytes * static_cast<std::uint64_t>(R), R) + ";window=" + std::to_string(window);
+        // unique bytes per launch: the visible context K / V rows of the 8 KV groups + the block's K / V, q, out
+        k.ci.bytes = 2.0 * fill * kvw * 4 + 2.0 * B * kvw * 4 + 2.0 * q.size() * 4;
+        k.ci.flops = 4.0 * nh * B * (fill + B) * hd;
+        k.kernel = "dflash_attn_long_bc";
+        k.fa = c.k.dflash_attn_long_bc;
+        k.call = [&c, dq, dkb, dvb, out, kcs, vcs, dcp, W, qpos, scale](hip::Function f, std::uint64_t r) {
+            const std::size_t i = static_cast<std::size_t>(r % kcs->size());
+            hip::launch(f, {static_cast<unsigned>(nh), static_cast<unsigned>(B), 1}, {static_cast<unsigned>(hd), 1, 1}, 0, c.s, dq->p(), dkb->p(),
+                        dvb->p(), (*kcs)[i].p(), (*vcs)[i].p(), dcp->p(), W, B, nh, nkv, hd, qpos, window, scale, out->p(), 1);
+        };
+        k.run = [&c, &k, out, &q](hip::Function f) {
+            out->fill(0xff);
+            k.call(f, 0);
+            c.sync();
+            return out->down<float>(q.size());
+        };
+        k.verify = [&q, &kb, &vb, &kc, &vc, cpos, W, qpos, scale](const std::vector<float>& got) {
+            std::vector<double> ref(q.size()), sc(q.size());
+            std::vector<double> s(static_cast<std::size_t>(W + B));
+            for (int t = 0; t < B; ++t)
+                for (int h = 0; h < nh; ++h) {
+                    const int g = h / (nh / nkv);
+                    const float* qv = q.data() + (static_cast<std::size_t>(t) * nh + h) * hd;
+                    double m = -INFINITY;
+                    for (int kk = 0; kk < W + B; ++kk) {
+                        double& x = s[static_cast<std::size_t>(kk)];
+                        x = -INFINITY;
+                        const float* kr;
+                        if (kk < W) {
+                            const int p = cpos[static_cast<std::size_t>(kk)];
+                            if (p < 0 || p >= qpos || qpos + t - p >= window) continue;
+                            kr = kc.data() + (static_cast<std::size_t>(kk) * nkv + g) * hd;
+                        } else {
+                            if (kk - W > t) continue;  // block-causal
+                            kr = kb.data() + (static_cast<std::size_t>(kk - W) * nkv + g) * hd;
+                        }
+                        double d = 0;
+                        for (int i = 0; i < hd; ++i) d += static_cast<double>(qv[i]) * kr[i];
+                        x = d * scale;
+                        m = std::max(m, x);
+                    }
+                    double l = 0;
+                    for (double& x : s) {
+                        x = std::isinf(x) ? 0.0 : std::exp(x - m);
+                        l += x;
+                    }
+                    for (int d = 0; d < hd; ++d) {
+                        double o = 0, a = 0;
+                        for (int kk = 0; kk < W + B; ++kk) {
+                            const double p = s[static_cast<std::size_t>(kk)];
+                            if (p == 0) continue;
+                            const float v = kk < W ? vc[(static_cast<std::size_t>(kk) * nkv + g) * hd + d]
+                                                   : vb[(static_cast<std::size_t>(kk - W) * nkv + g) * hd + d];
+                            o += p * v;
+                            a += p * std::fabs(v);
+                        }
+                        ref[(static_cast<std::size_t>(t) * nh + h) * hd + d] = o / l;
+                        sc[(static_cast<std::size_t>(t) * nh + h) * hd + d] = a / l;
+                    }
+                }
+            return cmpTol("dflash_attn_long_bc vs CPU block-causal attention", got, ref, sc, 1e-4, 1e-6);
+        };
+        runCell(e, k);
+    }
+}
+
 // ---------------------------------------------------------------- fdq (v0251-a3port): in-object pair vs fused A/B
 // A = the shipped path of an MXFP4 dequant choice on the 8060S: dequant_f16_mxfp4 into an f16 scratch, then
 // gemm_c<i>_f16 on it (i = the tuned config of the shape on this machine: Swift c2, Ornith 512 x 2048 c1;
@@ -3288,7 +3406,7 @@ void benchHeadq(Env& e) {
 
 }  // namespace
 
-const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq"};
+const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq", "dfattn"};
 
 bool benchFamilyKnown(const std::string& f) {
     for (const char* n : kBenchFamilies)
@@ -3341,7 +3459,7 @@ void runBench(Ctx& c, const BenchOpts& o) {
     const F fams[] = {{"gemv", benchGemv}, {"gemvh", benchGemvh}, {"gemm", benchGemm}, {"attn", benchAttnDecode}, {"moe", benchMoe}, {"gdn", benchGdn},
                       {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}, {"silu", benchSilu}, {"lsplit", benchLsplit},
                       {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s}, {"w4a4p", benchW4a4p}, {"w4q", benchW4q},
-                      {"headq", benchHeadq}};
+                      {"headq", benchHeadq}, {"dfattn", benchDfattn}};
     for (const F& f : fams) {
         if (!o.families.count(f.name)) continue;
         std::printf("== bench %s\n", f.name);
