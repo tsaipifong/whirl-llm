@@ -212,8 +212,16 @@ void SpecCycle::ngramDrafts(Cycle& cy) {
             // count (a slot whose drafter context is not ready verifies one row)
             float alt_score = 0;
             if (opt_.use_dflash) {
-                const std::uint32_t dn = dc_.dflReady(sl) ? verifyRoom(sl, std::min(cy.dfl_lim, static_cast<std::uint32_t>(std::lround(sl.dfl_nd)))) : 0;
-                if (auto t = dtm.estimate(dn)) alt_score = sl.dfl_acc.expected(dn) / *t;
+                std::uint32_t dn = dc_.dflReady(sl) ? verifyRoom(sl, std::min(cy.dfl_lim, static_cast<std::uint32_t>(std::lround(sl.dfl_nd)))) : 0;
+                if (opt_.dfl_width_auto && dc_.dflReady(sl) && cy.dfl_lim > 0) {
+                    // v0252-dspine-p8b: under auto, the width dflashDrafts will verify and a full acceptance read as censored
+                    // (job 9840: scored at round(dfl_nd) with the untrained acceptance, one-draft n-gram cycles won forever)
+                    const qwen35::DraftAccept* accs[1] = {&sl.dfl_acc};
+                    dn = verifyRoom(sl, std::min(cy.dfl_lim, qwen35::dflashWidth(accs, dtm, cy.dfl_lim, sl.dfl_cycles, sl.dfl_w_prev, sl.dfl_last_nd, sl.dfl_last_acc)));
+                    if (auto t = dtm.estimate(dn)) alt_score = qwen35::dflashAltTokens(sl.dfl_acc, dn, sl.dfl_last_nd, sl.dfl_last_acc) / *t;
+                } else if (auto t = dtm.estimate(dn)) {
+                    alt_score = sl.dfl_acc.expected(dn) / *t;
+                }
             } else if (opt_.slot_drafts == 2 && cy.A >= 2) {
                 // against this slot's own last MTP allocation and its effective acceptance (one slot: as before)
                 const std::uint32_t d = sl.d_prev > 0 ? sl.d_prev : nd0;

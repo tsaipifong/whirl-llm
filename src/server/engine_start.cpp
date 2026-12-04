@@ -247,7 +247,7 @@ bool SlotStart::startJob(Slot& sl, Job& job) {
             for (auto& c : spec_.ccost) c.reset();
             spec_.ccost_primed.fill(false);
             spec_.dpool = qwen35::DraftAccept{};
-            for (auto& t : spec_.dtiming) t = qwen35::DraftTiming{};
+            for (auto& t : spec_.dtiming) t = qwen35::dflashTiming(opt_.dfl_width_auto);  // v0252-dspine-p8b
             spec_.prev_nd = 0;
             spec_.policy_cycles = 0;
         }

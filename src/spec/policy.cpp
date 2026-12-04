@@ -296,6 +296,19 @@ u32 dflashWidth(std::span<const DraftAccept* const> accepts, const DraftTiming& 
     return pickDrafts(accepts, timing, max, cycle, prev);
 }
 
+DraftTiming dflashTiming(bool width_auto) {
+    DraftTiming t;
+    if (width_auto) t.prior_slope = dflash_prior_slope;
+    return t;
+}
+
+float dflashAltTokens(const DraftAccept& accept, u32 dn, u32 last_offered, u32 last_accepted) {
+    const float e = accept.expected(dn);
+    if (last_offered >= dflash_width_grow_min && last_accepted >= last_offered)
+        return std::max(e, static_cast<float>(std::min(dn, last_accepted) + 1));
+    return e;
+}
+
 // ---- T4-1: cycle cost, per-slot acceptance, per-slot draft allocation
 
 std::array<double, CycleCost::n_par> CycleCost::feat(const CycleFeat& x) {

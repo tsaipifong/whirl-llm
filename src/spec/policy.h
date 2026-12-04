@@ -220,6 +220,18 @@ inline constexpr std::uint32_t dflash_width_start = 8;
 inline constexpr std::uint32_t dflash_width_grow_min = 4;
 std::uint32_t dflashWidth(std::span<const DraftAccept* const> accepts, const DraftTiming& timing, std::uint32_t max,
                           std::uint32_t cycle, std::uint32_t prev, std::uint32_t last_offered, std::uint32_t last_accepted);
+// v0252-dspine-p8b: the DFlash cycle-time model under WHIRL_DFLASH_WIDTH=auto. With one timed width only, DraftTiming
+// extrapolates with prior_slope per draft relative to that point (floor 0.25); the default 0.12 (the MTP head's) made the
+// warm-up's single 8-draft DFlash cycle price a 1-draft cycle at 0.25 x, so one-draft n-gram cycles looked 2.4x cheaper than
+// measured and won every cycle (job 9840 repeated word: 28.5 tok/s). The measured DFlash line 63 + 6.3 rows ms (KB
+// v0252-dspine:p7-width-probe-8060s) is 0.04-0.07 per draft relative to widths 15..3: dflash_prior_slope 0.05.
+// width_auto false: a default DraftTiming (behaviour unchanged).
+inline constexpr float dflash_prior_slope = 0.05f;
+DraftTiming dflashTiming(bool width_auto);
+// v0252-dspine-p8b: expected tokens of the next DFlash cycle at width dn for the n-gram arbitration under auto. A cycle that
+// accepted all of its last_offered >= dflash_width_grow_min drafts counts as at least that run again (min(dn, last_accepted)
+// + 1 tokens; the same censored reading as dflashWidth), otherwise accept.expected(dn).
+float dflashAltTokens(const DraftAccept& accept, std::uint32_t dn, std::uint32_t last_offered, std::uint32_t last_accepted);
 
 // ---- per-slot draft allocation (T4-1): pure model code, not wired into the engine yet
 
