@@ -3080,9 +3080,10 @@ static void testMoeSkipPlan() {
 //  H1 the item: fast-only, implemented, opt-in (a plain --fast does not request it; "all" does), never a balance item
 //  H2 defaults: no plan of any card x model x mode enables it; WHIRL_HEADQ=0 / "" give the default plan exactly
 //  H3 precise / balance: WHIRL_HEADQ=1 leaves the plan untouched (bitsKey, log line, overrides, flags) + one refusal note
-//  H4 fast, 8060S, dense model with a requantizable head (Target::k_head_q4k): on, user-requested (+overrides label), the
+//  H4 fast, 8060S, dense or MoE model with a requantizable head (Target::k_head_q4k): on, user-requested (+overrides label), the
 //     bitsKey differs only in headq=1, no Flags field moves (the head source is the Model's, decided from the item)
-//  H5 fast elsewhere: MoE model, the R9700, a head without the requant (k_head_q4k false) - off, plan as default, one note
+//  H5 fast elsewhere: the R9700, a head without the requant (k_head_q4k false) - off, plan as default, one note
+//     (v0252-headqmoe: MoE models (Ornith) on the 8060S take the copy too - was refused with "dense models only")
 // Fails to build before the change (no Target::k_head_q4k / EnvValues::headq), H1 / H4 fail with the old item sets.
 static void testHeadqPlan() {
     using nu::Item;
@@ -3114,7 +3115,7 @@ static void testHeadqPlan() {
                 }
                 const nu::Plan o = pl(t, mode, "1");
                 const bool fast = std::string_view(mode) == "fast";
-                const bool want = fast && c.prof.numerics_8060s && std::string_view(model) == "swift";
+                const bool want = fast && c.prof.numerics_8060s;  // v0252-headqmoe: dense (Swift) and MoE (Ornith) alike
                 on_cells += o.on(Item::headq);
                 NCHECK(o.on(Item::headq) == want, "H4/H5 {} {} {}: WHIRL_HEADQ=1 -> headq {} (want {})", c.name, model, mode, o.on(Item::headq), want);
                 NCHECK(o.flags == d.flags, "H3/H4 {} {} {}: WHIRL_HEADQ=1 moved a Flags field", c.name, model, mode);
@@ -3153,7 +3154,7 @@ static void testHeadqPlan() {
                                mode, o.ignored.empty() ? std::string() : o.ignored[0]);
                 }
             }
-    NCHECK(on_cells == 1, "headq: WHIRL_HEADQ=1 enables it in exactly one cell (8060S Swift fast), got {}", on_cells);
+    NCHECK(on_cells == 2, "headq: WHIRL_HEADQ=1 enables it in exactly two cells (8060S Swift fast, 8060S MoE fast), got {}", on_cells);
 }
 
 void testNumericsPlan(int& pass, int& fail) {

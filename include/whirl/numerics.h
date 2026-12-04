@@ -54,7 +54,7 @@ enum class Item : std::uint8_t {
     relaxacc, // relaxed / typical speculative acceptance (whirl/relax_accept.h; changes greedy output)
     headq,    // low-bit output head in the main decode: v0252-headq, a Q4_K copy of a Q6_K head (requant_q6k_q4k at load) read by
               // the decode / verify / prompt-end logits; the draft head is unchanged. Fast-only, opt-in (WHIRL_HEADQ=1), the
-              // Radeon 8060S and dense models only (Target::k_head_q4k + plan(); not screened elsewhere)
+              // Radeon 8060S only, dense and MoE models (Target::k_head_q4k + plan(); not screened elsewhere)
     moeskip,  // skip low-weight MoE experts (v0252-f5: renormalized top-K weight < Flags::moe_skip_thr dropped, top
               // Flags::moe_skip_min kept, kept weights renormalized; fast-only, opt-in; new kernel entry points only)
     a8,       // int8 activations for Q4_K / Q5_K / Q6_K prefill (W4A8)
