@@ -396,12 +396,12 @@ bool w4a4DefaultTaken(const Request& r, const Target& t) {
     return w4a4SimTaken(r, t) && !r.env.w4a4 && !sim_set && t.w4a4_dense_fast_profile != 0;
 }
 
-// v0252-headq (PLAN V1-143): why the fast item headq does not apply to this target ("" = it applies). The Radeon 8060S and
-// dense models only: the copy is screened there (8060S fast decode, Swift); the R9700 and MoE models keep the Q6_K head
-// until a screen of their own (one note, never an error).
+// v0252-headq (PLAN V1-143): why the fast item headq does not apply to this target ("" = it applies). The Radeon 8060S
+// only: the copy is screened there (8060S fast decode); the R9700 keeps the Q6_K head until a screen of its own (one note,
+// never an error). v0252-headqmoe: dense and MoE models alike - the head is the same Q6_K tensor kind and the same
+// decode / verify GEMV for both (llama.cpp qwen35.cpp:233 == qwen35moe.cpp:243; progress\v0252-headq.PRIOR_ART.md "MoE").
 std::string headqWhy(const Target& t) {
     if (!t.gfx1151) return "the Q4_K output-head copy is screened on the Radeon 8060S only";
-    if (t.moe) return "dense models only (MoE models keep their head)";
     if (!t.k_head_q4k) return "the output head is not a Q6_K head with a Q4_K requantizer in this code object";
     return std::string();
 }
