@@ -52,6 +52,13 @@ struct SpecState {
     std::shared_ptr<void> e1_fly;
     bool e1_sync = false;
     TimePoint e1_t_read{};
+
+    // the values that depend on the model and the options (Engine's constructor): the verify row limit and the DFlash
+    // cycle-time prior (v0252-dspine-p8b: qwen35::dflashTiming, the measured-line prior under WHIRL_DFLASH_WIDTH=auto)
+    void startup(std::uint32_t verify_rows, bool dfl_width_auto) {
+        vrows = verify_rows;
+        for (auto& t : dtiming) t = qwen35::dflashTiming(dfl_width_auto);
+    }
 };
 
 // The decode floor bookkeeping (main thread). arch025-N4f: the former Engine members floor_ .. stat_floor_periods_,

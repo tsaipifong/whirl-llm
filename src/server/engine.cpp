@@ -74,8 +74,7 @@ Engine::Engine(ServerModel& model, device::Backend& ops, const Tokenizer& tok, c
     }
     conv_bytes_ = m_.convBytes();
     ssm_bytes_ = m_.ssmBytes();
-    spec_.vrows = std::clamp(m_.verifyRows(), max_small_batch, qwen35::max_verify_rows);
-    for (auto& t : spec_.dtiming) t = qwen35::dflashTiming(opt_.dfl_width_auto);  // v0252-dspine-p8b
+    spec_.startup(std::clamp(m_.verifyRows(), max_small_batch, qwen35::max_verify_rows), opt_.dfl_width_auto);
     // FR-SRV P3-9: n-gram drafts run with MTP and with DFlash2
     if (opt_.ngram && (opt_.use_mtp || opt_.use_dflash)) crlf_norm_ = chat::ChatTokens::crlfToLf(tok_);
     // FR-SRV P2-5: --draft dflash without DeltaNet replay: literal drafts are capped by the snapshot
