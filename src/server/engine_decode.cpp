@@ -257,7 +257,8 @@ void SpecCycle::dflashDrafts(Cycle& cy) {
                 // DFlash acceptance and the measured DFlash cycle times); v0252-dspine-p8: spec::dflashWidth starts at 8 and
                 // doubles after a cycle that accepted all of its >= 4 drafts (a full acceptance is censored), else that rule
                 const qwen35::DraftAccept* accs[1] = {&sl.dfl_acc};
-                const qwen35::DraftTiming& tmw = spec_.dtiming[std::min<std::size_t>(cy.A, gdn_max_seg)];
+                const auto& spec_ro = spec_;  // read only: dflashDrafts is not a writer of spec_ (engine cut)
+                const qwen35::DraftTiming& tmw = spec_ro.dtiming[std::min<std::size_t>(cy.A, gdn_max_seg)];
                 lim_k = std::min(lim_k, qwen35::dflashWidth(accs, tmw, lim_k, sl.dfl_cycles, sl.dfl_w_prev, sl.dfl_last_nd, sl.dfl_last_acc));
                 sl.dfl_w_prev = lim_k;
             }
