@@ -201,6 +201,11 @@ struct EngineOptions {
     // the lookahead hides, 1.3-2.3 ms of a ~91 ms Swift cycle on the 8060S (progress/v0252-e1study.HANDOFF.md section 5).
     // 0 = every growth drains (the rule before v0252-swe1); a fixed draft count (Ornith) never asks for growth.
     float e1_grow = 0.02f;
+    // v0252-ndla (PLAN V1-154; WHIRL_NDLA=1, default off): the no-draft lookahead - with drafting off (no MTP, no DFlash2) the
+    // E1 one-cycle lookahead runs on the plain one-token cycle (nd = 0): token n + 1's forward is submitted from the GPU
+    // argmax of token n (the accept kernel's CHOSEN / NPOS words) before the host reads token n. SpecCycle::specAccSetup
+    // turns it into e1 = 2 when ndlaSite() holds; with drafting on it does nothing (said once). Same tokens as off.
+    bool ndla = false;
     // per-slot draft counts: 0 uniform, 1 marginal-gain swaps (splitDrafts), 2 cost model (allocDrafts)
     std::uint32_t slot_drafts = 0;
     bool trace_nd = false;
@@ -241,5 +246,17 @@ struct EngineOptions {
     // drafts: specsample is not used with it)
     whirl::relax::Params relax;
 };
+
+// v0252-ndla (PLAN V1-154): WHIRL_NDLA values "0" / "1" (surrounding blanks ignored); anything else nullopt (server_main warns
+// and runs 0).
+inline std::optional<bool> parseNdla(std::string_view v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+    if (v == "0" || v == "1") return v[0] == '1';
+    return std::nullopt;
+}
+// The no-draft lookahead acts: asked for, and no cycle can carry drafts (no MTP, no DFlash2; the n-gram drafter runs only
+// beside one of them: SpecCycle::ngramDrafts). Every cycle is then a one-row verify (nd = 0).
+inline bool ndlaSite(const EngineOptions& o) { return o.ndla && !o.use_mtp && !o.use_dflash; }
 
 }  // namespace whirl::server

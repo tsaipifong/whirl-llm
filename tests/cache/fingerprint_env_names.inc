@@ -120,6 +120,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_MTP_PMIN",  // src/cli/decode.cpp
     "WHIRL_MTP_Q4",  // src/cli/cmd_bench.cpp
     "WHIRL_NAIVE_ATTN",  // src/common/numerics.cpp
+    "WHIRL_NDLA",  // src/config/run_settings.h (v0252-ndla: no-draft lookahead on the E1 ring - hashed like WHIRL_E1, conservative; the reply does not depend on it)
     "WHIRL_NGRAM",  // src/cli/decode.cpp
     "WHIRL_NGRAM_FORCE",  // src/cli/decode.cpp
     "WHIRL_NGRAM_MAX",  // src/cli/decode.cpp

@@ -144,6 +144,9 @@ inline std::optional<std::string> e1() { return envGet("E1"); }
 // v0252-swe1 round 2: WHIRL_E1_GROW as text; whirl-server parses it with server::parseE1Grow (a number >= 0, the fraction of a
 // cycle one growth drain of the snapshot-mode lookahead costs: EngineOptions::e1_grow; a bad value warns there, the default runs)
 inline std::optional<std::string> e1Grow() { return envGet("E1_GROW"); }
+// v0252-ndla (PLAN V1-154): WHIRL_NDLA as text; whirl-server parses it with server::parseNdla (0 / 1: the no-draft lookahead,
+// EngineOptions::ndla; a bad value warns there and runs 0)
+inline std::optional<std::string> ndla() { return envGet("NDLA"); }
 // WHIRL_GATHER_MS: std::stod (a leading number counts); unset or unreadable nullopt (the engine's default stays).
 std::optional<double> parseGatherMs(const std::optional<std::string>& v);
 inline std::optional<double> gatherMs() { return parseGatherMs(envGet("GATHER_MS")); }

@@ -92,6 +92,9 @@ struct SlotData : SlotPrefix, SlotTier {
     // rows may already hold a later cycle: the gen-end checkpoint takes its hidden row from here and saves no logits row
     // (SlotEnd::finishJob). 0 after a synchronous cycle and after a prefill
     std::uint64_t e1_hid = 0;
+    // v0252-ndla (PLAN V1-154): != 0 = that ring cycle's logits row is kept here (SampleBuffers::aheadLogits: the no-draft
+    // lookahead keeps it), and the gen-end checkpoint saves it as without the lookahead; 0 = none kept (a draft cycle's ring)
+    std::uint64_t e1_logits = 0;
     bool logits_ok = false;
     float acc_ema = 0;
     qwen35::DraftAccept dacc;

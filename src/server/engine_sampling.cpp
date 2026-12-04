@@ -136,9 +136,29 @@ void SampleBuffers::aheadSubmit(std::uint32_t e, const SpecAccArgs& aa, std::uin
     const std::uint64_t bytes = std::min(static_cast<std::uint64_t>(rows) * row_bytes, ring_hid_bytes_);
     const DevPtr src = m_.hn() + static_cast<std::uint64_t>(row0) * row_bytes;
     // (the keep first: it must hold the verify's rows whatever the second copy's destination is)
-    ops_.copyAsync(aheadHid(e), src, bytes, m_.stream());
-    ops_.copyAsync(m_.seqHid(seq), src, bytes, m_.stream());
+    // (v0252-ndla: rows == 0 - the no-draft lookahead has no MTP input to feed - copies nothing)
+    if (bytes > 0) {
+        ops_.copyAsync(aheadHid(e), src, bytes, m_.stream());
+        ops_.copyAsync(m_.seqHid(seq), src, bytes, m_.stream());
+    }
     ops_.eventRecord(ring_ev_[e].get(), m_.stream());
+}
+
+// v0252-ndla (engine_sampling.h)
+bool SampleBuffers::allocAheadLogits() {
+    if (!ring_pin_) return false;
+    ring_logits_bytes_ = static_cast<std::uint64_t>(m_.cfg().n_vocab) * 4;
+    ring_logits_ = device::DevBuf::alloc(ops_, 2 * ring_logits_bytes_);
+    return true;
+}
+
+void SampleBuffers::aheadKeepLogits(std::uint32_t e, std::uint32_t gr) {
+    if (!ring_logits_) return;
+    ops_.copyAsync(aheadLogits(e), logitsRow(gr), ring_logits_bytes_, m_.stream());
+}
+
+DevPtr SampleBuffers::aheadLogits(std::uint32_t e) const {
+    return ring_logits_ ? ring_logits_.get() + static_cast<std::uint64_t>(e & 1u) * ring_logits_bytes_ : 0;
 }
 
 const std::int32_t* SampleBuffers::aheadWait(std::uint32_t e) {

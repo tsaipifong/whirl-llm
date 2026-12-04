@@ -109,6 +109,14 @@ public:
     const std::int32_t* aheadWait(std::uint32_t e);
     // entry e's kept hidden rows (row r at + r * n_embd * 4)
     DevPtr aheadHid(std::uint32_t e) const;
+    // v0252-ndla (PLAN V1-154, the no-draft lookahead): rows == 0 in aheadSubmit = no hidden row kept or copied (no MTP block).
+    // allocAheadLogits (SpecCycle::specAccSetup, after allocAhead): one logits row per ring entry (n_vocab floats); false: none.
+    // aheadKeepLogits(e, gr): enqueue the copy of verify logits row gr into entry e's keep, before aheadSubmit records the
+    // entry's event (the next cycle's verify overwrites the model's row before the host reads this cycle). aheadLogits(e):
+    // the kept row (0 when none was allocated) - the gen-end checkpoint's logits row of a request that ended in a ring cycle.
+    bool allocAheadLogits();
+    void aheadKeepLogits(std::uint32_t e, std::uint32_t gr);
+    DevPtr aheadLogits(std::uint32_t e) const;
 
     // ---- v0252-e1fast (PLAN V1-93 P3; kernels/spec_accept_relax.h): relaxacc decided on the device ----
     // allocRelaxDev (SpecCycle::specAccSetup, after allocAhead, E1 on with relaxacc and the model's spec_accept_relax_rows):
@@ -153,6 +161,9 @@ private:
     device::PinnedBuf rx_hist_, rx_rank_;
     std::uint32_t rx_slots_ = 0, rx_words_ = 0;
     double rx_dstar_ = 0;
+    // v0252-ndla (last, as above): the two logits-row keeps of the no-draft lookahead (one device buffer, n_vocab floats each)
+    device::DevBuf ring_logits_;
+    std::uint64_t ring_logits_bytes_ = 0;
 };
 
 }  // namespace whirl::server
