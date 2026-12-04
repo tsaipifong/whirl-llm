@@ -2697,8 +2697,44 @@ void testDSpineWidthAuto() {
         CHECK_EQ(seq[1], 15u);
         for (std::size_t i = 1; i < seq.size(); ++i) CHECK_EQ(seq[i], 15u);
     }
+    // v0252-dspine-p8b: the n-gram / DFlash arbitration under auto (job 9840, repeated word: auto 28.5 tok/s at 1.12 drafts per
+    // cycle, 100 % acceptance - n-gram cycles of one draft won every cycle and the DFlash state never moved again).
+    // Cause: the warm-up's single DFlash cycle at width 8 (125 ms) is the only dtiming point, so the default one-point prior
+    // (slope 0.12, floor 0.25) prices a 1-draft cycle at 31 ms (measured ~75), and the DFlash alternative was scored at
+    // round(dfl_nd) (~14 after one cycle) with the untrained acceptance. Fix: auto's DFlash timing uses the measured line's
+    // relative slope (63 + 6.3 rows ms: 0.05 per draft at width 8) and the alternative is scored at the width auto will
+    // verify, with a full acceptance counted as at least that run again (dflashAltTokens).
+    {
+        qwen35::DraftTiming d_def;
+        d_def.update(8, 125.0f);
+        qwen35::DraftTiming d_auto = qwen35::dflashTiming(true);
+        d_auto.update(8, 125.0f);
+        CHECK(*d_def.estimate(1) < 0.3f * 125.0f);   // the trap: 31 ms
+        CHECK(*d_auto.estimate(1) > 0.6f * 125.0f);  // ~81 ms (the line: 75.6)
+        CHECK(*d_auto.estimate(15) < 1.45f * 125.0f && *d_auto.estimate(15) > 1.25f * 125.0f);  // ~169 ms (the line: 163.8)
+        CHECK_EQ(qwen35::dflashTiming(false).prior_slope, qwen35::DraftTiming{}.prior_slope);  // default unchanged
+        qwen35::DraftAccept fresh;
+        CHECK_EQ(qwen35::dflashAltTokens(fresh, 8, 0, 0), fresh.expected(8));  // no DFlash cycle yet: the model
+        CHECK_EQ(qwen35::dflashAltTokens(fresh, 15, 8, 3), fresh.expected(15));  // a miss: the model
+        CHECK_EQ(qwen35::dflashAltTokens(fresh, 15, 8, 8), 9.0f);  // 8 of 8 accepted: at least 9 tokens again
+        CHECK_EQ(qwen35::dflashAltTokens(fresh, 4, 8, 8), 5.0f);   // capped by the width verified
+        CHECK_EQ(qwen35::dflashAltTokens(fresh, 15, 3, 3), fresh.expected(15));  // short full acceptance: the model
+        qwen35::NgramPolicy ng;
+        ng.verify_slope = 0.12f;  // the 8060S dense prior (mtpDefaults)
+        ng.reset();
+        // request start (cycle 0, width 8, fresh acceptance) against a one-draft n-gram proposal, short match (bucket 0)
+        const float alt_def = fresh.expected(15) / *d_def.estimate(15);  // the old score: round(dfl_nd) = 15
+        const float alt_auto = qwen35::dflashAltTokens(fresh, 8, 0, 0) / *d_auto.estimate(8);
+        CHECK(ng.choose(15, 3, alt_def, d_def) > 0u);  // the measured trap: n-gram wins
+        CHECK_EQ(ng.choose(15, 3, alt_auto, d_auto), 0u);  // DFlash
+        // after a fully accepted DFlash cycle of 8 (auto widens to 15), even a long n-gram match (bucket 2) loses
+        const float alt_full = qwen35::dflashAltTokens(fresh, 15, 8, 8) / *d_auto.estimate(15);
+        CHECK_EQ(ng.choose(15, 30, alt_full, d_auto), 0u);
+    }
+    // v0252-dspine-p8b: also with n-gram drafts on (the shipped setting; they compete with DFlash every cycle)
+    for (const bool ngram : {false, true})
     for (double miss : {0.0, 0.3}) {
-        ServerSetup su = dflashSetup(false);
+        ServerSetup su = dflashSetup(ngram);
         su.mc.dfl_block = 16;
         su.mc.dfl_causal = true;
         su.mc.dfl_miss = miss;
@@ -2719,6 +2755,8 @@ void testDSpineWidthAuto() {
         CHECK(srv.model().dflWidthMax() >= 1 && srv.model().dflWidthMax() <= 15);
         // v0252-dspine-p8: without wrong drafts every draft is accepted, so the width reaches the whole block
         if (miss == 0.0) CHECK_EQ(srv.model().dflWidthMax(), 15u);
+        // p8b: and DFlash drafts carry most of the 3 x 120 generated tokens (job 9840: one-draft n-gram cycles took them all)
+        if (miss == 0.0) CHECK(st.dfl_accepted >= 240);
         CHECK_EQ(srv.model().poison(), 0u);
         CHECK_EQ(srv.model().dflBad(), 0u);
         CHECK_EQ(srv.model().dflStale(), 0u);
