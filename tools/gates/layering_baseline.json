@@ -296,6 +296,10 @@
    "forward.dispatch"
   ],
   [
+   "forward.mtp_verify",
+   "kernels.sample"
+  ],
+  [
    "forward.prefill",
    "forward.dispatch"
   ],
@@ -461,6 +465,10 @@
   ],
   [
    "kernels.gdn",
+   "kernels.abi"
+  ],
+  [
+   "kernels.gemm",
    "kernels.abi"
   ],
   [
@@ -674,6 +682,10 @@
   [
    "model.qwen35.server",
    "hip.runtime"
+  ],
+  [
+   "model.qwen35.server",
+   "kernels.sample"
   ],
   [
    "model.qwen35.server",
@@ -1794,6 +1806,10 @@
   [
    "server.spec_cycle",
    "contract.server"
+  ],
+  [
+   "server.spec_cycle",
+   "kernels.sample"
   ],
   [
    "server.spec_cycle",

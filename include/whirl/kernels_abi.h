@@ -46,6 +46,9 @@
 //   dequant_f16_<T>(W, rb, f16* out, ncols, nrows); f32_to_f16(x, y, n)
 //   gemvhf_<T> / gemvhf2_<T>(W, rb, const float* X, float* Y, ncols, nrows, n_tok, accumulate)  (v0252-c3port, gfx1201
 //            only, no f16 entry): gemvh_<T> / gemvh2_<T> with X rounded to f16 in the kernel as f32_to_f16 does
+//   gemvhg_<T>(GvArgs g, const f16* X, ncols, n_tok, accumulate)  (v0252-8sdec, gfx1151 only, paired types: mxfp4):
+//            up to 3 matrices on the same X in one launch, tiles of 16 rows numbered matrix by matrix (g.b1 / g.b2 =
+//            first tile of matrix 1 / 2), n_tok <= 16; bitwise == gemvh_<T> per matrix
 //   qact_fp8 / qact_fp8t(const float* x, u8* q, float* sx, int ncols)
 //   gemm8_c<i>, gemm8h_c<i>, gemm8t_c<i>, gemm8th_c<i>(W, rb, const u8* wref,
 //            const u8* X8, const float* sx, float* Y, ncols, nrows, n_tok, acc)
@@ -60,6 +63,9 @@
 //   add_inplace(a, b, n); silu_mul(a, b, n); silu_mul_q8(g, u, xq, xd, n)
 //   silu_mul_x8 / x16 / x8t(const float* g, const float* u, u8* q, sx, ncols)
 //   silu_mul_x8h / x16h / x8ht(const f16* g, const f16* u, u8* q, sx, ncols)
+//   silu_mul_x8w / x8w4 (optional, v0252-silu, gfx1201)(const f16* g, const f16* u, u8* q, sx, ncols, nrows): the values
+//            of silu_mul_x8h (bitwise) with one wave32 per row; grid ceil(nrows / 8) x 256 threads (x8w) or
+//            ceil(nrows / 4) x 128 (x8w4); ncols must pass siluWShapeOk
 //   gated_norm_x8 / x16 / x8t(o, const float* z, w, u8* q, sx, n_heads, eps)
 //   gated_norm_x8h / x16h / x8ht(o, const f16* z, w, u8* q, sx, n_heads, eps)
 //   rope_neox(float* x, const int* pos, int head_stride, int tok_stride,
@@ -128,6 +134,12 @@
 //   argmax_rank_rows_to(x, n, int* out, RowIdx dst, RowIdx src, int* stats, int stride)  (optional; v0252-f1 relaxacc
 //            one-pass check) argmax_rows_to + per row with src.v[b] >= 0 the rank / max / logit of draft out[src.v[b]]:
 //            stats[b] rank (INT_MAX: no draft), ((float*)stats)[stride + b] max, ((float*)stats)[2 * stride + b] l_d
+//   argmax_rows_to_mb(x, n, int* out, RowIdx dst, AmWs* ws)  (optional, gfx1201 only; v0252-f1arg) grid (AM_TILES(n),
+//            rows <= 32), AM_THREADS threads (kernels/argmax_key.h; any gridDim.x >= 1 gives the same bits, slower):
+//            bitwise argmax_rows_to; ws = AM_WS_BYTES zeroed once, every launch leaves it zeroed, one per stream
+//   argmax_rank_rows_to_mb(x, n, int* out, RowIdx dst, RowIdx src, int* stats, int stride, AmWs* ws)  (optional, gfx1201
+//            only; v0252-f1arg) same grid / ws: bitwise argmax_rank_rows_to; no src word may be a dst word (another row's
+//            last block writes out[dst] while this row reads out[src]: the kCtlRows / kCtlDrafts static_assert below)
 //   argmax_prob(x, n, int* out_tok, float* out_prob)
 //   draft_pick(x, n, int* tok, float* prob, int* ctl, int r, int n_min, float p_min, const int* map)
 //   draft_pick_rows(x, n, int* ctl_all, RowIdx area, int r, int n_min, float p_min, const int* map)
@@ -135,8 +147,20 @@
 //   draft_sample_rows(x, n, int* ctl_all, RowIdx area, int r, const int* map, DSampArgs a, int* qbuf)
 //            (optional) after draft_pick_rows: rows with a.on draw draft r from the filtered draft
 //            distribution q and write q to qbuf + a.qoff (whirl/spec_sample.h layout)
+//   spec_accept_rows(int* ctl_all, SpecAccArgs a, int* host, SpecNextTab* tab)   (optional; kernels/spec_accept.h,
+//            feat026-acc ported by v0252-e1p1): after the verify's argmax, the accept decision of its greedy sequences
+//            into control words 50 .. 56, the next cycle's rows into tab (may be null), the verify's control areas
+//            into pinned host memory at host (may be null: WHIRL_SPEC_ACC=gpu-zc); one block of 64 threads
+//   spec_accept_relax_rows(int* ctl_all, SpecAccArgs a, int* host, SpecNextTab* tab, SpecRelaxArgs r, const int* rank,
+//            int* hist, int* rhost)   (optional, gfx1151 only; v0252-e1fast, kernels/spec_accept_relax.h): spec_accept_rows
+//            plus the relaxacc rule for the sequences with r.on (rank = the argmax_rank_rows_to words, hist = the per-slot
+//            history rings in pinned memory, rhost = a copy of the rank words for the host, may be null); 256 threads
 //   set_tokens(ids, pos, dev_src, Tok16 toks, n, n_host, pos0)
 //   set_rows(ids, pos, kvbase, dev_src, RowTab tab, n)
+//   set_rows_dp(ids, pos, kvbase, dev_src, RowTab tab, n, RowIdx pdev)   (optional; v0252-e1p1b E1, kernels/e1_inputs.hip)
+//            set_rows + pos[i] += dev_src[pdev.v[i]] for pdev.v[i] >= 0 (the device position base of the row)
+//   rmsnorm_q8_rows_dv(x, w, out, xq, xd, int n, float eps, RowIdx src, const int* dev, RowIdx add)   (optional; v0252-e1p1b)
+//            rmsnorm_q8_rows with input row src.v[b] + dev[add.v[b]] for add.v[b] >= 0
 //   topk_rows(x, n, K, float inv_t, int* ids, float* vals, float* stats)
 //   requant_q6k_q4k(src, u64 src_rb, dst, u64 dst_rb); requant_q6k_d2(src,
 //            u64 src_rb, dst, int ncols); requant_q80_q4k(src, u64 src_rb, dst, u64 dst_rb)
@@ -211,6 +235,26 @@
 //            gfx1201 object, kernels/moe_combine_h.hip, after gemm8r_moeh / gemm8r_moe32h with W2 = null writing f16 yd)
 //   gemm_moepda_<v>_mxfp4(W, rb, rows_e, X, ncols, tiles, n_tiles, perm, w, x, K): x += w * y by f32
 //            atomics (no yd; order varies run to run); the shared expert added before by moe_combine4, K = 0
+//  v0252-8smoe2 (optional, gfx1151, opt-in; kernels/gfx1151/moe_prefill_fq.hip):
+//   gemm_moepdhs_<v>_mxfp4: gemm_moepdh arguments and grid, the same f16 Y bits stored 16 bytes per lane via LDS
+//   gemm_moepfqgu_<v> / gemm_moepfqdn_<v> / _moepfqdh_<v> / _moepfqdhs_<v> / _moepfqda_<v> (_mxfp4): the arguments,
+//            grid and bits of gemm_moepgu / dn / dh / dhs / da of variant v, on the fused-dequant main loop (raw MXFP4
+//            bytes carried across the WMMA loop, injected decode); require ncols % 256 == 0
+//  moeskip (optional, fast only; v0252-f5 from feat027-moeskip-r1, NEW entry points: no existing kernel changes; host
+//  reference whirl/moe_skip.h). A dropped (token, slot) pair has id -1 / weight 0; the kept slots are a prefix of the K
+//  sorted slots; the kept weights are renormalized:
+//   moe_topk_skip(moe_topk args..., float thr, int min_keep) (both code objects): moe_topk, then the rule in place
+//            (bitwise == moe_topk followed by moe_skip_apply; thr 0 or nothing dropped: moe_topk's ids / weights)
+//   moe_skip_apply(ids, w, n, K, float thr, int min_keep) (both): the rule on n tokens of a router's output in place
+//            (after moe_router_fused_i16 / _i24 on gfx1151); grid ceil(n / 256), block 256
+//   moe_route_skip(moe_route args...) (both): moe_route over the kept pairs; dropped pairs parked at [n_kept, n_pairs)
+//            in perm (a valid pair: the gathers read it), inv -1; tiles cover kept positions only
+//   moe_combine_skip(moe_combine args...) (both): moe_combine with inv -1 slots skipped
+//   moe_gu_skip_mxfp4 / moe_down_skip_mxfp4(moe_gu_<T> / moe_down_<T> args...) (both; generic MXFP4 decode experts):
+//            gate + up returns on id -1, down sums the kept prefix only
+//   moe_gu_skip_mxfp4w / moe_down_skip_mxfp4w (gfx1201 only): the same for the whole-block MXFP4 decode experts
+//   moe_tiles_skip(moe_tiles args...) / moe_combine4_skip(moe_combine4 args...) (gfx1151 only): kept pairs only /
+//            inv -1 slots skipped
 
 #pragma once
 
@@ -242,6 +286,12 @@ inline constexpr int kFdMaxSplits = 64;      // host cap on split count (Model::
 inline constexpr int kGdnMaxSeg = 16;        // GDN_MAX_SEG
 inline constexpr int kGdnMaxSnap = 15;       // GDN_MAX_SNAP
 inline constexpr int kMaxSmallBatch = 16;    // multi-token GEMV / small-batch kernels: 2..16 tokens
+// v0252-8sws: the split constants of the gfx1151 attn_ws4 / attn_ws4g q8 product entries besides 64 (AttnKernels::attn_ws4_sp /
+// attn_ws4g_sp index), and their entry names: cg 0 = attn_ws4_q8_sp<S>, cg 1..3 = attn_ws4g<cg>_q8_sp<S>
+inline constexpr std::uint32_t kWs4SplitCounts[2] = {8, 16};
+inline std::string ws4SplitName(int cg, std::uint32_t s) {
+    return (cg == 0 ? std::string("attn_ws4") : "attn_ws4g" + std::to_string(cg)) + "_q8_sp" + std::to_string(s);
+}
 inline constexpr int kMaxVerifyRows = 32;    // rows of one batched verify / MTP step (gemvx_v6_* past 16)
 inline constexpr int kMaxDrafts = 10;        // MTP drafts per verify cycle
 inline constexpr int kDFlashAttnKeys = 2304;  // DF_MAXK: keys (context ring + block) of dflash_attn; more: dflash_attn_long
@@ -254,6 +304,10 @@ inline constexpr int kGemmrMoeBk = 64;
 inline constexpr bool gemmrMoeShapeOk(std::uint32_t E, std::uint32_t F) {
     return E > 0 && F > 0 && E % kGemmrMoeBk == 0 && F % kGemmrMoeBk == 0;
 }
+// v0252-silu (gfx1201, optional): silu_mul_x8w / silu_mul_x8w4 - 16 values per lane per chunk, 2 chunks of 32 lanes
+inline constexpr int kSiluWMaxF = 1024;
+inline constexpr int siluWRowsPerBlock(bool w4) { return w4 ? 4 : 8; }
+inline constexpr bool siluWShapeOk(std::uint32_t F) { return F > 0 && F % 16 == 0 && F <= static_cast<std::uint32_t>(kSiluWMaxF); }
 inline constexpr int kMoeBn32 = 32;                                        // gemm_moe32_* token tile
 // feat026-moep variants (kernels/gfx1151/moe_prefill_mt.hip MOEPGU_ENTRY / MOEPDN_ENTRY; keep in step).
 struct MoepGuVariant {
@@ -291,6 +345,12 @@ inline constexpr int kCtlProbs = 32;   // [32, 48): draft probabilities (f32)
 inline constexpr int kCtlNd = 48;      // drafts kept this cycle
 inline constexpr int kCtlStop = 49;    // draft chain stopped
 inline constexpr int kCtlWords = 64;
+// A verify row's argmax word (sequence block + kCtlRows + r, r < kMaxSmallBatch) is never a draft word (sequence block +
+// kCtlDrafts + r, r < kMaxDrafts) of its own or another sequence's kCtlWords block (mtp_verify.cpp verifyBatchEnqueue /
+// relaxRankSrc / verifyEnqueueEx): argmax_rank_rows_to_mb's last block of one row writes out[dst] while another row's
+// blocks may still read their draft id out[src] (v0252-f1arg2, REVIEW-v0252-f1arg C3).
+static_assert(kCtlRows + kMaxSmallBatch <= kCtlDrafts && kCtlDrafts + kMaxDrafts <= kCtlWords,
+              "verify argmax words [kCtlRows, +kMaxSmallBatch) and draft words [kCtlDrafts, +kMaxDrafts) must not overlap");
 
 // Weight types with kernels (ggml type ids).
 enum class QType : int {
@@ -414,7 +474,10 @@ static_assert(sizeof(Tok16) == 64 && sizeof(RowTab) == 384 && sizeof(RowIdx) == 
 // Recurrent-state segment of the fused DeltaNet decode kernels: rows
 // [row0, row0 + nrows) belong to one sequence whose state is at `state`;
 // snap[t] (if nonzero) receives the state after local row t. Replay mode
-// (pend != 0): the first npend kept rows in pend are applied first.
+// (pend != 0): the first npend kept rows in pend are applied first; v0252-e1p1b
+// (E1): npend < 0 = their count is the int at snap[0] (a sequence's NPEND control
+// word). gfx1151: the shipping entries have no replay mode; its replay twins gdn_conv_l2_rep / gdn_abconv_rep_<T> /
+// gdn_step_norm_rep (kernels/gfx1151/gdn_replay.hip, v0252-gdnrep) implement this layout.
 struct GdnSeg {
     DevPtr state = 0;
     DevPtr snap[kGdnMaxSnap] = {};
@@ -585,9 +648,10 @@ inline constexpr int kNGemvw = 9;
 inline constexpr std::array<int, kNGemvw> kGemvwRows = {0, 16, 32, 16, 32, 16, 16, 32, 32};
 // gemvk_nt<N>v<V>_mxfp4 / ggemvk_*: gfx1151 K-balanced MXFP4 multi-token GEMV (feat026-ggemv, opt-in WHIRL_GEMV_K;
 // kernels/gfx1151/gemv_gk.hip). KW waves split K, 8 / KW 16-row tiles per block; bitwise == gemvq 1-token.
-inline constexpr int kNGemvk = 10;
-inline constexpr std::array<int, kNGemvk> kGemvkKW = {0, 8, 4, 4, 2, 2, 8, 8, 4, 2};
-inline constexpr std::array<int, kNGemvk> kGemvkPF = {0, 1, 0, 1, 0, 1, 0, 2, 2, 2};
+// v10 (v0252-gemvlds) = v7 (KW 8, PF 2) with the int8 activation panel staged in LDS once per block (opt-in only).
+inline constexpr int kNGemvk = 11;
+inline constexpr std::array<int, kNGemvk> kGemvkKW = {0, 8, 4, 4, 2, 2, 8, 8, 4, 2, 8};
+inline constexpr std::array<int, kNGemvk> kGemvkPF = {0, 1, 0, 1, 0, 1, 0, 2, 2, 2, 2};
 inline constexpr int gemvkRows(int v) { return v > 0 && v < kNGemvk ? 16 * (8 / kGemvkKW[static_cast<std::size_t>(v)]) : 0; }
 inline constexpr int kGemvkMaxNt = 8;  // entries exist for 2..8 tokens
 
@@ -611,6 +675,10 @@ struct Caps {
     bool mrope = false;        // multi-section RoPE attention prep (image prompts: attn_prep_m)
     bool xd_sum = false;       // marker whirl_cap_xd_sum: int8 scale words carry the block sum
     bool attn_group1 = false;  // marker whirl_cap_attn_group1: attn_wsplit1 groups of one query
+    bool gdn_replay_twins = false;  // marker whirl_cap_gdn_replay_twins (v0252-gdnrep, gfx1151 set): replay-mode twins
+                                    // gdn_conv_l2_rep / gdn_abconv_rep_<T> / gdn_step_norm_rep (opt-in: gdnReplayUsable)
+    bool gdn_select = false;   // marker whirl_cap_gdn_select (v0252-e1s8, gfx1151 set): the fused DeltaNet kernels read
+                               // GdnSeg::pend != 0 as the select mode of kernels/gdn_select.h (E1 in snapshot mode)
     bool draft_window = false; // attn_wsplit* honour KvArgs::win (MTP draft window); off when the
                                // module has the marker whirl_cap_no_draft_window (no shipped module
                                // has it since gfx1151 implements the window)
@@ -631,6 +699,13 @@ template <class T>
 using PerType = std::array<T, kNTypes>;
 using Nt = std::array<PerType<Function>, kMaxSmallBatch - 1>;  // [nt - 2][type]
 
+// v0252-w4a4k2 round 2: the W4A4 fake-quant arm's weight-grid entries (kernels/gfx1151/gemm_w4a4s.hip), index = grid
+inline constexpr const char* kW4sDqNames[5] = {"w4s_dequant_f16_mxfp4", "w4s_dequant_f16_mxfp4_w1", "w4s_dequant_f16_mxfp4_w1e",
+                                               "w4s_dequant_f16_mxfp4_w1d", "w4s_dequant_f16_mxfp4_wb"};
+// round 3: the gain twins (extra arg const float* gain: one per row) and the gain-terms kernel w4s_gain_terms(W, rb, ncols,
+// nrows, grid, double* num, double* den)
+inline constexpr const char* kW4sDqgNames[5] = {"w4s_dequant_f16_mxfp4_gn", "w4s_dequant_f16_mxfp4_w1_gn", "w4s_dequant_f16_mxfp4_w1e_gn",
+                                                "w4s_dequant_f16_mxfp4_w1d_gn", "w4s_dequant_f16_mxfp4_wb_gn"};
 struct MatmulKernels {
     using F = Function;
     bool gv_grp = false;  // gemvq_<T> / ggemv* take GvArgs (gemv_grouped_abi present)
@@ -642,6 +717,9 @@ struct MatmulKernels {
     // gemvh2_<T> on f32 x, each element rounded to f16 in the B load exactly as f32_to_f16 does (no conversion launch);
     // no f16 entry (f16 weights keep f32_to_f16 + gemvh). Chosen by ops::gemvhF32 (WHIRL_GEMVH_F32)
     PerType<F> gemvhf{}, gemvhf2{};
+    // v0252-8sdec (optional, gfx1151 code object only): gemvhg_<T>, the grouped gemvh_<T> (GvArgs, n <= 16), chosen by
+    // ops::chooseGemvhGroup (WHIRL_GEMVH_GRP)
+    PerType<F> gemvhg{};
     Nt gemvq_nt{}, gemvq_nt_g{};
     std::array<Nt, 2> gemvq_mr{}, gemvq_mr_g{};      // [R/2 - 1][nt - 2][type], R = 2, 4
     std::array<Nt, kNGemvw> gemvw{}, gemvw_g{};      // [v][nt - 2][type], v = 1..8
@@ -663,6 +741,30 @@ struct MatmulKernels {
     std::array<F, kGemmFqCfgs.size()> gemmfq{};  // gemmfq_<kGemmFqNames[i]>_mxfp4 (gfx1151 code object; null elsewhere)
     std::array<F, kGemmFqCfgs.size()> gemmfq_grp{};  // v0252-8sbadopt: the slot's g8 twin (gemmFqNames; null: none / WHIRL_FQ_RASTER set)
     F gemmh_f16{}, gemmhh_f16{};
+    // v0252-w4a4k2 (PLAN V1-144 K2; gfx1151 code object only, kernels/gfx1151/gemm_w4a4s.hip): the W4A4 fake-quant research
+    // arm (numerics flag w4a4_sim, fast only): w4s_dequant_f16_mxfp4 (dequant_f16 ABI, re-quantized int4 grid per 32) and
+    // w4s_quant_x16(X, Xq, u64 nblk, i32 mse) (per-32 int4 round trip of f16 activations); null elsewhere
+    // round 2: w4s_dq[g] = the weight grid g (kW4sDqNames; 0 = w, 1 = w1, 2 = w1e, 3 = w1d, 4 = wb)
+    std::array<F, 5> w4s_dq{};
+    std::array<F, 5> w4s_dqg{};  // round 3: kW4sDqgNames (gain per row)
+    F w4s_gterms{};               // round 3: w4s_gain_terms
+    F w4s_qx{};
+    // v0252-w4a4p (PLAN V1-144 round 1; gfx1151 code object only, kernels/gfx1151/gemm_w4a4q.hip): the PRODUCT W4A4 iu4 GEMM
+    // (numerics flag w4a4_sim bit w4a4_iu4, WHIRL_W4A4=1, fast only): w4q_wconv_mxfp4(W, rb, Wq, Ws, ncols, nrows, gain) (once per
+    // matrix), w4q_quant_x(X, Xq, Xs, u64 nblk), w4q_gemm(Wq, Ws, Xq, Xs, Y, ncols, nrows, n_tok, acc, h16); null elsewhere
+    F w4q_wc{}, w4q_qx{}, w4q_gemm{};
+    // round 2 (WHIRL_W4A4=2 / 3, the LUT form, no weight copy): w4q_quant_xm(X, Xq, Xs, u64 nblk) (MXFP4 nibble order),
+    // w4q_gemm_m(W, u64 rb, gain, Xq, Xs, Y, ncols, nrows, n_tok, acc, h16) (reads the MXFP4 matrix); null outside gfx1151
+    F w4q_qxm{}, w4q_gemm_m{};
+    // round 2b (WHIRL_W4A4=4): w4q_gemm_m2 = w4q_gemm_m's arguments, 512 threads x 256 tokens; grid (ceil(n / 256), nrows / 128)
+    F w4q_gemm_m2{};
+    // round 3 (v0252-w4a4r3, WHIRL_W4A4=5): w4q_gemm_m8 = w4q_gemm_m's arguments, tile and grid (ceil(n / 128), nrows / 128) x 256,
+    // per-32-block loop rolled (192 VGPRs); null outside gfx1151
+    F w4q_gemm_m8{};
+    // v0252-w4a4lut (WHIRL_W4A4=6): w4q_gemm_mp = w4q_gemm_m's arguments, tile and grid, the level remap of the A panel in the
+    // compute phase instead of the barrier-serialized store phase (same bits); null outside gfx1151. The kt-bench probes
+    // w4q_kt_probe_m_pipe / _m_nolut of the same object are NOT loaded here (whirl-kernel-test looks them up by name)
+    F w4q_gemm_mp{};
     // activation converters of the GEMV / GEMM inputs
     F f32_to_f16{}, quantize_q8{}, qact_fp8{}, qact_fp8t{};
 
@@ -679,8 +781,16 @@ struct AttnKernels {
     F attn_decode{}, kv_store{}, attn_split{}, attn_combine{}, attn_prep{}, attn_combine_q8{};
     F attn_wsplit1{}, attn_wsplit2{}, attn_prefill_wmma{}, attn_kx{};
     F attn_dq4{};  // q4 KV decode / verify (gfx1151 / gfx1201; null if not built): attn_wsplit1 arguments, 256 threads
+    // v0252-8sq4 (F8 order): gfx1151 attn_dq4 with the gfx1201 block order (verify row fastest: the rows of one (head, split)
+    // share K / V tiles in L2); same arguments, grid and partials as attn_dq4. Null on gfx1201 (its attn_dq4 has that order)
+    F attn_dq4o{};
     F attn_ws4{};  // gfx1151 4-wave pipelined attn_wsplit1 (same arguments / bits, one query per group): decode rows (WHIRL_ATTN_WS4=0: old path)
     F attn_ws4g[3]{};  // gfx1151 multi-row verify, CG 1..3 tiles (attn_ws4g{1,2,3}[_q8]; 256 threads, grid.x = n_kv x column groups)
+    // v0252-8sws (PLAN V1-88 on gfx1151): attn_ws4_q8 / attn_ws4g<cg>_q8 with the split constant kWs4SplitCounts[i] in place of
+    // 64 (names ws4SplitName; same arguments / threads / partial layout, grid.y = that count); q8 / q8h KV only, null otherwise
+    // and on gfx1201. Balance / fast only through ops::ws4SplitCount (another key partition = another combine order)
+    F attn_ws4_sp[2]{};
+    F attn_ws4g_sp[2][3]{};
     // v0252-ws4r97b (PLAN V1-87): gfx1201 4-wave pipelined attn_wsplit1 / attn_wsplit2 (same arguments / groups / grid /
     // 128 threads / bits; kt ws4r): [0] plain attn_ws4r{1,2}, [1] b attn_ws4r{1,2}b, with the _q8 suffix for q8 / q8h KV;
     // null for q8v / q4 KV and on gfx1151 (ops::attnWs4rFor, device::Profile::attn_ws4r_q8 / _f16, WHIRL_ATTN_WS4R)
@@ -698,6 +808,23 @@ struct AttnKernels {
     // KG-3 (gfx1151): q8 / q8h / q4 prefill on dequantized rows: the f16 attn_prefill_wmma and its
     // key-range variant attn_prefill_wmma_s (softmax state carried; null when not in the code object)
     F attn_pwf{}, attn_pws{};
+    // v0252-8sfp (PLAN V1-144): their int4 Q.K^T forms attn_prefill_wmma_i4 / _s_i4 (gfx1151 v_wmma_i32_16x16x16_iu4,
+    // same arguments / grid / block; not bitwise: numerics flag attn_i4qk, fast only; null unless both are in the object)
+    F attn_pwf_i4{}, attn_pws_i4{};
+    // v0252-8sattn3 (PLAN V1-148): their second form attn_prefill_wmma_i4p / _s_i4p (int4 Q codes in LDS + K / V register
+    // prefetch; bit-identical to the pair above; numerics flag attn_i4pf, fast opt-in; null unless both are in the object)
+    F attn_pwf_i4p{}, attn_pws_i4p{};
+    // v0252-attnlat (PLAN V1-148): attn_pfx_f16r, attn_prefill_wmma with all 13 K / V loads of a key step in one clause (same
+    // arguments / grid / block / bits; 32-bit byte offsets: K / V buffers below 4 GiB, ops::attnPfxPick); gfx1151 object only;
+    // numerics flag attn_pfx (opt-in, every mode)
+    F attn_pfx{};
+    // v0252-strixc2 (PLAN V1-09): the balance-mode prefill attention from strix-llama.cpp fattn-rdna35 (gfx1151 only, null
+    // elsewhere): NCOLS2 = 2 / 4 / 8 query heads of one KV head per column group, f16 K / V (the cache or the KG-3 copy),
+    // the attn_prefill_wmma arguments; not bitwise (ops::attnSxFor, numerics flag attn_sx: balance only)
+    F attn_sx2{}, attn_sx4{}, attn_sx8{};
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> = attn_sx<NP> without the key < kv_end select at the K / V load (same
+    // arguments, grid, block and bits; gfx1151 object only; ops::attnSxFor with the numerics flag attn_sxn, the 8060S default)
+    F attn_sxn2{}, attn_sxn4{}, attn_sxn8{};
     // vision: attn_prep with multi-section RoPE positions (image prompts; KV-format
     // variant like attn_prep) and set_rpos(rpos, Rpos16 tab, n). Optional.
     F attn_prep_m{}, set_rpos{};
@@ -728,6 +855,23 @@ struct MoeKernels {
     // balance / fast candidates (f16 expert outputs; atomic scatter)
     std::array<F, kMoepDnN> moep_dh{}, moep_dhc{}, moep_da{};
     F moe_combine4h{};
+    // v0252-8smoe2 (optional, gfx1151, opt-in): C = gemm_moepdhs_<v> (gemm_moepdh with the coalesced f16 store, same bits);
+    // E = the fused-dequant twins gemm_moepfq{gu,dn,dh,dhs,da}_<v> (the gemmfq main loop, same bits as the base kernel;
+    // null for the variants without one lane per MXFP4 sub-block)
+    std::array<F, kMoepDnN> moep_dhs{};
+    std::array<F, kMoepGuN> moep_fq_gu{};
+    std::array<F, kMoepDnN> moep_fq_dn{}, moep_fq_dh{}, moep_fq_dhs{}, moep_fq_da{};
+    // v0252-8sdet (optional, gfx1151, opt-in COMB 6, fast): gemm_moepdi_<v> (i32 fixed-point combine fused into the down
+    // projection, order-independent) and moe_fix_zero (clears its sums + counters)
+    std::array<F, kMoepDnN> moep_di{};
+    // v0252-8sdet round 3: the fused-dequant twin gemm_moepfqdi_<v> (moe_prefill_fq.hip; null where gemm_moepfqdn_<v> is null)
+    std::array<F, kMoepDnN> moep_fq_di{};
+    F moe_fix_zero{};
+    // v0252-f5 moeskip (optional, fast; kernels/moe_skip.hip, kernels/gfx1151/moe_skip.hip, kernels/shared/moe_skip.h)
+    F moe_topk_skip{}, moe_skip_apply{}, moe_route_skip{}, moe_combine_skip{};  // both code objects
+    F moe_gu_skip_mx{}, moe_down_skip_mx{};    // generic MXFP4 decode experts (moe_gu_skip_mxfp4 / moe_down_skip_mxfp4), both
+    F moe_gu_skip_mxw{}, moe_down_skip_mxw{};  // whole-block MXFP4 decode experts (moe_gu_skip_mxfp4w / ...w), gfx1201
+    F moe_tiles_skip{}, moe_combine4_skip{};   // gfx1151 (the moe_tiles / moe_combine4 paths)
 };
 
 struct DeltaNetKernels {
@@ -737,6 +881,15 @@ struct DeltaNetKernels {
     F gdn_chunk_prep{}, gdn_chunk_scan{}, gdn_wprep{}, gdn_wscan8{}, gdn_sx_prep{}, gdn_sx_scan{};
     F gdn_conv_par{}, gdn_conv_state{}, gdn_ab_q8_0{}, gdn_conv_l2{}, gdn_step_norm{};
     F gdn_conv_l2n{}, gdn_conv_l2n_h{}, gdn_conv_state_h{};
+    // v0252-e1s8 round 2: the select-mode twins of gdn_conv_l2 / gdn_abconv_<T> / gdn_step_norm (gfx1151 object only,
+    // kernels/gfx1151/gdn_select.hip; Caps::gdn_select): launched only for a select verify (Context::gdnDecodeFns)
+    PerType<F> gdn_abconv_sel{};
+    F gdn_conv_l2_sel{}, gdn_step_norm_sel{};
+    // v0252-gdnrep: the replay-mode twins of gdn_conv_l2 / gdn_abconv_<T> / gdn_step_norm (gfx1151 object only,
+    // kernels/gfx1151/gdn_replay.hip; Caps::gdn_replay_twins): launched only for a replay segment table (Context::isReplayTwin)
+    // and the replay commit (Context::replayCommitFns)
+    PerType<F> gdn_abconv_rep{};
+    F gdn_conv_l2_rep{}, gdn_step_norm_rep{};
 };
 
 // norms, activations (also the fused activation outputs of the FFN), embedding rows, sampling / drafting,
@@ -760,6 +913,14 @@ struct MiscKernels {
     F rmsnorm_x8t{}, silu_mul_x8t{}, silu_mul_x8ht{}, gated_norm_x8t{}, gated_norm_x8ht{};
     F topk_rows{};
     F argmax_rank_rows_to{};  // optional (v0252-f1 relaxacc one-pass check; null: relaxacc greedy keeps topk_rows)
+    F silu_mul_x8w{}, silu_mul_x8w4{};  // optional (v0252-silu, gfx1201): silu_mul_x8h for short rows, one wave per row
+    F spec_accept_rows{};     // optional (feat026-acc, ported by v0252-e1p1; null: the host makes the accept decision)
+    // optional (v0252-e1p1b, E1 next-cycle inputs on the device, kernels/e1_inputs.hip; null: no E1 path)
+    F set_rows_dp{}, rmsnorm_q8_rows_dv{};
+    F argmax_rows_to_mb{}, argmax_rank_rows_to_mb{};
+    // optional (v0252-e1fast, gfx1151 object only, kernels/gfx1151/spec_accept_relax.hip; null: relaxacc cycles keep the host decision
+    // and never run the E1 lookahead)
+    F spec_accept_relax_rows{};  // optional (v0252-f1arg multi-block twins, gfx1201 only)
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {
@@ -776,6 +937,15 @@ struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, Mi
     // std::invalid_argument when the module lacks that format, see Caps).
     static KernelTable load(const hip::Module& m, KvFormat kv);
 };
+
+// v0252-gdnrep (PLAN V1-136): whether a DeltaNet verify may replay kept rows with this table. The shipping fused entries
+// replay (gfx1201, Caps::gdn_replay: replay is the default there, as before), or the replay twins do (gfx1151, the marker
+// Caps::gdn_replay_twins and the conv / step twins loaded) when the run asked for replay explicitly (WHIRL_GDN_REPLAY=1,
+// settings::gdnReplayExplicit; the gfx1151 default stays snapshot mode).
+inline bool gdnReplayUsable(const KernelTable& k, bool explicit_on) {
+    if (k.caps.gdn_replay) return true;
+    return explicit_on && k.caps.gdn_replay_twins && k.gdn_conv_l2_rep != nullptr && k.gdn_step_norm_rep != nullptr;
+}
 
 // Kernel names (for diagnostics and for kernels outside the table, e.g. the
 // probe / bench kernels).

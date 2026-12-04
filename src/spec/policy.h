@@ -40,6 +40,56 @@ struct MtpDefaults {
 // Per-device defaults: gfx1201 (R9700) is the reference; gfx1151 (Radeon 8060S, UMA,
 // bandwidth-bound decode) has its own values measured on that device.
 MtpDefaults mtpDefaults(bool moe, hip::Arch arch = device::k_default_arch);
+// v0252-e1def (PLAN V1-93): the WHIRL_E1 value of a server that does not set it, for the model class on this code object
+// (device::Profile::e1_dense / e1_moe: 2 = the one-cycle lookahead for MoE models on the R9700, 0 elsewhere)
+std::uint32_t e1Default(bool moe, hip::Arch arch = device::k_default_arch);
+// v0252-e1len (PLAN V1-93): the context length (a slot's prompt + what it has generated so far) at or ABOVE which the
+// DEFAULT E1 of e1Default does not run. An explicitly set WHIRL_E1 is unaffected (the user's order runs at every
+// length).
+// Measured on ONE release build (branch v0252-b5 @40b0506, Ornith-1.5-35B-A3B MXFP4, R9700 gfx1201, -np 1, 4 rounds at
+// 8k/32k/64k and 2 at 128k/256k, verdicts by progress/tools/verdict.py under ADR-0019; data
+// scratch/v0252_dx256k/ab_e1_curve_ornith.tsv and ab_e1_ornith_256k.tsv, experiment
+// v0252-e1long:regression-root-cause). Turning this default OFF changed balance decode tok/s by:
+//     8192  -3.77 % +-3.59 LOSS (the default is genuinely BETTER there)   32768  +1.56 % +-2.82 OPEN
+//     65536 +18.13 % +-5.48 GAIN   131072 +32.07 % +-5.72 GAIN   262144 +49.88 % +-5.72 GAIN
+//     (precise 262144 +42.28 % +-4.04 GAIN; prefill FLAT +0.02 % +-0.10 in every cell)
+// The value is therefore the SMALLEST measured length at which keeping the default is PROVEN harmful: 65536. It is not
+// widened to 32768, whose cell is OPEN rather than proven (ADR-0019 forbids a hand-written band), and it is not lowered,
+// because 8192 proves the default helps below it. Cause (same experiment): the fixed per-cycle boundary idle the
+// lookahead removes is a shrinking share of a cycle whose attention over the KV grows with the length, while the
+// lookahead's own per-cycle cost grows with it - so the sign flips with length and one global default cannot be right.
+inline constexpr std::uint32_t e1_default_ctx_max = 65536;
+// v0252-e1s8 round 2: the boundary of THIS code object (device::Profile::e1_ctx_max: the R9700 row = e1_default_ctx_max
+// above, the 8060S row its own measured value); whirl-server gives it to the default (server::e1DefaultCtxMax)
+std::uint32_t e1CtxMax(hip::Arch arch = device::k_default_arch);
+// v0252-e1fast (PLAN V1-93 P3): the same two for FAST mode (device::Profile::e1_moe_fast / e1_ctx_max_fast; MoE only, dense 0)
+std::uint32_t e1DefaultFast(bool moe, hip::Arch arch = device::k_default_arch);
+std::uint32_t e1CtxMaxFast(hip::Arch arch = device::k_default_arch);
+// v0252-swe1: the context limit of a DENSE model's default in every mode (device::Profile::e1_ctx_max_dense; whirl-server gives it
+// to e1DefaultCtxMax for a dense model). e1DefaultFast(false, arch) is device::Profile::e1_dense_fast.
+std::uint32_t e1CtxMaxDense(hip::Arch arch = device::k_default_arch);
+// v0252-gdnrepbd: the numerics mode as the DeltaNet replay default needs it (numerics::Mode's order; spec.policy does not
+// include whirl/numerics.h - no such module edge - so whirl-server converts with gdnModeOf in server_main.cpp)
+enum class GdnMode : std::uint8_t { precise, balance, fast };
+// v0252-gdnrep round 2 / v0252-gdnrepbd (PLAN V1-136): whether the DeltaNet verify replays when WHIRL_GDN_REPLAY is not set
+// (whirl-server gives it to settings::gdnReplayOptin). Never for a MoE model or with WHIRL_E1 set (the user's lookahead order
+// keeps snapshot mode). FAST: device::Profile::gdn_replay_dense_fast, only where no fast E1 default runs (screen gdnrep-sf
+// 20261130-2026, Swift fast tg2048 +4.57 % +-3.05). BALANCE: device::Profile::gdn_replay_dense_balance - replay wins over the
+// dense E1 default's SELECT mode, E1 keeps running on replay rows (screen gdnrep-sb 12-01 13:18, Swift balance tg8192
+// +3.04 % +-2.40; cells gdnrepb-def / gdnrepb-long). PRECISE: never. Evidence: speed_defaults.tsv gdn-replay-dense-*-gfx1151.
+// The ONE place the default is decided: a context-length bound, if a cell asks for one, goes here.
+bool gdnReplayDefault(bool moe, GdnMode mode, bool e1_set, hip::Arch arch = device::k_default_arch);
+// v0252-gdnrepbd: the load line saying which DeltaNet verify runs and what the E1 lookahead does with it, and why ("" when the
+// code object has no choice: gfx1201 replays through its shipping entries; a build without twins runs snapshot sets only)
+struct GdnVerifyIn {
+    bool choice = false;      // the code object can run either (Caps::gdn_replay_twins, not Caps::gdn_replay)
+    bool wanted = false;      // Context::gdn_replay_optin (settings::gdnReplayOptin of the default)
+    bool replay = false;      // Context::gdn_replay after the load
+    bool env_set = false;     // WHIRL_GDN_REPLAY set
+    bool e1_set = false;      // WHIRL_E1 set
+    std::uint32_t e1 = 0;     // the E1 the server runs (EngineOptions::e1)
+};
+std::string gdnVerifyLine(const GdnVerifyIn& in);
 
 // ---- draft-head vocabulary subset (T5-1b): WHIRL_DRAFT_VOCAB = 48k | 64k | <file> | off | N
 // File for a WHIRL_DRAFT_VOCAB value: "48k" / "64k" / ... -> <dir>/subset_48k.bin, anything else

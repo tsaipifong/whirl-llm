@@ -49,11 +49,14 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>  // v0252-e1p1: spec_acc_tests.inc reads the env table / docs / server_main sources
 #include <functional>
 #include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <regex>  // v0252-e1p1b-fix: spec_acc_tests.inc reads the spec-acc stats line fields by their labels
 #include <set>
 #include <sstream>
 #include <string>
@@ -4701,6 +4704,11 @@ void testSampling() {
     CHECK_EQ(srv.model().poison(), 0u);
 }
 
+// v0252-e1p1 (PLAN V1-93 P1a): WHIRL_SPEC_ACC, the device accept decision (port of feat026-acc / feat026-acc-r1)
+#include "spec_acc_tests.inc"
+// v0252-e1p1b (PLAN V1-93 P1b): WHIRL_E1, the next cycle's inputs on the device (synchronous cycle)
+#include "e1_inputs_tests.inc"
+
 // stop strings and end-of-turn
 void testStopAndEos() {
     ServerSetup su = baseSetup();
@@ -7583,8 +7591,12 @@ void testServerKvSsdDirEnv() {
 void testServerHelpBody() {
     using namespace c1a_args;
     const std::string_view body(kHelpBody);
-    CHECK_EQ(body.size(), std::size_t{6669});
-    CHECK_EQ(fnv1a(body), 0xf3f8420410023c7aull);
+    // v0252-ornkv2 (2026-11-12): "MoE f16 KV" -> "MoE f16 KV (8060S: q8h)" in the mode help (+13 bytes; int8 KV for MoE
+    // models in balance on the Radeon 8060S). Was 6669 / 0xf3f8420410023c7a; the new values are computed from the literal
+    // (scratch\v0252_ornkv2\helppin.py, which gives the old pair on the old text).
+    CHECK_EQ(body.size(), std::size_t{6682});
+    CHECK_EQ(fnv1a(body), 0x8ab608283875d8ddull);
+    CHECK(body.find("decode activations; MoE f16 KV (8060S: q8h); --precise: f16/f32 activations,\n") != std::string_view::npos);
     CHECK(body.starts_with("Loads a qwen35 / qwen35moe GGUF model on the GPU"));
     CHECK(body.ends_with("  -V, --version            show the version\n"));
 }
@@ -8626,6 +8638,11 @@ void testTierBridgeRestore() {
 }
 
 }  // namespace
+
+#include "e1_ahead_tests.inc"  // v0252-e1p1c (E1 one-cycle lookahead, WHIRL_E1=2); after the helpers it uses
+#include "e1_snap_tests.inc"   // v0252-e1s8 (the lookahead in DeltaNet snapshot mode, gfx1151); after e1_ahead_tests.inc
+#include "e1_fast_tests.inc"   // v0252-e1fast (the lookahead in fast mode: relaxacc decided on the device); after e1_snap_tests.inc
+#include "e1_swift_tests.inc"  // v0252-swe1 (the lookahead for dense models: clamp instead of drain); after e1_fast_tests.inc
 
 // arch024 S10 (M8): thread ownership. FakeLoop is a thread that owns an EngineThread the way runLoop does (enter at the
 // start, leave at the end) and runs the calls given to it.
@@ -9904,6 +9921,7 @@ int main(int argc, char** argv) {
         {"spec_rules_d4", r12b::testRulesD4},
         {"spec_rules_d6", r12b::testRulesD6},
         {"spec_rules_d8", r12b::testRulesD8},
+        {"spec_rules_ahead", r12b::testRulesAhead},  // v0252-e1p1c
         {"spec_rules_d14", r12b::testRulesD14},
         {"spec_rules_d16", r12b::testRulesD16},  // arch025-lane1
         {"spec_rules_d17", r12b::testRulesD17},
@@ -9936,6 +9954,30 @@ int main(int argc, char** argv) {
         {"supersede_compress", testSupersedeCompressCuts},
         {"sampling", testSampling},
         {"stop_eos", testStopAndEos},
+        {"spec_acc_modes", testSpecAccModes},  // v0252-e1p1 (feat026-acc port)
+        {"spec_acc_reads", testSpecAccReads},
+        {"spec_acc_r1_counters", testSpecAccR1Counters},
+        {"spec_acc_r1_env", testSpecAccR1Env},
+        {"e1_inputs_sync", testE1InputsSync},  // v0252-e1p1b (E1 device inputs)
+        {"e1_inputs_fallback", testE1InputsFallback},
+        {"e1_inputs_env", testE1InputsEnv},
+        {"e1_ahead_equal", testE1AheadEqual},  // v0252-e1p1c (E1 one-cycle lookahead)
+        {"e1_ahead_end", testE1AheadEnd},
+        {"e1_ahead_order", testE1AheadOrder},
+        {"e1_ahead_drain", testE1AheadDrain},
+        {"e1_ahead_fallback", testE1AheadFallback},
+        {"e1_ahead_env", testE1AheadEnv},
+        {"e1_ahead_len", testE1AheadLen},  // v0252-e1len (the length-aware default)
+        {"e1_snap_rule", testE1SnapRule},  // v0252-e1s8 (the lookahead in DeltaNet snapshot mode)
+        {"e1_snap_ahead", testE1SnapAhead},
+        {"e1_snap_gate", testE1SnapGate},
+        {"e1_fast_rule", testE1FastRule},  // v0252-e1fast (PLAN V1-93 P3)
+        {"e1_fast_ahead", testE1FastAhead},
+        {"e1_fast_gate", testE1FastGate},
+        {"e1_swift_rule", testE1SwiftRule},  // v0252-swe1 (PLAN V1-93 / V1-136)
+        {"e1_swift_ahead", testE1SwiftAhead},
+        {"e1_swift_log", testE1SwiftLog},
+        {"e1_swift_grow_env", testE1SwiftGrowEnv},  // v0252-swe1 round 2 (WHIRL_E1_GROW)
         {"fr_tool_truncated", testFrToolTruncated},
         {"fr_nonstream_disconnect", testFrNonStreamDisconnect},
         {"fr_pool_prefill", testFrPoolPrefill},

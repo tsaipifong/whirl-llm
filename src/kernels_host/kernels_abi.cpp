@@ -166,6 +166,8 @@ Caps Caps::probe(const hip::Module& m) {
     c.mrope = L.opt("attn_prep_m") != nullptr;
     c.xd_sum = L.opt("whirl_cap_xd_sum") != nullptr;
     c.attn_group1 = L.opt("whirl_cap_attn_group1") != nullptr;
+    c.gdn_select = L.opt("whirl_cap_gdn_select") != nullptr;  // v0252-e1s8
+    c.gdn_replay_twins = L.opt("whirl_cap_gdn_replay_twins") != nullptr;  // v0252-gdnrep
     c.draft_window = L.opt("whirl_cap_no_draft_window") == nullptr;
     return c;
 }
@@ -275,6 +277,20 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
             }
         }
         for (int ci = 0; ci < static_cast<int>(kGemmCfgs.size()); ++ci) k.gemmc[ci][i] = L.opt(gemmcName(t, ci));
+        // v0252-w4a4k2: the W4A4 fake-quant arm (gfx1151 object only; null elsewhere: the numerics flag is gfx1151-only too)
+        for (std::size_t g = 0; g < k.w4s_dq.size(); ++g) k.w4s_dq[g] = L.opt(kW4sDqNames[g]);
+        for (std::size_t g = 0; g < k.w4s_dqg.size(); ++g) k.w4s_dqg[g] = L.opt(kW4sDqgNames[g]);  // round 3
+        k.w4s_gterms = L.opt("w4s_gain_terms");
+        k.w4s_qx = L.opt("w4s_quant_x16");
+        // v0252-w4a4p: the product W4A4 iu4 GEMM (gfx1151 object only)
+        k.w4q_wc = L.opt("w4q_wconv_mxfp4");
+        k.w4q_qx = L.opt("w4q_quant_x");
+        k.w4q_gemm = L.opt("w4q_gemm");
+        k.w4q_qxm = L.opt("w4q_quant_xm");  // round 2: the LUT form
+        k.w4q_gemm_m = L.opt("w4q_gemm_m");
+        k.w4q_gemm_m2 = L.opt("w4q_gemm_m2");  // round 2b: the 256-token tile
+        k.w4q_gemm_m8 = L.opt("w4q_gemm_m8");  // round 3: the 192-VGPR LUT GEMM
+        k.w4q_gemm_mp = L.opt("w4q_gemm_mp");  // v0252-w4a4lut: the remap in the compute phase
         k.gemvq[i] = L.opt("gemvq_mxfp4");
         for (int nt = 2; nt <= kMaxSmallBatch; ++nt) {
             k.gemvq_nt[nt - 2][i] = L.opt(gemvqNtName(t, nt, false));
@@ -320,6 +336,8 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
         // v0252-c3port (feat026-moedec L1; gfx1201 code object only, no f16 entry): gemvh on f32 x
         k.gemvhf[ti(t)] = L.opt(std::string("gemvhf_") + sfx(t));
         k.gemvhf2[ti(t)] = L.opt(std::string("gemvhf2_") + sfx(t));
+        // v0252-8sdec (gfx1151 code object only, paired types): the grouped gemvh
+        k.gemvhg[ti(t)] = L.opt(std::string("gemvhg_") + sfx(t));
     }
     // Small-batch GEMM (absent configurations stay null).
     for (QType t : {QType::q8_0, QType::q3_k, QType::q4_k, QType::q5_k, QType::q6_k, QType::iq4_nl, QType::iq3_s,
@@ -381,6 +399,7 @@ void loadAttn(AttnKernels& k, const Loader& L, KvFormat kv) {
         k.attn_wsplit1 = L.opt("attn_wsplit1_q4");
         k.attn_wsplit2 = L.opt("attn_wsplit2_q4");
         k.attn_dq4 = L.opt("attn_dq4");
+        k.attn_dq4o = L.opt("attn_dq4o");  // v0252-8sq4 (gfx1151 object only)
     } else if (kv == KvFormat::q8 || kv == KvFormat::q8h) {
         k.attn_decode = L.req("attn_decode_q8");
         k.kv_store = L.req("kv_store_q8");
@@ -395,6 +414,12 @@ void loadAttn(AttnKernels& k, const Loader& L, KvFormat kv) {
     k.attn_ws4 = L.opt(std::string("attn_ws4") + kvs);  // gfx1151 only (no q8v variant)
     if (kv == KvFormat::f16 || kv == KvFormat::q8 || kv == KvFormat::q8h)  // gfx1151 only (f16 / int8 K/V)
         for (int cg = 1; cg <= 3; ++cg) k.attn_ws4g[cg - 1] = L.opt(std::string("attn_ws4g") + std::to_string(cg) + (kv == KvFormat::f16 ? "" : "_q8"));
+    // v0252-8sws: the gfx1151 q8 / q8h attn_ws4 / attn_ws4g at the other split constants (ops::ws4SplitCount)
+    if (kv == KvFormat::q8 || kv == KvFormat::q8h)
+        for (int i = 0; i < 2; ++i) {
+            k.attn_ws4_sp[i] = L.opt(ws4SplitName(0, kWs4SplitCounts[i]));
+            for (int cg = 1; cg <= 3; ++cg) k.attn_ws4g_sp[i][cg - 1] = L.opt(ws4SplitName(cg, kWs4SplitCounts[i]));
+        }
     // v0252-ws4r97b: gfx1201 attn_ws4r (f16 and the int8 K/V layout of q8 / q8h only; no q8v / q4 variant)
     if (kv == KvFormat::f16 || kv == KvFormat::q8 || kv == KvFormat::q8h) {
         const std::string s = kv == KvFormat::f16 ? "" : "_q8";
@@ -430,6 +455,23 @@ void loadAttn(AttnKernels& k, const Loader& L, KvFormat kv) {
         // gfx1151 (KG-3): the f16 attn_prefill_wmma (on dequantized rows) and its key-range variant
         k.attn_pws = L.opt("attn_prefill_wmma_s");
         if (k.attn_pws != nullptr) k.attn_pwf = L.opt("attn_prefill_wmma");
+        // v0252-8sfp: the fast-only int4 Q.K^T pair (both or neither)
+        k.attn_pws_i4 = L.opt("attn_prefill_wmma_s_i4");
+        if (k.attn_pws_i4 != nullptr) k.attn_pwf_i4 = L.opt("attn_prefill_wmma_i4");
+        if (k.attn_pwf_i4 == nullptr) k.attn_pws_i4 = nullptr;
+        // v0252-8sattn3: the int4 Q-in-LDS + prefetch pair (both or neither)
+        k.attn_pws_i4p = L.opt("attn_prefill_wmma_s_i4p");
+        if (k.attn_pws_i4p != nullptr) k.attn_pwf_i4p = L.opt("attn_prefill_wmma_i4p");
+        if (k.attn_pwf_i4p == nullptr) k.attn_pws_i4p = nullptr;
+        // v0252-attnlat: the one-clause f16 prefill attention (opt-in, ops::attnPfxPick)
+        k.attn_pfx = L.opt("attn_pfx_f16r");
+        // v0252-strixc2: f16 entries for every KV format (the f16 cache, or the KG-3 f16 copy of q8 / q8h keys)
+        k.attn_sx2 = L.opt("attn_sx2");
+        k.attn_sx4 = L.opt("attn_sx4");
+        k.attn_sx8 = L.opt("attn_sx8");
+        k.attn_sxn2 = L.opt("attn_sxn2");  // v0252-attnsx
+        k.attn_sxn4 = L.opt("attn_sxn4");
+        k.attn_sxn8 = L.opt("attn_sxn8");
     }
     // vision: multi-section RoPE attention prep (same KV-format choice as attn_prep)
     k.attn_prep_m = L.opt(kv == KvFormat::q8v ? "attn_prep_m_q8v" : kv == KvFormat::q8h ? "attn_prep_m_q8h" : kv == KvFormat::q8 ? "attn_prep_m_q8" : kv == KvFormat::q4 ? "attn_prep_m_q4" : "attn_prep_m");
@@ -498,9 +540,31 @@ void loadMoe(MoeKernels& k, const Loader& L) {
         k.moep_dh[v] = L.opt(std::string("gemm_moepdh_") + kMoepDn[v].name + "_mxfp4");
         k.moep_dhc[v] = L.opt(std::string("gemm_moepdhc_") + kMoepDn[v].name + "_mxfp4");
         k.moep_da[v] = L.opt(std::string("gemm_moepda_") + kMoepDn[v].name + "_mxfp4");
+        // v0252-8smoe2 (C / E; opt-in twins, same bits)
+        k.moep_dhs[v] = L.opt(std::string("gemm_moepdhs_") + kMoepDn[v].name + "_mxfp4");
+        k.moep_fq_dn[v] = L.opt(std::string("gemm_moepfqdn_") + kMoepDn[v].name + "_mxfp4");
+        k.moep_fq_dh[v] = L.opt(std::string("gemm_moepfqdh_") + kMoepDn[v].name + "_mxfp4");
+        k.moep_fq_dhs[v] = L.opt(std::string("gemm_moepfqdhs_") + kMoepDn[v].name + "_mxfp4");
+        k.moep_fq_da[v] = L.opt(std::string("gemm_moepfqda_") + kMoepDn[v].name + "_mxfp4");
+        k.moep_di[v] = L.opt(std::string("gemm_moepdi_") + kMoepDn[v].name + "_mxfp4");  // v0252-8sdet (COMB 6)
+        k.moep_fq_di[v] = L.opt(std::string("gemm_moepfqdi_") + kMoepDn[v].name + "_mxfp4");  // v0252-8sdet round 3 (COMB 6, fq twin)
     }
+    k.moe_fix_zero = L.opt("moe_fix_zero");  // v0252-8sdet (COMB 6)
+    for (int v = 0; v < kMoepGuN; ++v) k.moep_fq_gu[v] = L.opt(std::string("gemm_moepfqgu_") + kMoepGu[v].name + "_mxfp4");  // v0252-8smoe2 (E)
     k.moe_combine4 = L.opt("moe_combine4");
     k.moe_combine4h = L.opt("moe_combine4h");
+    // v0252-f5 moeskip (fast; all optional): routing / grouping / combine twins (both code objects), the generic MXFP4 decode
+    // twins (both), the whole-block twins (gfx1201), the 64-token list and float4 combine twins (gfx1151)
+    k.moe_topk_skip = L.opt("moe_topk_skip");
+    k.moe_skip_apply = L.opt("moe_skip_apply");
+    k.moe_route_skip = L.opt("moe_route_skip");
+    k.moe_combine_skip = L.opt("moe_combine_skip");
+    k.moe_gu_skip_mx = L.opt("moe_gu_skip_mxfp4");
+    k.moe_down_skip_mx = L.opt("moe_down_skip_mxfp4");
+    k.moe_gu_skip_mxw = L.opt("moe_gu_skip_mxfp4w");
+    k.moe_down_skip_mxw = L.opt("moe_down_skip_mxfp4w");
+    k.moe_tiles_skip = L.opt("moe_tiles_skip");
+    k.moe_combine4_skip = L.opt("moe_combine4_skip");
     for (QType t : {QType::q4_k, QType::q5_k, QType::q6_k, QType::q8_0, QType::iq4_xs, QType::iq4_nl, QType::q3_k, QType::iq3_s,
                     QType::mxfp4}) {
         k.moe_gu_f[ti(t)] = L.opt(std::string("moe_gu_f_") + sfx(t));
@@ -535,6 +599,8 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         const std::string s = sfx(t);
         k.gdn_ab[ti(t)] = L.req("gdn_ab_" + s);
         k.gdn_abconv[ti(t)] = L.opt("gdn_abconv_" + s);
+        k.gdn_abconv_sel[ti(t)] = L.opt("gdn_abconv_sel_" + s);  // v0252-e1s8 round 2
+        k.gdn_abconv_rep[ti(t)] = L.opt("gdn_abconv_rep_" + s);  // v0252-gdnrep
     }
     static constexpr Named optional[] = {
         {&KernelTable::gdn_wprep, "gdn_wprep"},
@@ -542,12 +608,18 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_sx_prep, "gdn_sx_prep"},
         {&KernelTable::gdn_sx_scan, "gdn_sx_scan"},
         {&KernelTable::gdn_gates_ba, "gdn_gates_ba"},
+        {&KernelTable::gdn_conv_l2_sel, "gdn_conv_l2_sel"},      // v0252-e1s8 round 2 (gfx1151)
+        {&KernelTable::gdn_step_norm_sel, "gdn_step_norm_sel"},  // v0252-e1s8 round 2 (gfx1151)
+        {&KernelTable::gdn_conv_l2_rep, "gdn_conv_l2_rep"},      // v0252-gdnrep (gfx1151)
+        {&KernelTable::gdn_step_norm_rep, "gdn_step_norm_rep"},  // v0252-gdnrep (gfx1151)
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {
         const int i = ti(QType::mxfp4);
         k.gdn_ab[i] = L.opt("gdn_ab_mxfp4");
         k.gdn_abconv[i] = L.opt("gdn_abconv_mxfp4");
+        k.gdn_abconv_sel[i] = L.opt("gdn_abconv_sel_mxfp4");  // v0252-e1s8 round 2
+        k.gdn_abconv_rep[i] = L.opt("gdn_abconv_rep_mxfp4");  // v0252-gdnrep
         static constexpr Named mx[] = {
             {&KernelTable::gdn_conv_l2n, "gdn_conv_l2n"},
             {&KernelTable::gdn_conv_l2n_h, "gdn_conv_l2n_h"},
@@ -596,6 +668,14 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::topk_rows, "topk_rows"},
         {&KernelTable::draft_sample_rows, "draft_sample_rows"},
         {&KernelTable::argmax_rank_rows_to, "argmax_rank_rows_to"},  // v0252-f1
+        {&KernelTable::silu_mul_x8w, "silu_mul_x8w"},                // v0252-silu (gfx1201 only)
+        {&KernelTable::silu_mul_x8w4, "silu_mul_x8w4"},
+        {&KernelTable::spec_accept_rows, "spec_accept_rows"},  // v0252-e1p1 (feat026-acc; null: host accept)
+        {&KernelTable::set_rows_dp, "set_rows_dp"},                // v0252-e1p1b (E1 device inputs; null: no E1 path)
+        {&KernelTable::rmsnorm_q8_rows_dv, "rmsnorm_q8_rows_dv"},  // v0252-e1p1b
+        {&KernelTable::spec_accept_relax_rows, "spec_accept_relax_rows"},  // v0252-e1fast (gfx1151 only)
+        {&KernelTable::argmax_rows_to_mb, "argmax_rows_to_mb"},  // v0252-f1arg (gfx1201 only)
+        {&KernelTable::argmax_rank_rows_to_mb, "argmax_rank_rows_to_mb"},  // v0252-f1arg (gfx1201 only)
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     k.copy_rows_map = L.opt("copy_rows_map");

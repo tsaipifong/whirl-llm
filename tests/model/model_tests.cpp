@@ -1560,9 +1560,10 @@ void testLoadEstimate() {
 void testGemvkDefault() {
     namespace kn = whirl::kernels;
     namespace dv = whirl::device;
+    // v0252-b5 round 3 (PLAN V1-91): verify width 4 joined widths 5 / 6 on v7 (Swift balance chat decode +0.78 % +-0.48)
     q::GemvR swift{};
-    swift[5] = swift[6] = 7;
-    check(dv::profile(whirl::hip::Arch::gfx1151).gemvk_dense == swift, "gemvk: 8060S dense profile row = v7 at 5 and 6 tokens only");
+    swift[4] = swift[5] = swift[6] = 7;
+    check(dv::profile(whirl::hip::Arch::gfx1151).gemvk_dense == swift, "gemvk: 8060S dense profile row = v7 at 4, 5 and 6 tokens only");
     check(q::defaultGemvK(whirl::hip::Arch::gfx1151, false) == swift, "gemvk: defaultGemvK(gfx1151, dense) = the dense row");
     check(q::defaultGemvK(whirl::hip::Arch::gfx1151, true) == q::GemvR{}, "gemvk: defaultGemvK(gfx1151, moe) = all 0 (Ornith not a default yet)");
     check(q::defaultGemvK(whirl::hip::Arch::gfx1201, false) == q::GemvR{} && q::defaultGemvK(whirl::hip::Arch::gfx1201, true) == q::GemvR{},
@@ -1578,7 +1579,16 @@ void testGemvkDefault() {
     o58[6] = 8;
     q::GemvR a5{};
     a5[5] = whirl::ops::kGemvkAuto;
-    const C cs[] = {{"off", {}}, {"0", {}}, {"5:2,6:8", o58}, {"5", a5}, {"", swift}, {"9:2,1:3", {}}, {"5:10", {}}};
+    // "5:7,6:7" = the row before round 3 (the A arm of a width-4 A/B: WHIRL_GEMV_K replaces the whole row, so "4:0" alone
+    // also turns widths 5 / 6 off)
+    q::GemvR old56{};
+    old56[5] = old56[6] = 7;
+    // v0252-gemvlds: v10 (LDS activation panel) is a variant now; 11 (= kNGemvk) is the first id past the table
+    static_assert(whirl::kernels::kNGemvk == 11, "gemvk ids 1..10: update the out-of-range case below");
+    q::GemvR lds456{};
+    lds456[4] = lds456[5] = lds456[6] = 10;
+    const C cs[] = {{"off", {}}, {"0", {}}, {"5:2,6:8", o58}, {"5", a5}, {"", swift}, {"9:2,1:3", {}}, {"5:11", {}}, {"5:7,6:7", old56}, {"4:0", {}},
+                    {"4:10,5:10,6:10", lds456}};
     for (const C& c : cs) {
         setDefault();
         q::parseGemvK(m, c.v);
@@ -1625,9 +1635,19 @@ void testGemvkDefault() {
     for (std::uint32_t n = 2; n <= 16; ++n) {
         const whirl::ops::GemvPlan p = whirl::ops::chooseGemvTile(s3, 3, n, m.k, tn);
         const bool on = n <= static_cast<std::uint32_t>(kn::kGemvkMaxNt) && p.f == &fake[n][7][1];
-        route = route && (on == (n == 5 || n == 6));
+        route = route && (on == (n >= 4 && n <= 6));
     }
-    check(route, "gemvk: the dense default routes exactly 5 / 6 tokens to ggemvk_nt<n>v7 (Model tables)");
+    check(route, "gemvk: the dense default routes exactly 4 / 5 / 6 tokens to ggemvk_nt<n>v7 (Model tables)");
+    {  // v0252-gemvlds: the screen's B arm WHIRL_GEMV_K=4:10,5:10,6:10 routes those widths to the v10 twins, 16 rows
+        q::parseGemvK(m, "4:10,5:10,6:10");
+        bool r10 = true;
+        for (std::uint32_t n = 2; n <= 16; ++n) {
+            const whirl::ops::GemvPlan p = whirl::ops::chooseGemvTile(s3, 3, n, m.k, tn);
+            const bool on = n <= static_cast<std::uint32_t>(kn::kGemvkMaxNt) && p.f == &fake[n][10][1];
+            r10 = r10 && (on == (n >= 4 && n <= 6)) && (!on || p.rows_per_block == 16);
+        }
+        check(r10, "gemvk: WHIRL_GEMV_K=4:10,5:10,6:10 routes exactly 4 / 5 / 6 tokens to ggemvk_nt<n>v10, 16 rows per block");
+    }
 }
 
 // v0251-a6bench (feat026-ggemv a1f3e35 / a4b700c, ported): the ggemv bench times every width WHIRL_GEMV_K can select
@@ -1838,6 +1858,7 @@ void testForwardSplit() {
         {"void Context::injectRows(", 3},
         // F1 dispatch.cpp
         {"void Context::mark(", 4}, {"void Context::gemvLaunch(", 4}, {"void Context::matmul(", 4}, {"void Context::gemmF16(", 4},
+        {"void Context::gemmPlanLaunch(", 4},  // v0252-pp2k2: one launch of a gemmF16 piece
         {"ops::GemmFlags Context::gemmFlags(", 4}, {"bool Context::fused(", 4},
         // F2 attn.cpp / ffn.cpp
         {"void Context::draftAttn(", 5}, {"void Context::attnBlock(", 5}, {"void Context::prefillAttn(", 5},
@@ -2142,10 +2163,10 @@ void testBaselineDumps() {
     _putenv_s("WHIRL_S0A_DUMP_T", "");
     BCHECK(!whirl::dump::dumpOnly());  // only the --dump-only argument sets it
     // bug-cli-dumponly: the commands that reach loadOrTune take --dump-only, the others refuse it (naming the command)
-    for (const char* c : {"chat", "bench", "seqtest", "golden", "serve"}) BCHECK(whirl::dump::dumpOnlyRefusal(c).empty());
-    for (const char* c : {"selftest", "devices", "dflash-check", "vis-encode"}) {
-        const std::string why = whirl::dump::dumpOnlyRefusal(c);
-        BCHECK(why.find("does not support --dump-only") != std::string::npos && why.find(c) != std::string::npos);
+    for (const char* cmd : {"chat", "bench", "seqtest", "golden", "serve"}) BCHECK(whirl::dump::dumpOnlyRefusal(cmd).empty());
+    for (const char* cmd : {"selftest", "devices", "dflash-check", "vis-encode"}) {
+        const std::string why = whirl::dump::dumpOnlyRefusal(cmd);
+        BCHECK(why.find("does not support --dump-only") != std::string::npos && why.find(cmd) != std::string::npos);
         BCHECK(why.find('\n') == std::string::npos);
     }
     BCHECK(!whirl::dump::dumpOnly());  // asking does not set it
@@ -2568,11 +2589,29 @@ void testEnvSnapshot() {
     // GPU load / at static initialisation) named here with the test that covers its value: flag() above for the
     // envFlag sites (loader.cpp MOE_*), capture / fromValues above for the raw value of the others
     const std::vector<std::string> covered = envtab::namesCovered();
-    const char* const load_only[] = {"GEMV_BITWISE_FLOAT", "CODE_OBJECT", "MOE_MXW", "MOE_WIDE", "MOE_RBF", "MOEP_GU", "MOEP_DN", "MOEP_COMB", "MOE_RFUSE", "MOE_FUSE", "GEMVH_F32", "GPU_SHARE", "GPU_WAIT", "DEVICE", "DFLASH_PROF",
+    const char* const load_only[] = {"GEMV_BITWISE_FLOAT", "CODE_OBJECT", "MOE_MXW", "MOE_WIDE", "MOE_RBF", "MOEP_GU", "MOEP_DN", "MOEP_COMB", "MOE_RFUSE", "MOE_FUSE", "GEMVH_F32", "GEMVH_GRP", "GPU_SHARE", "GPU_WAIT", "DEVICE", "DFLASH_PROF",
                                      "HEAD_GEMVX", "PREC_GEMVH", "PREC_GS",  // these three: Model::load -> forwardEnv (testForwardEnv)
                                      "FDQ8S", "FDQ8S_MIN",  // v0251-a3port: Model::load -> fdqEnv (testFdqEnv)
                                      "ATTN_KGVAR",  // v0252-c1port: numerics loadFlags, not in the exec dump (unit testKgVarFlag)
-                                     "ATTN_WS4R"};  // v0252-ws4r97b: numerics loadFlags, not in the exec dump (unit testWs4rFlag)
+                                     "ATTN_WS4R",  // v0252-ws4r97b: numerics loadFlags, not in the exec dump (unit testWs4rFlag)
+                                     "ATTN_LSPLIT",  // v0252-l2split: numerics loadFlags, not in the exec dump (unit testLsplitFlag)
+                                     "MOESKIP",  // v0252-f5: numerics loadOverrides, not in the exec dump (unit testMoeSkipPlan)
+                                     "ARGMAX_MB",  // v0252-f1arg3: Model::load -> Context::argmaxMbMode (iso forward.mtp_verify argmax_mb)
+                                     "ATTN_SX",  // v0252-strixc2: numerics loadFlags, not in the exec dump (unit testAttnSxFlag)
+                                     "ATTN_I4QK",  // v0252-8sfp: numerics loadFlags, not in the exec dump (unit testAttnI4qkFlag)
+                                     "W4A4_SIM",  // v0252-w4a4k2: numerics loadFlags, not in the exec dump (unit testW4a4SimFlag)
+                                     "W4A4",  // v0252-w4a4p: numerics loadFlags, not in the exec dump (unit testW4a4Flag)
+                                     "ATTN_I4PF",  // v0252-8sattn3: numerics loadFlags, not in the exec dump (unit testAttnI4pfFlag)
+                                     "ATTN_SXN",  // v0252-attnsx: numerics loadFlags, not in the exec dump (unit testAttnSxnFlag)
+                                     "ATTN_PFX",  // v0252-attnlat: numerics loadFlags, not in the exec dump (unit testAttnPfxFlag)
+                                     "MOEP_GUW",  // v0252-8smoe: numerics loadFlags, not in the exec dump (unit testMoepGuwFlag)
+                                     "MOEP_DHS", "MOEP_DNA", "MOEP_FQ",  // v0252-8smoe2: numerics loadFlags (unit testMoep2Flags)
+                                     "DQ4_ORDER", "DQ4_MINKEYS",  // v0252-8sq4: numerics loadFlags (unit testDq4F8Flags)
+                                     "DQ4_SPLITS",  // v0252-8sq5: numerics loadFlags, not in the exec dump (unit testDq4SplitsFlag)
+                                     "HEADQ",  // v0252-headq: numerics loadOverrides, not in the exec dump (unit testHeadqPlan)
+                                     "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
+                                     "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
+                                     "GEMM_TAIL"};  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
     for (const auto& e : names) {
         const bool in_table = std::find(covered.begin(), covered.end(), e.name) != covered.end();
         const bool in_empty = std::find(empty_names.begin(), empty_names.end(), e.name) != empty_names.end();
@@ -3091,7 +3130,27 @@ nu::Target targetOf(const q::Model& m) {
     t.k_gemm8t = tiled && m.k.qact_fp8t != nullptr && m.k.rmsnorm_x8t != nullptr && m.k.silu_mul_x8t != nullptr &&
                  m.k.silu_mul_x8ht != nullptr && m.k.gated_norm_x8t != nullptr && m.k.gated_norm_x8ht != nullptr;
     t.relax_moe_arm = nu::relaxMoeDefaultName(t.gfx1151);  // v0252-f2 (tune.cpp numericsTarget)
+    t.relax_dense_arm = nu::relaxDenseDefaultName(t.gfx1151);  // v0252-b5 round 3 (e)
     t.k_relax_rank = whirl::device::profile(m.arch).relax_rank_check && m.k.argmax_rank_rows_to != nullptr;  // v0252-f2def(2)
+    // v0252-f5 (moeskip): the routing entry points and the per-card fast default rule (tune.cpp numericsTarget)
+    t.k_moe_skip = m.k.moe_topk_skip != nullptr && m.k.moe_skip_apply != nullptr && m.k.moe_route_skip != nullptr && m.k.moe_combine_skip != nullptr;
+    t.moeskip_default = t.gfx1151 ? nu::moeskip_fast_default_8060s : nu::moeskip_fast_default_r9700;
+    t.attn_sx_profile = whirl::device::profile(m.arch).attn_sx_balance;  // v0252-strixc2
+    t.attn_sx_dense_profile = whirl::device::profile(m.arch).attn_sx_dense;  // v0252-swattn
+    t.attn_i4qk_profile = whirl::device::profile(m.arch).attn_i4qk_fast;  // v0252-8sfp
+    t.attn_i4pf_profile = whirl::device::profile(m.arch).attn_i4_qlds_pf;  // v0252-8sattn3
+    t.w4a4_dense_fast_profile = whirl::device::profile(m.arch).w4a4_dense_fast;  // v0252-w4a4def
+    t.w4a4_copy_profile = whirl::device::profile(m.arch).w4a4_dense_fast_copy;  // v0252-w4a4vram
+    t.attn_pfx_profile = whirl::device::profile(m.arch).attn_pfx_f16r;  // v0252-attnlat
+    t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
+    t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
+    t.moep_guw_profile = whirl::device::profile(m.arch).moep_guw;  // v0252-8smoe (B)
+    t.moep_dhs_profile = whirl::device::profile(m.arch).moep_dhs;  // v0252-8smoe2 (C)
+    t.moep_dna_profile = whirl::device::profile(m.arch).moep_dna;  // v0252-8smoe2 (D)
+    t.moep_fq_profile = whirl::device::profile(m.arch).moep_fq;    // v0252-8smoe2 (E)
+    t.gemvh_grp_profile = whirl::device::profile(m.arch).gemvh_group_dense;  // v0252-8sdec
+    t.dq4_order_profile = whirl::device::profile(m.arch).attn_dq4_row_order;  // v0252-8sq4 (F8 order)
+    t.dq4_min_keys_profile = whirl::device::profile(m.arch).dq4_min_keys;     // v0252-8sq4 (F8 split)
     return t;
 }
 
@@ -3157,6 +3216,49 @@ void testRelaxDefaultTarget() {
                 check(a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0) && !a1.flags.relax_on && a1.relax_drafts == 0,
                       cell + ": " + mode + " changed by the shipped arm");
             }
+        }
+    }
+    // v0252-b5 round 3 (e) (PLAN V1-97): the dense (Swift) fast arm as the loader builds it: k8a02 (K 8, alpha 0.02) on
+    // gfx1201, none on gfx1151 (k 4 / alpha 0.1 stay); precise / balance equal the plan with no arm. Fails to build before
+    // the change (no Target::relax_dense_arm).
+    for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151}) {
+        const bool g51 = a == hip::Arch::gfx1151;
+        auto m = envtab::makeModel(1);  // dense MXFP4 (Swift-like), host-only
+        m->arch = a;
+        const std::string cell = std::format("b5 dense relax {}", g51 ? "gfx1151" : "gfx1201");
+        nu::Target t = q::numericsTarget(*m);
+        // v0252-8sdec (PLAN V1-143): k8a02 on both cards
+        check(t.relax_dense_arm == std::string_view("k8a02"), std::format("{}: numericsTarget dense arm '{}'", cell, t.relax_dense_arm));
+        check(n2a::targetOf(*m).relax_dense_arm == t.relax_dense_arm, cell + ": n2a::targetOf differs from numericsTarget");
+        t.mtp = true;  // (the host-only Model has no MTP block; the GPU load of Swift does)
+        const nu::Plan pf = nu::plan(nu::forModel(nu::parseMode("fast", "test"), false), t);
+        check(pf.flags.relax_on && pf.flags.relax_k == 8u && pf.flags.relax_alpha == 0.02f && pf.relax_drafts == 0u,
+              std::format("{}: Swift fast k {} alpha {} drafts {}", cell, pf.flags.relax_k, pf.flags.relax_alpha, pf.relax_drafts));
+        for (const char* mode : {"precise", "balance"}) {
+            nu::Target t0 = t;
+            t0.relax_dense_arm = {};
+            const nu::Plan a1 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t);
+            const nu::Plan a0 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t0);
+            check(a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0) && !a1.flags.relax_on, cell + ": " + mode + " changed by the dense arm");
+        }
+        // v0252-w4a4def (PLAN V1-144): the loader passes the device row's fast dense W4A4 default to the plan (gfx1151 3, gfx1201
+        // 0): Swift fast on the 8060S plans the W4A4 iu4 GEMM (= WHIRL_W4A4=3) with no WHIRL_W4A4 set, the R9700 does not;
+        // precise / balance equal the plan without the row. Fails to build before the change (no Target::w4a4_dense_fast_profile).
+        check(t.w4a4_dense_fast_profile == (g51 ? 3u : 0u), std::format("{}: numericsTarget w4a4 default {}", cell, t.w4a4_dense_fast_profile));
+        check(n2a::targetOf(*m).w4a4_dense_fast_profile == t.w4a4_dense_fast_profile, cell + ": n2a::targetOf w4a4 default differs from numericsTarget");
+        check(pf.flags.w4a4_sim == (g51 ? *nu::parseW4a4("3") : 0u), std::format("{}: Swift fast w4a4_sim {:#x}", cell, pf.flags.w4a4_sim));
+        // v0252-w4a4vram (PLAN V1-144): the loader passes the row's copy-form digit (gfx1151 1, gfx1201 0) and the room the server
+        // measured (LoadOptions::w4a4_copy_room -> Model::w4a4_copy_room); a load without one (this one, the CLI) has no room, so
+        // the LUT default above stands. Fails to build before the change (no Target::w4a4_copy_profile / _room).
+        check(t.w4a4_copy_profile == (g51 ? 1u : 0u) && !t.w4a4_copy_room.has_value(),
+              std::format("{}: numericsTarget w4a4 copy digit {} room {}", cell, t.w4a4_copy_profile, t.w4a4_copy_room.has_value()));
+        check(n2a::targetOf(*m).w4a4_copy_profile == t.w4a4_copy_profile, cell + ": n2a::targetOf w4a4 copy digit differs from numericsTarget");
+        for (const char* mode : {"precise", "balance"}) {
+            nu::Target t0 = t;
+            t0.w4a4_dense_fast_profile = 0;
+            const nu::Plan a1 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t);
+            const nu::Plan a0 = nu::plan(nu::forModel(nu::parseMode(mode, "test"), false), t0);
+            check(a1.flags == a0.flags && a1.bitsKey() == a0.bitsKey() && nu::logLine(a1) == nu::logLine(a0), cell + ": " + mode + " changed by the w4a4 default");
         }
     }
 #ifdef WHIRL_SOURCE_DIR
@@ -3271,6 +3373,13 @@ void testPlanVsLoadOrTune() {
         {"PREC_GS", "F7 forwardEnv -> Model member (removed by feat026-o6)"},
         {"FDQ8S", "loader.cpp Model::load -> fdqEnv: bit-neutral gemmfq slot (v0251-a3port)"},
         {"FDQ8S_MIN", "loader.cpp Model::load -> fdqEnv: gemmfq row threshold (v0251-a3port)"},
+        {"DQ_FULL", "loader.cpp Model::load -> allocScratch: WHIRL_DQ_FULL=0 keeps the q8 / q4 prefill dequant copy FFN-sized (v0252-kvlong2), no numerics flag"},
+        {"ARGMAX_MB", "loader.cpp Model::load -> Context::argmaxMbMode / setArgmaxMb: the gfx1201 multi-block verify argmax twins, bitwise the one-block kernels, no numerics flag (v0252-f1arg3)"},
+        // v0252-8sq4 (fallback): read in Model::load before the plan, as a KV-caps input (numerics::fastKvQ8hMoe -> KvCaps::fast_q8h_moe,
+        // next to the code object's kernel caps and the device row), not a numerics flag: chooseKv sees it through the caps; the plan
+        // only sees the KV format the load fixed (like CODE_OBJECT decides which kernels exist)
+        {"FAST_KVQ8H", "loader.cpp Model::load -> numerics::fastKvQ8hMoe -> KvCaps::fast_q8h_moe: fast MoE KV format q8h instead of q4 at load (v0252-8sq4), no numerics flag"},
+        {"GEMM_TAIL", "loader.cpp Model::load -> config::gemmTailEnv -> Context::gemm_tail: the f16 GEMM token-tail split (ops::planGemmF16), class f16_gemm = same bits, no numerics flag (v0252-pp2k2)"},
     };
     for (const auto& e : EnvSnapshot::names()) {
         nu::EnvValues v;

@@ -23,6 +23,8 @@
 #include "server/backend.h"
 #include "device/null_backend.h"
 #include "whirl/tokenizer.h"
+#include "../../kernels/spec_accept.h"  // v0252-e1p1: SpecAccArgs / SpecNextTab (MockModel::specAccept runs the header)
+#include "../../kernels/spec_accept_relax.h"  // v0252-e1fast: the relaxed accept rule (MockModel::specAccept runs the header)
 
 #include <atomic>
 #include <cstdint>
@@ -95,6 +97,37 @@ struct MockConfig {
     // v0252-precfix: ServerModel::segJoinMin (the real model: 16, or 32 for a MoE model in precise). A prefillSegs segment
     // of <= seg_join_min rows counts in segSmall() (the real Context::prefillSegs throws BadBatch for it after the fix)
     std::uint32_t seg_join_min = qwen35::max_small_batch;
+    // v0252-e1p1 (feat026-acc port): the mock has the device accept kernel (specAccept runs kernels/spec_accept.h on the
+    // host, as spec_accept_rows does on the GPU); false = a code object without spec_accept_rows
+    bool spec_acc_kernel = true;
+    // feat026-acc-r1: every Nth specAccept (0 = never) writes an out-of-range accept count (nd + 5) for its first
+    // device-decided sequence, like a broken device result: modes 2/3 must fall back to the host, mode 4 must report it
+    std::uint32_t spec_acc_corrupt = 0;
+    // v0252-e1p1b (E1): the mock has the E1 device-input path (ServerModel::e1InputsOk, with replay and the accept kernel);
+    // false = a code object without set_rows_dp / rmsnorm_q8_rows_dv
+    bool e1_inputs = true;
+    // v0252-e1p1c (E1 lookahead): every Nth specAccept (0 = never) decides ONE accepted draft fewer than the rule for its
+    // first device-decided sequence with at least one accepted draft, and stores every word of that shorter decision
+    // (ACC0 / ACC / CHOSEN / NPOS / NROW / NPEND): a device result that is in range and self-consistent but not the
+    // host's. gpu / gpu-zc follow it (an exact prefix is still exact: same text); check mode reports it - and a lookahead
+    // cycle that already consumed those words cannot be taken back (the engine fails the request)
+    std::uint32_t spec_acc_short = 0;
+    // v0252-e1s8 (E1 in snapshot mode, the gfx1151 select mode; kernels/gdn_select.h): with replay = false, true = the model
+    // keeps its snapshot sets and a spare set as real buffers (pointer tables, like Context) and a verify of a sequence marked
+    // by setPending(s, qwen35::npend_dev) selects its input on the "device" from the NPEND word: candidates = the snapshot
+    // sets of the sequence's last verify + its live state, own snapshots into the candidates it did not take, final state
+    // into the spare set. settleSelect renames the tables, dropPending gives the state back (end inside the window). false =
+    // the value snapshots of FR-SRV P2-5 and no E1 path in snapshot mode (as before)
+    bool snap_select = false;
+    // v0252-e1s8: snapshot sets allocated by the constructor (whirl-server's startup ensureSnapshots; 0 = none up front)
+    std::uint32_t snap_sets = 0;
+    // v0252-e1fast (PLAN V1-93 P3): the model has spec_accept_relax_rows (ServerModel::specRelaxOk; also needs relax_rank and
+    // spec_acc_kernel): specAccept after setSpecRelax runs kernels/spec_accept_relax.h on the host, with the history rings and
+    // the rank words the engine gave it, as the kernel does on the GPU; false = a code object without it (gfx1201 today)
+    bool relax_dev = false;
+    // v0252-e1fast: with markov > 0, the runner-up (mtp_miss_runner_up) depends on the last token only too, so a relaxed keep
+    // repeats with the text's cycle and the relaxacc repetition guard refuses keeps (false: the runner-up of the whole history)
+    bool runner_up_markov = false;
 };
 
 class MockModel final : public server::ServerModel {
@@ -130,9 +163,13 @@ public:
 
     void selectSeq(std::uint32_t s) override { cur_ = s; }
     void commitSeq(std::uint32_t s) override;
-    void dropPending(std::uint32_t s) override { seqs_[s].npend = 0; }
-    void setPending(std::uint32_t s, std::uint32_t rows) override { seqs_[s].npend = rows; }
+    void dropPending(std::uint32_t s) override;
+    void setPending(std::uint32_t s, std::uint32_t rows) override {
+        seqs_[s].npend = rows;
+        seqs_[s].held = false;
+    }
     void restoreSeqSnapshot(std::uint32_t, std::uint32_t) override;
+    void settleSelect(std::uint32_t s, std::uint32_t acc) override;  // v0252-e1s8 (snap_select)
     void mapPages(std::uint32_t s, std::uint32_t first, std::span<const std::int32_t> phys) override;
     void reset() override;
 
@@ -213,8 +250,74 @@ public:
     std::uint64_t topkCalls() const { return topk_calls_.load(); }
     std::uint64_t rankVerifies() const { return rank_verifies_.load(); }
     std::uint64_t rankRows() const { return rank_rows_.load(); }
+    // v0252-e1p1 (feat026-acc port, WHIRL_SPEC_ACC): the device accept kernel, run on the host with the same code
+    // (kernels/spec_accept.h): result words 50 .. 56 of each control area, the next-cycle rows, and (host != null) the
+    // verify's control areas written into host (the gpu-zc zero-copy write). readCtlPinned: the pinned read (counted
+    // apart from readCtl, so a test sees which read a cycle used; gpu-zc must use neither)
+    void readCtlPinned(std::span<std::int32_t> dst) override;
+    bool specAcceptOk() const override { return mc_.spec_acc_kernel; }
+    void specAccept(const SpecAccArgs& a, std::int32_t* host) override;
+    // v0252-e1fast
+    bool specRelaxOk() const override { return mc_.relax_dev && mc_.relax_rank && mc_.spec_acc_kernel; }
+    void setSpecRelax(const SpecRelaxArgs& r, server::DevPtr rank, std::int32_t* hist, std::int32_t* rhost) override;
+    // relaxed launches (specAccept after setSpecRelax), sequences decided by the relaxed rule, drafts it kept by the relaxed
+    // rule, relaxed keeps the repetition guard refused, setSpecRelax calls without a specAccept after them (never expected)
+    struct RelaxCounts {
+        std::uint64_t launches = 0, seqs = 0, relaxed = 0, guarded = 0, orphan = 0;
+    };
+    RelaxCounts relaxCounts() const;
+    void readSpecTab(SpecNextTab& t) override;
+    std::uint64_t specAccepts() const { return spec_accepts_.load(); }
+    std::uint64_t specCorrupted() const { return spec_corrupted_.load(); }  // feat026-acc-r1 (MockConfig::spec_acc_corrupt)
+    std::uint64_t specShorted() const { return spec_shorted_.load(); }      // v0252-e1p1c (MockConfig::spec_acc_short)
+    std::uint64_t readCtlCalls() const { return readctl_calls_.load(); }
+    std::uint64_t readCtlPinnedCalls() const { return readctl_pinned_calls_.load(); }
+
+    // ---- v0252-e1p1b (E1 next-cycle inputs on the device; WHIRL_E1). The mock reads a device input the way the model's
+    // kernels do: VSeg::dev -> row 0 = the CHOSEN word, position = the NPOS word (sg.next / sg.pos are only compared with
+    // them: a host copy that differs counts in disagree - in the synchronous P1b cycle they must agree); MSeg::e1_rows -> step
+    // 0's rows = the last verify's argmax words at pend_pos + j, the chain continues from row ACC (pend must be empty);
+    // setPending(s, qwen35::npend_dev) -> the replay count is the NPEND word; SpecAccArgs::pos < 0 -> the NPOS word.
+    // (v0252-e1s8: or snapshot mode with the select mode, MockConfig::snap_select)
+    bool e1InputsOk() const override { return mc_.e1_inputs && (mc_.replay || mc_.snap_select) && mc_.spec_acc_kernel; }
+    // v0252-e1s8: select verifies run, settles, given-back states (dropPending in the window), settles that found no select
+    // verify to settle (a bookkeeping error: also poison)
+    struct SelCounts {
+        std::uint64_t selects = 0, settles = 0, given_back = 0, bad_settles = 0;
+    };
+    SelCounts selCounts() const;
+    struct E1Counts {
+        std::uint64_t verify_segs = 0;   // verify segments with dev
+        std::uint64_t mtp_segs = 0;      // MTP step-0 segments with e1_rows
+        std::uint64_t padded_rows = 0;   // step-0 rows past the accepted count (draft-area rows of a padded step 0)
+        std::uint64_t npend_dev = 0;     // replays whose count came from the NPEND word
+        std::uint64_t pos_dev = 0;       // accept sequences whose position came from the NPOS word
+        std::uint64_t disagree = 0;      // a host copy (next, pos, pend) that differs from the control words
+        // v0252-e1p1c (E1 lookahead, WHIRL_E1=2): verify segments of a cycle submitted before the host read the cycle
+        // before it (VSeg::next == qwen35::tok_dev): the host's position is only an upper bound there - a device position
+        // above it counts in disagree
+        std::uint64_t ahead_segs = 0;
+        // v0252-e1grp: device-position verify segments without an interval of row 0's position (VSeg::pos_n 0), with the
+        // device position outside pos - pos_n + 1 .. pos, and the widest interval given; segments whose device position was
+        // the interval's lowest / highest value (the interval is tight: both ends occur)
+        std::uint64_t no_interval = 0, interval_out = 0, interval_max = 0, interval_lo_hits = 0, interval_hi_hits = 0;
+    };
+    E1Counts e1Counts() const;
+    std::uint64_t verifyCalls() const { return verify_calls_.load(); }
 
 private:
+    std::atomic<std::uint64_t> e1_vsegs_{0}, e1_msegs_{0}, e1_padded_{0}, e1_npend_{0}, e1_pos_{0}, e1_disagree_{0}, verify_calls_{0};
+    std::atomic<std::uint64_t> e1_ahead_{0}, spec_shorted_{0};  // v0252-e1p1c
+    std::atomic<std::uint64_t> e1_no_iv_{0}, e1_iv_out_{0}, e1_iv_max_{0}, e1_iv_lo_{0}, e1_iv_hi_{0};  // v0252-e1grp
+    SpecNextTab spec_tab_{};  // the next-cycle rows of the last specAccept (engine thread)
+    // v0252-e1fast: the one-shot relaxed arguments (setSpecRelax) and the counters (engine thread writes, tests read after)
+    bool rx_on_ = false;
+    SpecRelaxArgs rx_{};
+    server::DevPtr rx_rank_ = 0;
+    std::int32_t* rx_hist_ = nullptr;
+    std::int32_t* rx_rhost_ = nullptr;
+    std::atomic<std::uint64_t> rx_launches_{0}, rx_seqs_{0}, rx_relaxed_{0}, rx_guarded_{0}, rx_orphan_{0};
+    std::atomic<std::uint64_t> spec_accepts_{0}, spec_corrupted_{0}, readctl_calls_{0}, readctl_pinned_calls_{0};
     void prefillRows(std::size_t n);
     struct State {
         std::uint64_t h = 0;   // recurrent hash
@@ -233,7 +336,20 @@ private:
         std::array<std::int32_t, qwen35::ctl_words> ctl{};
         State chain{};              // MTP draft chain
         std::uint32_t chain_pos = 0;
+        // v0252-e1s8 (snap_select): drafts of the last verify (the next select verify's candidates m), the candidate count of
+        // the last verify if it selected (else -1: nothing to settle), the spare holds the state of the cycle before
+        std::uint32_t sel_m = 0;
+        std::int32_t sel_cm = -1;
+        bool held = false;
     };
+    // v0252-e1s8 (snap_select): the snapshot sets and the spare set as pointer tables (per layer, 0 for attention layers)
+    std::vector<std::vector<server::DevPtr>> pconv_, pssm_;
+    std::vector<std::uint32_t> powner_;  // the sequence whose verify wrote the set last
+    std::vector<server::DevPtr> spconv_, spssm_;
+    std::atomic<std::uint64_t> sel_selects_{0}, sel_settles_{0}, sel_given_{0}, sel_bad_{0};
+    bool physical() const { return !mc_.replay && mc_.snap_select; }
+    std::vector<server::DevPtr> allocStateTable();
+    std::uint64_t readHAt(std::span<const server::DevPtr> conv, std::span<const server::DevPtr> ssm) const;
     static std::uint64_t mix(std::uint64_t h, std::uint64_t a, std::uint64_t b);
     std::uint64_t readH(const Seq& s) const;
     void writeH(Seq& s, std::uint64_t h);

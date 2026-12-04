@@ -9,7 +9,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -190,6 +193,13 @@ void testGemvK() {
     gk[4] = 7;
     p = ops::chooseGemvTile(s3, 3, 4, k, tn);
     CHECK(nameOf(p.f) == "ggemvk_nt4v7" && p.rows_per_block == 16 && p.grid[0].x == 384 + 64 + 64);
+    // v0252-gemvlds: v10 (v7 + LDS activation panel) keeps v7's 16 rows per block, twin for a group, plain for one
+    gk[4] = 10;
+    p = ops::chooseGemvTile(s3, 3, 4, k, tn);
+    CHECK(nameOf(p.f) == "ggemvk_nt4v10" && p.grouped && p.rows_per_block == 16 && p.grid[0].x == 384 + 64 + 64);
+    p = ops::chooseGemvTile(s3, 1, 4, k, tn);
+    CHECK(nameOf(p.f) == "gemvk_nt4v10" && !p.grouped && p.grid[0].x == 384);
+    gk[4] = 7;
     // other types, other n and n > 8 (no entry) keep the old path
     const ops::MatShape a = mat(GgmlType::q4_k, 6144, 5120);
     p = ops::chooseGemvTile(&a, 1, 4, k, tn);
@@ -350,10 +360,15 @@ void testOpsGemmFq() {
     shg.row_bytes = 2048 / 256 * 136;
     auto q4 = mat(GgmlType::q4_k, 5120, 5120);
     q4.row_bytes = 5120 / 256 * 144;
-    kn::KernelTable k51 = gemmTable(true, true, false);  // gfx1151-like: no gemmh_f16, gemmfq present
+    // v0252-opsasan: a kn::KernelTable is about 140 KB and under MSVC ASan every local of that type gets its own stack slot;
+    // with six of them this frame was 0.81 MiB of the 1 MB stack (cpu_asan). The tables built once are static (built in
+    // static storage), every table the case changes is a heap copy (same shape as v0252-c1asan, ops_attention_cases.inc).
+    static const kn::KernelTable k51b = gemmTable(true, true, false);  // gfx1151-like: no gemmh_f16 (gemmfq: added below)
+    const auto k51p = std::make_unique<kn::KernelTable>(k51b);
+    kn::KernelTable& k51 = *k51p;
     k51.gemmfq[0] = tag("gemmfq_c2_mxfp4");
     k51.gemmfq[1] = tag("gemmfq_t2_mxfp4");
-    const kn::KernelTable k01 = gemmTable(true, true, true);  // gfx1201-like: gemmh_f16, no gemmfq
+    static const kn::KernelTable k01 = gemmTable(true, true, true);  // gfx1201-like: gemmh_f16, no gemmfq
     const std::uint8_t deq2 = static_cast<std::uint8_t>(G + 2), deq1 = static_cast<std::uint8_t>(G + 1);
     const std::string mx = std::to_string(static_cast<int>(GgmlType::mxfp4)), f16 = std::to_string(static_cast<int>(GgmlType::f16));
     CHECK(kn::kGemmFqCfgs.size() == 2 && std::string(kn::kGemmFqNames[0]) == "c2" && std::string(kn::kGemmFqNames[1]) == "t2");
@@ -408,7 +423,8 @@ void testOpsGemmFq() {
         CHECK(p.kind == ops::GemmKind::gemmh && p.dequant && nameOf(p.f) == "gemmh_f16");
     }
     // one slot missing from the object: that slot falls back, the other still runs
-    kn::KernelTable k1 = k51;
+    const auto k1p = std::make_unique<kn::KernelTable>(k51);
+    kn::KernelTable& k1 = *k1p;
     k1.gemmfq[1] = nullptr;
     CHECK(ops::chooseGemmF16(gate, 2048, deq2, t2, k1).kind == ops::GemmKind::gemmc);
     CHECK(ops::chooseGemmF16(gate, 2048, deq2, c2, k1).kind == ops::GemmKind::gemmfq);
@@ -435,7 +451,8 @@ void testOpsGemmFq() {
     CHECK(p.kind == ops::GemmKind::gemmc && p.dequant && nameOf(p.f) == "gemm_c2_" + f16);
     CHECK(ops::chooseGemmF16(gate, 2048, deq2, bo, k51).kind == ops::GemmKind::gemmfq);
     // the big-row slot missing from the object: the old plan there (never the other slot)
-    kn::KernelTable kc = k51;
+    const auto kcp = std::make_unique<kn::KernelTable>(k51);
+    kn::KernelTable& kc = *kcp;
     kc.gemmfq[0] = nullptr;
     p = ops::chooseGemmF16(gate, 4096, deq2, dv, kc);
     CHECK(p.kind == ops::GemmKind::gemmc && p.dequant);
@@ -453,7 +470,8 @@ void testOpsGemmFq() {
     // gemmfq_<slot>g8_mxfp4: same tile, grid and bits) - the gfx1151 default per model class (device::Profile::fq_grp_dense
     // = t2 bit, fq_grp_moe = c2 bit; job 94 re-judged ADOPT). No bit, no twin in the object or the old plan: unchanged.
     CHECK(t2.fq_grp == 0);
-    kn::KernelTable kg = k51;
+    const auto kgp = std::make_unique<kn::KernelTable>(k51);
+    kn::KernelTable& kg = *kgp;
     kg.gemmfq_grp[0] = tag("gemmfq_c2g8_mxfp4");
     kg.gemmfq_grp[1] = tag("gemmfq_t2g8_mxfp4");
     ops::GemmFlags gd = dv;  // the gfx1151 dense row: t2 twin up to 2304 rows, c2 (plain) from 2305
@@ -476,7 +494,8 @@ void testOpsGemmFq() {
     CHECK(nameOf(ops::chooseGemmF16(gate, 2048, deq2, dv, kg).f) == "gemmfq_t2_mxfp4");
     CHECK(nameOf(ops::chooseGemmF16(gate, 4096, deq2, dv, kg).f) == "gemmfq_c2_mxfp4");
     // a bit without the twin in the object: the slot's product kernel
-    kn::KernelTable kn1 = kg;
+    const auto kn1p = std::make_unique<kn::KernelTable>(kg);
+    kn::KernelTable& kn1 = *kn1p;
     kn1.gemmfq_grp[1] = nullptr;
     p = ops::chooseGemmF16(gate, 2048, deq2, gd, kn1);
     CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq_t2_mxfp4" && p.grid.x == 8 && p.grid.y == 136);
@@ -562,4 +581,541 @@ void testGemvhF32() {
     }
 }
 
+
+// v0252-8sdec (PLAN V1-142): ops::chooseGemvhGroup, Context::matmulGroup's precise grouped gemvh - the same-input matrices
+// of one matmulGroup call (GDN {qkv, z}, attention {q, k, v}, FFN {gate, up}) in one gemvhg_<T> launch when enabled
+// (Flags::gemvh_grp, WHIRL_GEMVH_GRP), 2..3 matrices of one type and ncols, each of which would run gemvh_<T> on its own
+// (MatmulPath::gemm_f16 and chooseGemmF16 kind gemvh with the table's gemvh_<T>: precise rows, n <= 16, no f16 outputs),
+// and the code object has gemvhg_<T> (gfx1151 only). Tiles of 16 rows are numbered matrix by matrix (b1 / b2 = first
+// tile of matrix 1 / 2, 0x7fffffff absent, the int8 GvArgs rule); the grid is the single gemvh rule on the total
+// (kernels::gemvhGridCap with the device cap, else one block per tile). Anything else: null = one matmul per matrix
+// (the 0.2.5.1 path). Fails to build before the change (no chooseGemvhGroup / MatmulKernels::gemvhg).
+void testGemvhGroup() {
+    auto mxm = [](std::uint32_t rows, std::uint32_t cols) {
+        auto m = mat(GgmlType::mxfp4, rows, cols);
+        m.row_bytes = cols / 32 * 17;
+        return m;
+    };
+    const ops::MatShape qkv = mxm(10240, 5120), z = mxm(6144, 5120), q = mxm(12288, 5120), kk = mxm(1024, 5120), v = mxm(1024, 5120);
+    const ops::MatShape gate = mxm(17408, 5120), up = mxm(17408, 5120), down = mxm(5120, 17408), odd = mxm(1000, 5120);
+    ops::GemmFlags pre;
+    pre.prec_dec = true;
+    ops::MatmulFlags mpre;
+    mpre.prec_dec = true;
+    mpre.gv_max = 16;
+    const kn::KernelTable k0 = gemmTable(true, true, true);  // the gfx1201 shape: no gemvhg
+    kn::KernelTable k = k0;
+    const std::string smx = std::to_string(static_cast<int>(GgmlType::mxfp4));
+    k.gemvhg[ti(GgmlType::mxfp4)] = tag("gemvhg_" + smx);
+    constexpr std::int32_t none = 0x7fffffff;
+    {
+        const ops::MatShape ws[2] = {qkv, z};
+        for (const std::uint32_t n : {1u, 4u, 9u, 16u}) {
+            if (ops::chooseMatmulPath(qkv, n, mpre, k) != ops::MatmulPath::gemm_f16) continue;  // n = 1 may take gemv1
+            const ops::GemvhGroupPlan p = ops::chooseGemvhGroup(ws, 2, n, true, mpre, pre, k);
+            CHECK(nameOf(p.f) == "gemvhg_" + smx && p.b1 == 640 && p.b2 == none && p.tiles == 1024 && p.grid.x == 1024 && p.block.x == 32);
+            CHECK(ops::chooseGemvhGroup(ws, 2, n, false, mpre, pre, k).f == nullptr);  // WHIRL_GEMVH_GRP=0
+            CHECK(ops::chooseGemvhGroup(ws, 2, n, true, mpre, pre, k0).f == nullptr);   // no gemvhg in the code object
+        }
+    }
+    {
+        const ops::MatShape ws[3] = {q, kk, v};
+        const ops::GemvhGroupPlan p = ops::chooseGemvhGroup(ws, 3, 4, true, mpre, pre, k);
+        CHECK(p.f != nullptr && p.b1 == 768 && p.b2 == 832 && p.tiles == 896 && p.grid.x == 896);
+        ops::GemmFlags cap = pre;
+        cap.gemvh_cap = 640;  // the gfx1151 grid: gemvhGridCap(tiles * 16, cap) = 448 blocks of 2 tiles
+        const ops::GemvhGroupPlan pc = ops::chooseGemvhGroup(ws, 3, 4, true, mpre, cap, k);
+        CHECK(pc.f == p.f && pc.tiles == 896 && pc.grid.x == kn::gemvhGridCap(896 * 16, 640) && pc.grid.x == 448);
+    }
+    {
+        const ops::MatShape ws[2] = {gate, up}, wo[2] = {odd, qkv};
+        const ops::GemvhGroupPlan p = ops::chooseGemvhGroup(ws, 2, 7, true, mpre, pre, k);
+        CHECK(p.f != nullptr && p.b1 == 1088 && p.tiles == 2176);
+        const ops::GemvhGroupPlan po = ops::chooseGemvhGroup(wo, 2, 7, true, mpre, pre, k);  // 1000 rows = 63 tiles (last partial)
+        CHECK(po.f != nullptr && po.b1 == 63 && po.tiles == 63 + 640);
+    }
+    // not grouped: one matrix, other ncols, other type, balance rows, f16 outputs, WHIRL_PREC_GEMVH=0, 17+ rows (gemvh2)
+    {
+        const ops::MatShape one[1] = {qkv}, dif[2] = {qkv, down}, typ[2] = {qkv, mat(GgmlType::q4_k, 6144, 5120)};
+        CHECK(ops::chooseGemvhGroup(one, 1, 4, true, mpre, pre, k).f == nullptr);
+        CHECK(ops::chooseGemvhGroup(dif, 2, 4, true, mpre, pre, k).f == nullptr);
+        CHECK(ops::chooseGemvhGroup(typ, 2, 4, true, mpre, pre, k).f == nullptr);
+        const ops::MatShape ws[2] = {qkv, z};
+        ops::GemmFlags bal;
+        ops::MatmulFlags mbal;
+        mbal.gv_max = 16;
+        CHECK(ops::chooseGemvhGroup(ws, 2, 4, true, mbal, bal, k).f == nullptr);
+        ops::GemmFlags h16 = pre;
+        h16.out_h16 = true;
+        CHECK(ops::chooseGemvhGroup(ws, 2, 4, true, mpre, h16, k).f == nullptr);
+        ops::GemmFlags nog = pre;
+        nog.prec_gemvh = false;
+        CHECK(ops::chooseGemvhGroup(ws, 2, 4, true, mpre, nog, k).f == nullptr);
+        ops::GemmFlags pre32 = pre;
+        pre32.gv_max = 32;
+        ops::MatmulFlags mpre32 = mpre;
+        mpre32.gv_max = 32;
+        CHECK(ops::chooseGemvhGroup(ws, 2, 17, true, mpre32, pre32, k).f == nullptr);
+        CHECK(ops::chooseGemvhGroup(ws, 2, 16, true, mpre32, pre32, k).f != nullptr);
+    }
+}
+
+// v0252-pp2k2 (PLAN V1-139, F1 "GEMM tail split"): a precise f16 prefill GEMM on the 256-token tile (gemmh_f16 / gemmhq) whose
+// rows r = n mod 256 past the last full tile fit the widest gemms token tile runs as two pieces: rows [0, n - r) on the
+// unchanged 256 plan (grid x (n - r) / 256) and rows [n - r, n) on precChoice's narrowest gemms slot holding r (raw
+// quantized bytes, the h16 twin when the main kernel writes f16). Same bits (class f16_gemm: each output element keeps its
+// k order), so the rule only moves speed. Shapes: Swift ffn_gate 17408 x 5120 MXFP4, tuned dequant choice; gfx1201 gemms
+// geometry (kGemmsCfgs: bn 32 / 32 / 48 / 64 / 16 / 64 / 96 / 128).
+void testOpsGemmTail() {
+    const std::uint32_t G = static_cast<std::uint32_t>(kn::kGemmCfgs.size());
+    auto gate = mat(GgmlType::mxfp4, 17408, 5120);
+    gate.row_bytes = 5120 / 256 * 136;
+    auto f16 = mat(GgmlType::f16, 4096, 5120);
+    f16.row_bytes = 5120 * 2;
+    static const kn::KernelTable kb = gemmTable(true, true, true);  // gemmh_f16, gemms slots 0 / 1 / 4
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    const std::string mx = std::to_string(static_cast<int>(GgmlType::mxfp4));
+    const std::string f16s = std::to_string(static_cast<int>(GgmlType::f16));
+    for (std::size_t c = 0; c < kn::kGemmsCfgs.size(); ++c) {
+        k.gemms[c][ti(GgmlType::mxfp4)] = tag("gemms_c" + std::to_string(c) + "_" + mx);
+        k.gemmsh[c][ti(GgmlType::mxfp4)] = tag("gemmsh_c" + std::to_string(c) + "_" + mx);
+    }
+    const std::uint8_t deq2 = static_cast<std::uint8_t>(G + 2);
+    ops::GemmFlags on;  // a prefill (the f16 GEMM path) with the split on
+    on.gemm_tail = true;
+    ops::GemmFlags off = on;
+    off.gemm_tail = false;
+    CHECK(ops::GemmFlags{}.gemm_tail == false);  // off unless the caller (device profile / WHIRL_GEMM_TAIL) turns it on
+    CHECK(ops::gemmh_bn == 256);
+    // expected pieces: {row0, rows, kernel name, grid x}
+    struct Want {
+        std::uint32_t row0, rows;
+        std::string f;
+        unsigned gx;
+    };
+    auto check = [&](const ops::MatShape& w, std::uint32_t n, std::uint8_t tuned, const ops::GemmFlags& f, const std::vector<Want>& want,
+                     const char* what) {
+        const ops::GemmPieces pc = ops::planGemmF16(w, n, tuned, f, k);
+        bool ok = pc.n == want.size();
+        for (std::size_t i = 0; ok && i < want.size(); ++i) {
+            const ops::GemmPiece& g = pc.p[i];
+            ok = g.row0 == want[i].row0 && g.rows == want[i].rows && nameOf(g.plan.f) == want[i].f && g.plan.grid.x == want[i].gx &&
+                 g.plan.bits == ops::BitClass::f16_gemm;
+        }
+        if (!ok)
+            std::printf("  gemm tail: %s (n %u): %zu pieces, first %s rows %u grid %u\n", what, n, pc.n, nameOf(pc.p[0].plan.f).c_str(),
+                        pc.p[0].rows, pc.p[0].plan.grid.x);
+        CHECK(ok);
+    };
+    const std::string c4 = "gemms_c4_" + mx;  // 128 x 16: the narrowest tile
+    // the 2k cell's prompt: 8 full tiles + a 10-row gemms tail (was 9 tiles of 256)
+    check(gate, 2058, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 10, c4, 1}}, "2058");
+    {
+        const ops::GemmPieces pc = ops::planGemmF16(gate, 2058, deq2, on, k);
+        CHECK(pc.n == 2 && pc.p[0].plan.dequant && nameOf(pc.p[0].plan.dq) == "dequant_f16_" + mx && pc.p[0].plan.grid.y == 136);
+        CHECK(pc.n == 2 && pc.p[1].plan.kind == ops::GemmKind::gemms && !pc.p[1].plan.dequant && pc.p[1].plan.grid.y == 136 &&
+              pc.p[1].plan.block.x == static_cast<unsigned>(kn::kGemmsCfgs[4].nth) && !pc.p[1].plan.y_h16 && !pc.p[0].plan.y_h16);
+    }
+    check(gate, 2058, deq2, off, {{0, 2058, "gemmh_f16", 9}}, "2058 split off (WHIRL_GEMM_TAIL=0 / gfx1151)");
+    check(gate, 2048, deq2, on, {{0, 2048, "gemmh_f16", 8}}, "2048: whole tiles");
+    check(gate, 2049, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 1, c4, 1}}, "2049");
+    check(gate, 1033, deq2, on, {{0, 1024, "gemmh_f16", 4}, {1024, 9, c4, 1}}, "1033 (the MTP batch after the capture row)");
+    check(gate, 4096, deq2, on, {{0, 4096, "gemmh_f16", 16}}, "4096");
+    check(gate, 4097, deq2, on, {{0, 4096, "gemmh_f16", 16}, {4096, 1, c4, 1}}, "4097");
+    check(gate, 2041, deq2, on, {{0, 2041, "gemmh_f16", 8}}, "2041: 249-row last tile, wider than every gemms tile");
+    // below gemmh_min the plan is gemm_c (its own tile): no split
+    const unsigned c2bn = static_cast<unsigned>(kn::kGemmCfgs[2].bn);
+    check(gate, 257, deq2, on, {{0, 257, "gemm_c2_" + f16s, (257 + c2bn - 1) / c2bn}}, "257");
+    check(gate, 255, deq2, on, {{0, 255, "gemm_c2_" + f16s, (255 + c2bn - 1) / c2bn}}, "255");
+    // the narrowest slot that holds r (then the smaller row block): 20 -> c0 (64 x 32), 40 -> c2 (48), 60 -> c5 (64 x 64),
+    // 90 -> c6 (96), 128 -> c7 (128); 129 -> no gemms tile holds it: the old plan
+    check(gate, 2048 + 20, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 20, "gemms_c0_" + mx, 1}}, "r 20");
+    check(gate, 2048 + 40, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 40, "gemms_c2_" + mx, 1}}, "r 40");
+    check(gate, 2048 + 60, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 60, "gemms_c5_" + mx, 1}}, "r 60");
+    check(gate, 2048 + 90, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 90, "gemms_c6_" + mx, 1}}, "r 90");
+    check(gate, 2048 + 128, deq2, on, {{0, 2048, "gemmh_f16", 8}, {2048, 128, "gemms_c7_" + mx, 1}}, "r 128");
+    check(gate, 2048 + 129, deq2, on, {{0, 2177, "gemmh_f16", 9}}, "r 129");
+    // the widest gemms tile is a kernel property (KernelTable::gemms_geom), not a number of the rule
+    {
+        const auto k2p = std::make_unique<kn::KernelTable>(k);
+        k2p->gemms_geom[7] = kn::GemmCfg{64, 160, 256};
+        const ops::GemmPieces pc = ops::planGemmF16(gate, 2048 + 150, deq2, on, *k2p);
+        CHECK(pc.n == 2 && pc.p[1].rows == 150 && nameOf(pc.p[1].plan.f) == "gemms_c7_" + mx);
+    }
+    // gemmhq (dequant fused into gemmh) is split the same way
+    k.gemmhq[ti(GgmlType::mxfp4)] = tag("gemmhq_" + mx);
+    ops::GemmFlags hq = on;
+    hq.gemmhq_on = true;
+    check(gate, 2058, deq2, hq, {{0, 2048, "gemmhq_" + mx, 8}, {2048, 10, c4, 1}}, "gemmhq 2058");
+    // f16 outputs: the h16 main kernel's tail is the gemmsh twin; without that twin, no split
+    k.gemmhqh[ti(GgmlType::mxfp4)] = tag("gemmhqh_" + mx);
+    k.gemmch[2] = tag("gemm_ch2_f16");
+    ops::GemmFlags h = hq;
+    h.out_h16 = true;
+    check(gate, 2058, deq2, h, {{0, 2048, "gemmhqh_" + mx, 8}, {2048, 10, "gemmsh_c4_" + mx, 1}}, "gemmhqh 2058");
+    {
+        const ops::GemmPieces pc = ops::planGemmF16(gate, 2058, deq2, h, k);
+        CHECK(pc.n == 2 && pc.p[0].plan.y_h16 && pc.p[1].plan.y_h16);
+        const auto k3p = std::make_unique<kn::KernelTable>(k);
+        k3p->gemmsh[4][ti(GgmlType::mxfp4)] = nullptr;
+        CHECK(ops::planGemmF16(gate, 2058, deq2, h, *k3p).n == 1);
+    }
+    // f16 weights (no gemms kernel for the type), a fused gemm_c choice, a tuned gemms choice: one piece, the old plan
+    check(f16, 2058, 1, on, {{0, 2058, "gemmh_f16", 9}}, "f16 weights");
+    CHECK(ops::planGemmF16(gate, 2058, 2, on, k).n == 1);
+    CHECK(ops::planGemmF16(gate, 2058, static_cast<std::uint8_t>(2 * G + 1), on, k).n == 1);
+    // WHIRL_PREC_GS forces a slot: used when it holds r, else no split
+    ops::GemmFlags gs = on;
+    gs.prec_gs = 1;
+    check(gate, 2058, deq2, gs, {{0, 2048, "gemmh_f16", 8}, {2048, 10, "gemms_c1_" + mx, 1}}, "PREC_GS=1");
+    gs.prec_gs = 4;
+    check(gate, 2048 + 40, deq2, gs, {{0, 2088, "gemmh_f16", 9}}, "PREC_GS=4 cannot hold 40");
+    // every row count of a forward: the pieces cover [0, n) in order, the main piece is whole 256 tiles, the tail fits one
+    // gemms tile, and a one-piece plan is exactly chooseGemmF16's
+    for (std::uint32_t n = 1; n <= 4096 + 300; ++n) {
+        const ops::GemmPieces pc = ops::planGemmF16(gate, n, deq2, on, k);
+        const ops::GemmPlan one = ops::chooseGemmF16(gate, n, deq2, on, k);
+        bool ok = pc.n >= 1 && pc.n <= 2 && pc.p[0].row0 == 0;
+        if (ok && pc.n == 1) ok = pc.p[0].rows == n && pc.p[0].plan.f == one.f && pc.p[0].plan.grid.x == one.grid.x;
+        if (ok && pc.n == 2)
+            ok = pc.p[0].rows % 256 == 0 && pc.p[0].plan.grid.x * 256 == pc.p[0].rows && pc.p[1].row0 == pc.p[0].rows &&
+                 pc.p[0].rows + pc.p[1].rows == n && pc.p[1].rows > 0 && pc.p[1].plan.grid.x == 1 && pc.p[0].plan.f == one.f;
+        if (!ok) {
+            std::printf("  gemm tail: cover rule fails at n %u\n", n);
+            CHECK(false);
+            break;
+        }
+    }
+}
+
+// v0252-w4a4k2 (PLAN V1-144, kill-screen K2): GemmFlags::w4s_w = the W4A4 fake-quant arm's weight half (fast, gfx1151 dense
+// prefill; the numerics flag w4a4_sim, WHIRL_W4A4_SIM). An MXFP4 matrix with whole superblocks then ALWAYS runs as
+// w4s_dequant_f16_mxfp4 (the per-32 int4 re-quantized grid, MatmulKernels::w4s_dq) into the f16 weight scratch + the f16 GEMM
+// of the tuned slot: never gemmfq / gemmhq / a fused gemm_c / gemms / gemvh (they decode the original MXFP4 values), and no
+// token-tail split (its gemms tail would read the original bytes). Off (the default), another type or a table without the
+// kernel (gfx1201): the plan is exactly the one without the flag. Fails to build before the change (no GemmFlags::w4s_w /
+// MatmulKernels::w4s_dq).
+void testOpsGemmW4s() {
+    const std::uint32_t G = static_cast<std::uint32_t>(kn::kGemmCfgs.size());
+    auto gate = mat(GgmlType::mxfp4, 17408, 5120);
+    gate.row_bytes = 5120 / 256 * 136;
+    auto q4 = mat(GgmlType::q4_k, 5120, 5120);
+    q4.row_bytes = 5120 / 256 * 144;
+    static const kn::KernelTable kb = gemmTable(true, true, false);  // gfx1151-like
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    k.gemmfq[0] = tag("gemmfq_c2_mxfp4");
+    k.gemmfq[1] = tag("gemmfq_t2_mxfp4");
+    k.gemmhq[ti(GgmlType::mxfp4)] = tag("gemmhq_mxfp4");
+    for (std::size_t g = 0; g < k.w4s_dq.size(); ++g) k.w4s_dq[g] = tag(kn::kW4sDqNames[g]);
+    const std::string mx = std::to_string(static_cast<int>(GgmlType::mxfp4)), f16 = std::to_string(static_cast<int>(GgmlType::f16));
+    CHECK(ops::GemmFlags{}.w4s_w == false);
+    ops::GemmFlags base;  // the gfx1151 dense plan: gemmfq slot t2, gemmhq off (device default)
+    base.fdq = 2;
+    ops::GemmFlags sim = base;
+    sim.w4s_w = true;
+    sim.gemmhq_on = true;  // the arm must skip gemmhq too (it decodes the original MXFP4 values)
+    const std::uint8_t deq2 = static_cast<std::uint8_t>(G + 2);
+    // every tuned choice (fused gemm_c 0..G-1, dequant G..2G-1, gemms 2G..) and row count -> dequant through w4s_dq + f16 GEMM
+    for (std::uint32_t n : {17u, 300u, 1024u, 2048u, 2058u, 4096u})
+        for (std::uint32_t tuned : {0u, 2u, G + 1, G + 2, 2 * G + 1}) {
+            const ops::GemmPlan p = ops::chooseGemmF16(gate, n, static_cast<std::uint8_t>(tuned), sim, k);
+            const std::size_t gc = tuned < 2 * G ? tuned % G : 0;
+            CHECK(p.dequant && nameOf(p.dq) == "w4s_dequant_f16_mxfp4" && p.kind == ops::GemmKind::gemmc && nameOf(p.f) == "gemm_c" + std::to_string(gc) + "_" + f16);
+        }
+    // precise rows with the flag (never set by the plan there): still the re-quantized weights (no gemvh / gemms on raw bytes)
+    ops::GemmFlags sp = sim;
+    sp.prec_dec = true;
+    CHECK(ops::chooseGemmF16(gate, 8, deq2, sp, k).dequant && nameOf(ops::chooseGemmF16(gate, 8, deq2, sp, k).dq) == "w4s_dequant_f16_mxfp4");
+    // no token-tail split under the arm (the tail would read the original MXFP4 bytes)
+    ops::GemmFlags tail = sim;
+    tail.gemm_tail = true;
+    k.gemmh_f16 = tag("gemmh_f16");
+    const ops::GemmPieces pc = ops::planGemmF16(gate, 2058, deq2, tail, k);
+    CHECK(pc.n == 1 && pc.p[0].rows == 2058 && nameOf(pc.p[0].plan.dq) == "w4s_dequant_f16_mxfp4" && nameOf(pc.p[0].plan.f) == "gemmh_f16");
+    ops::GemmFlags tail0 = base;
+    tail0.gemm_tail = true;
+    CHECK(ops::planGemmF16(gate, 2058, deq2, tail0, k).n == 1);  // the gfx1151 gemmfq plan: no split there either (unchanged)
+    k.gemmh_f16 = nullptr;
+    // off: the plans without the flag (gemmfq at 2048 rows, gemmhq below 1025, fused gemm_c for a fused choice)
+    for (std::uint32_t n : {300u, 2048u})
+        for (std::uint32_t tuned : {2u, G + 2}) {
+            const ops::GemmPlan a = ops::chooseGemmF16(gate, n, static_cast<std::uint8_t>(tuned), base, k);
+            CHECK(a.dq == nullptr || nameOf(a.dq) != "w4s_dequant_f16_mxfp4");
+        }
+    CHECK(ops::chooseGemmF16(gate, 2048, deq2, base, k).kind == ops::GemmKind::gemmfq);
+    // another weight type, or a table without the kernel (gfx1201): the flag changes nothing (same flags but w4s_w)
+    ops::GemmFlags s1 = base;
+    s1.w4s_w = true;
+    {
+        const ops::GemmPlan a = ops::chooseGemmF16(q4, 2048, deq2, base, k), b = ops::chooseGemmF16(q4, 2048, deq2, s1, k);
+        CHECK(a.kind == b.kind && a.f == b.f && a.dq == b.dq && a.dequant == b.dequant && a.grid.x == b.grid.x && a.grid.y == b.grid.y);
+    }
+    // round 2: GemmFlags::w4s_w = grid + 1 picks MatmulKernels::w4s_dq[grid]; out of range (6) = off
+    for (std::uint8_t g = 1; g <= 5; ++g) {
+        ops::GemmFlags sg = s1;
+        sg.w4s_w = g;
+        const ops::GemmPlan p = ops::chooseGemmF16(gate, 2048, deq2, sg, k);
+        CHECK(p.dequant && nameOf(p.dq) == kn::kW4sDqNames[g - 1]);
+        ops::GemmFlags tg = sg;
+        tg.gemm_tail = true;
+        k.gemmh_f16 = tag("gemmh_f16");
+        CHECK(ops::planGemmF16(gate, 2058, deq2, tg, k).n == 1);  // no tail split for any grid
+        k.gemmh_f16 = nullptr;
+    }
+    {
+        ops::GemmFlags s6 = s1;
+        s6.w4s_w = 6;
+        CHECK(ops::chooseGemmF16(gate, 2048, deq2, s6, k).kind == ops::GemmKind::gemmfq);
+    }
+    k.w4s_dq = {};
+    {
+        const ops::GemmPlan a = ops::chooseGemmF16(gate, 2048, deq2, base, k), b = ops::chooseGemmF16(gate, 2048, deq2, s1, k);
+        CHECK(a.kind == b.kind && a.f == b.f && a.dq == b.dq && a.dequant == b.dequant && a.grid.x == b.grid.x && a.grid.y == b.grid.y);
+    }
+}
+
+// v0252-w4a4k2 round 3: the least-squares gain of the W4A4 fake-quant weight grids. ops::w4sGains turns the per-row terms
+// num_r = <w_r, w_hat_r>, den_r = <w_hat_r, w_hat_r> (double, computed by the w4s_gain_terms kernel / its host reference) into
+// one f32 gain per row: mode 1 (g) = sum num / sum den (rows in order) for every row, mode 2 (r) = num_r / den_r. A row (or
+// tensor) with den 0 or a non-finite ratio gets 1. GemmFlags::w4s_gain (1 / 2) makes the plan's dequant the gain entry
+// MatmulKernels::w4s_dqg[grid] (GemmPlan::dq_gain: the launch adds the gain array); without the entry the arm stays off.
+// Fails to build before the change (no ops::w4sGains / GemmFlags::w4s_gain / MatmulKernels::w4s_dqg / GemmPlan::dq_gain).
+void testOpsW4sGains() {
+    // known scale errors: w_hat = 2 w (row 0), w_hat = w / 4 (row 1), a zero row (row 2), a NaN term (row 3)
+    const double num[4] = {2.0 * 10.0, 0.25 * 10.0, 0.0, std::nan("")};
+    const double den[4] = {4.0 * 10.0, 0.0625 * 10.0, 0.0, 1.0};
+    float g[4] = {-1, -1, -1, -1};
+    ops::w4sGains(num, den, 4, 2, g);
+    CHECK(g[0] == 0.5f && g[1] == 4.0f && g[2] == 1.0f && g[3] == 1.0f);
+    ops::w4sGains(num, den, 3, 1, g);  // tensor over rows 0..2: (20 + 2.5 + 0) / (40 + 0.625 + 0)
+    const float t = static_cast<float>((20.0 + 2.5 + 0.0) / (40.0 + 0.625 + 0.0));
+    CHECK(g[0] == t && g[1] == t && g[2] == t);
+    ops::w4sGains(num, den, 4, 1, g);  // a NaN anywhere in the tensor -> 1 everywhere
+    CHECK(g[0] == 1.0f && g[3] == 1.0f);
+    const double z[2] = {0.0, 0.0};
+    ops::w4sGains(z, z, 2, 1, g);
+    CHECK(g[0] == 1.0f && g[1] == 1.0f);
+    for (int m = 1; m <= 2; ++m) {
+        const double hn[1] = {1e300}, hd[1] = {1e-300};  // ratio overflows to inf -> 1
+        float o[1] = {0};
+        ops::w4sGains(hn, hd, 1, m, o);
+        CHECK(o[0] == 1.0f);
+    }
+    // plan: the gain entry of the grid, dq_gain set; no gain entry -> the arm stays off (the original plan)
+    const std::uint32_t G = static_cast<std::uint32_t>(kn::kGemmCfgs.size());
+    auto gate = mat(GgmlType::mxfp4, 17408, 5120);
+    gate.row_bytes = 5120 / 256 * 136;
+    static const kn::KernelTable kb = gemmTable(true, true, false);
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    k.gemmfq[1] = tag("gemmfq_t2_mxfp4");
+    for (std::size_t i = 0; i < k.w4s_dq.size(); ++i) {
+        k.w4s_dq[i] = tag(kn::kW4sDqNames[i]);
+        k.w4s_dqg[i] = tag(kn::kW4sDqgNames[i]);
+    }
+    const std::uint8_t deq2 = static_cast<std::uint8_t>(G + 2);
+    ops::GemmFlags f;
+    f.fdq = 2;
+    f.w4s_w = 4;  // grid w1d
+    for (std::uint8_t m : {1, 2}) {
+        f.w4s_gain = m;
+        const ops::GemmPlan p = ops::chooseGemmF16(gate, 2048, deq2, f, k);
+        CHECK(p.dequant && p.dq_gain && nameOf(p.dq) == kn::kW4sDqgNames[3]);
+    }
+    f.w4s_gain = 0;
+    {
+        const ops::GemmPlan p = ops::chooseGemmF16(gate, 2048, deq2, f, k);
+        CHECK(p.dequant && !p.dq_gain && nameOf(p.dq) == kn::kW4sDqNames[3]);
+    }
+    CHECK(!ops::GemmPlan{}.dq_gain && ops::GemmFlags{}.w4s_gain == 0);
+    f.w4s_gain = 2;
+    k.w4s_dqg[3] = nullptr;
+    CHECK(ops::chooseGemmF16(gate, 2048, deq2, f, k).kind == ops::GemmKind::gemmfq);
+}
+
+// v0252-headq (PLAN V1-143): the main-decode output head of a fast plan with the item headq. chooseHeadSrc gives the Q4_K
+// copy (requant_q6k_q4k at load) only when the plan has the item on AND the model's head is Q6_K with whole 256-value
+// superblocks AND the code object has the requantizer and the q4_k decode GEMV; every other input keeps the model's head
+// (precise / balance never reach here with on = true: numerics plan tests). Then the GEMV choice: the copy is a q4_k head
+// and takes the q4_k tuned table (gemv_w[q4_k]), never gemv_w_head (the q6_k head's); the q6_k head keeps its own table.
+// Fails to build before the change (no HeadqProblem / chooseHeadSrc / headQ4kBytes).
+void testHeadSrc() {
+    const kn::KernelTable k = fakeTable(true, true, false, false);
+    ops::HeadqProblem p;
+    p.on = true;
+    p.head_ty = GgmlType::q6_k;
+    p.ncols = 5120;
+    p.k_requant = true;
+    p.k_gemv_q4k = true;
+    CHECK(ops::chooseHeadSrc(p) == ops::HeadSrc::q4k_copy);
+    {
+        ops::HeadqProblem q = p;
+        q.on = false;  // the flag off (every default plan, precise, balance): the model's head
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+    }
+    for (GgmlType t : {GgmlType::q4_k, GgmlType::q8_0, GgmlType::mxfp4, GgmlType::f16, GgmlType::f32}) {
+        ops::HeadqProblem q = p;
+        q.head_ty = t;  // only a Q6_K head has a requantizer to Q4_K here (a Q4_K head is already 4-bit)
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+    }
+    {
+        ops::HeadqProblem q = p;
+        q.ncols = 5120 + 32;  // a partial superblock: requant_q6k_q4k walks whole 256-value superblocks
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+        q = p;
+        q.k_requant = false;
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+        q = p;
+        q.k_gemv_q4k = false;
+        CHECK(ops::chooseHeadSrc(q) == ops::HeadSrc::model);
+    }
+    // bytes of the copy: Swift head 248320 x 5120 -> 20 superblocks x 144 B per row = 715.1 MB (the C file's output.weight)
+    CHECK(ops::headQ4kBytes(248320, 5120) == 248320ull * 20 * 144);
+    CHECK(ops::headQ4kBytes(248320, 5120) == 715161600ull);
+
+    // the GEMV entry of the head at the verify widths 4 / 5 / 6: the Q4_K copy takes the q4_k tuned variant, the Q6_K head its
+    // own row (here: none -> the plain multi-token / multi-row entry)
+    ops::GemvR r{};
+    r.fill(1);
+    for (int n = 6; n <= 16; ++n) r[n] = 2;
+    std::array<ops::GemvR, kn::kNTypes> w{};
+    for (int n = 4; n <= 7; ++n) w[ti(GgmlType::q4_k)][n] = 1;  // the fake object has gemvw v1 for q4_k only
+    ops::GemvR wh{};
+    const ops::GemvTune tn{&r, &w, &wh, 0};
+    const std::string q4 = std::to_string(static_cast<int>(GgmlType::q4_k)), q6 = std::to_string(static_cast<int>(GgmlType::q6_k));
+    const ops::MatShape h6 = mat(GgmlType::q6_k, 248320, 5120, true), h4 = mat(GgmlType::q4_k, 248320, 5120, true);
+    for (std::uint32_t n : {4u, 5u, 6u}) {
+        const ops::GemvPlan p6 = ops::chooseGemvTile(&h6, 1, n, k, tn);
+        const ops::GemvPlan p4 = ops::chooseGemvTile(&h4, 1, n, k, tn);
+        const std::string want6 = "gemvq_nt" + std::to_string(n) + (n >= 6 ? "r2_" : "_") + q6;
+        CHECK(nameOf(p6.f) == want6);
+        CHECK(nameOf(p4.f) == "gemvw_nt" + std::to_string(n) + "v1_" + q4 && !p4.grouped);
+        CHECK(p4.bits == ops::BitClass::q8_row && p6.bits == ops::BitClass::q8_row);  // the int8-activation class of both heads
+    }
+    // the q4_k table row is what moves the copy (wh is the q6_k head's only): a q6_k head row does not touch the copy
+    wh[4] = 1;
+    CHECK(nameOf(ops::chooseGemvTile(&h4, 1, 4, k, tn).f) == "gemvw_nt4v1_" + q4);
+}
+
 }  // namespace
+
+// v0252-w4a4p (PLAN V1-144 round 1): ops::w4a4Takes - the PRODUCT W4A4 iu4 GEMM runs a matrix only when the plan's iu4 bit is
+// set (WHIRL_W4A4=1: fast, gfx1151, dense MXFP4), the matrix is an MXFP4 trunk matrix (not the output head) of whole
+// superblocks (ncols % 256: the sim arm's own rule) and whole 128-row tiles (w4q_gemm has no row edge), and the code object
+// has all four kernels (w4q_wconv_mxfp4, w4q_quant_x, w4q_gemm and the gain-terms kernel of the reference arm). Anything
+// else: false (the caller keeps the sim path of the same value, or today's path when the bit is off). Fails to build before
+// the change (no ops::w4a4Takes / MatmulKernels::w4q_*).
+void testOpsW4a4Takes() {
+    static const kn::KernelTable kb = gemmTable(true, true, false);
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    CHECK(k.w4q_wc == nullptr && k.w4q_qx == nullptr && k.w4q_gemm == nullptr);
+    auto gate = mat(GgmlType::mxfp4, 17408, 5120);
+    gate.row_bytes = 5120 / 256 * 136;
+    CHECK(!ops::w4a4Takes(gate, true, k));  // no kernels in the table (every non-gfx1151 object)
+    k.w4q_wc = tag("w4q_wconv_mxfp4");
+    k.w4q_qx = tag("w4q_quant_x");
+    k.w4q_gemm = tag("w4q_gemm");
+    CHECK(!ops::w4a4Takes(gate, true, k));  // no gain-terms kernel: the reference arm wga cannot be computed
+    k.w4s_gterms = tag("w4s_gain_terms");
+    CHECK(ops::w4a4Takes(gate, true, k));
+    CHECK(!ops::w4a4Takes(gate, false, k));  // the switch off: never (today's paths)
+    // the Swift-1.5 27B dense trunk shapes (rows x K): attn q / k / v / out, GDN qkv / z / out, ffn gate / up / down
+    const std::uint32_t shapes[][2] = {{12288, 5120}, {1024, 5120}, {6144, 5120}, {5120, 6144}, {10240, 5120}, {5120, 17408}, {17408, 5120}};
+    for (const auto& s : shapes) {
+        auto m = mat(GgmlType::mxfp4, s[0], s[1]);
+        m.row_bytes = s[1] / 256 * 136;
+        CHECK(ops::w4a4Takes(m, true, k));
+    }
+    auto head = gate;
+    head.head = true;
+    CHECK(!ops::w4a4Takes(head, true, k));
+    auto odd_rows = mat(GgmlType::mxfp4, 17408 + 64, 5120);
+    odd_rows.row_bytes = gate.row_bytes;
+    CHECK(!ops::w4a4Takes(odd_rows, true, k));
+    auto odd_k = mat(GgmlType::mxfp4, 1024, 5120 + 128);
+    odd_k.row_bytes = (5120 + 128) / 32 * 17;
+    CHECK(!ops::w4a4Takes(odd_k, true, k));
+    for (const GgmlType ty : {GgmlType::f16, GgmlType::q4_k, GgmlType::q8_0, GgmlType::f32}) CHECK(!ops::w4a4Takes(mat(ty, 17408, 5120), true, k));
+}
+
+// v0252-w4a4p round 2: ops::w4a4LutTakes - the LUT form (WHIRL_W4A4=2 / 3: w4q_quant_xm + w4q_gemm_m on the MXFP4 bytes, no
+// converted copy) runs a matrix only where round 1 would (ops::w4a4Takes), the plan's lut bit is set, the code object has
+// both round-2 kernels, and the MXFP4 rows keep the 8-byte alignment of the kernel's sub-block loads. false: the round-1
+// product path runs the matrix (WHIRL_W4A4=1's numbers, bitwise the same). Fails to build before the change.
+void testOpsW4a4LutTakes() {
+    static const kn::KernelTable kb = gemmTable(true, true, false);
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    CHECK(k.w4q_qxm == nullptr && k.w4q_gemm_m == nullptr);
+    auto gate = mat(GgmlType::mxfp4, 17408, 5120);
+    gate.row_bytes = 5120 / 256 * 136;
+    k.w4q_wc = tag("w4q_wconv_mxfp4");
+    k.w4q_qx = tag("w4q_quant_x");
+    k.w4q_gemm = tag("w4q_gemm");
+    k.w4s_gterms = tag("w4s_gain_terms");
+    CHECK(ops::w4a4Takes(gate, true, k));
+    CHECK(!ops::w4a4LutTakes(gate, true, k));  // no round-2 kernels in the table
+    k.w4q_qxm = tag("w4q_quant_xm");
+    CHECK(!ops::w4a4LutTakes(gate, true, k));  // one of two
+    k.w4q_gemm_m = tag("w4q_gemm_m");
+    CHECK(ops::w4a4LutTakes(gate, true, k));
+    CHECK(!ops::w4a4LutTakes(gate, false, k));  // WHIRL_W4A4=1: the round-1 path
+    const std::uint32_t shapes[][2] = {{12288, 5120}, {1024, 5120}, {6144, 5120}, {5120, 6144}, {10240, 5120}, {5120, 17408}, {17408, 5120}};
+    for (const auto& s : shapes) {
+        auto m = mat(GgmlType::mxfp4, s[0], s[1]);
+        m.row_bytes = s[1] / 256 * 136;
+        CHECK(ops::w4a4LutTakes(m, true, k));
+    }
+    auto head = gate;
+    head.head = true;
+    CHECK(!ops::w4a4LutTakes(head, true, k));  // round 1 refuses it: so does round 2
+    auto odd_rows = mat(GgmlType::mxfp4, 17408 + 64, 5120);
+    odd_rows.row_bytes = gate.row_bytes;
+    CHECK(!ops::w4a4LutTakes(odd_rows, true, k));
+    auto unaligned = gate;
+    unaligned.row_bytes = gate.row_bytes + 4;  // a padded row stride that breaks the 8-byte sub-block loads
+    CHECK(!ops::w4a4LutTakes(unaligned, true, k));
+    k.w4s_gterms = nullptr;  // the gains of the reference arm are needed by both forms
+    CHECK(!ops::w4a4LutTakes(gate, true, k));
+    // round 2b: ops::w4a4WideTakes - the 256-token tile w4q_gemm_m2 (WHIRL_W4A4=4) only where the LUT form runs, the wide bit
+    // is set and the code object has w4q_gemm_m2; false: w4q_gemm_m (bitwise the same numbers)
+    k.w4s_gterms = tag("w4s_gain_terms");
+    CHECK(k.w4q_gemm_m2 == nullptr || k.w4q_gemm_m2 == tag("w4q_gemm_m2"));
+    k.w4q_gemm_m2 = nullptr;
+    CHECK(!ops::w4a4WideTakes(gate, true, k));  // no w4q_gemm_m2
+    k.w4q_gemm_m2 = tag("w4q_gemm_m2");
+    CHECK(ops::w4a4WideTakes(gate, true, k));
+    CHECK(!ops::w4a4WideTakes(gate, false, k));  // WHIRL_W4A4=2 / 3: w4q_gemm_m
+    CHECK(!ops::w4a4WideTakes(unaligned, true, k));  // the LUT form refuses it: so does the wide tile
+    CHECK(!ops::w4a4WideTakes(head, true, k));
+    // round 3 (v0252-w4a4r3): ops::w4a4Occ8Takes - w4q_gemm_m8 (the LUT GEMM at 192 VGPRs, WHIRL_W4A4=5) only where the LUT
+    // form runs, the occ8 bit is set and the code object has w4q_gemm_m8; false: w4q_gemm_m (bitwise the same numbers).
+    // Fails to build before the change (no w4a4Occ8Takes / MatmulKernels::w4q_gemm_m8)
+    k.w4q_gemm_m = tag("w4q_gemm_m");
+    CHECK(k.w4q_gemm_m8 == nullptr || k.w4q_gemm_m8 == tag("w4q_gemm_m8"));
+    k.w4q_gemm_m8 = nullptr;
+    CHECK(!ops::w4a4Occ8Takes(gate, true, k));  // no w4q_gemm_m8
+    k.w4q_gemm_m8 = tag("w4q_gemm_m8");
+    CHECK(ops::w4a4Occ8Takes(gate, true, k));
+    CHECK(!ops::w4a4Occ8Takes(gate, false, k));  // WHIRL_W4A4=2 / 3 / 4: not this kernel
+    CHECK(!ops::w4a4Occ8Takes(unaligned, true, k));  // the LUT form refuses it: so does m8
+    CHECK(!ops::w4a4Occ8Takes(head, true, k));
+    // v0252-w4a4lut: ops::w4a4RpipeTakes - w4q_gemm_mp (the level remap in the compute phase, WHIRL_W4A4=6) only where the LUT
+    // form runs, the rpipe bit is set and the code object has w4q_gemm_mp; false: w4q_gemm_m (bitwise the same numbers).
+    // Fails to build before the change (no w4a4RpipeTakes / MatmulKernels::w4q_gemm_mp)
+    CHECK(k.w4q_gemm_mp == nullptr || k.w4q_gemm_mp == tag("w4q_gemm_mp"));
+    k.w4q_gemm_mp = nullptr;
+    CHECK(!ops::w4a4RpipeTakes(gate, true, k));  // no w4q_gemm_mp
+    k.w4q_gemm_mp = tag("w4q_gemm_mp");
+    CHECK(ops::w4a4RpipeTakes(gate, true, k));
+    CHECK(!ops::w4a4RpipeTakes(gate, false, k));  // WHIRL_W4A4=2 / 3 / 4 / 5: not this kernel
+    CHECK(!ops::w4a4RpipeTakes(unaligned, true, k));  // the LUT form refuses it: so does mp
+    CHECK(!ops::w4a4RpipeTakes(head, true, k));
+    k.w4q_gemm_m = nullptr;  // the wide tile, m8 and mp ride on the LUT form
+    CHECK(!ops::w4a4WideTakes(gate, true, k));
+    CHECK(!ops::w4a4Occ8Takes(gate, true, k));
+    CHECK(!ops::w4a4RpipeTakes(gate, true, k));
+}

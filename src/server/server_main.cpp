@@ -69,6 +69,16 @@ static_assert(vram::min_prefill_batch >= prefill_chunk + prefill_merge);
 
 namespace {
 
+// v0252-gdnrepbd: numerics::Mode -> qwen35::GdnMode (spec.policy has no numerics edge; every mode named, no cast)
+qwen35::GdnMode gdnModeOf(numerics::Mode m) {
+    switch (m) {
+    case numerics::Mode::precise: return qwen35::GdnMode::precise;
+    case numerics::Mode::balance: return qwen35::GdnMode::balance;
+    case numerics::Mode::fast: return qwen35::GdnMode::fast;
+    }
+    return qwen35::GdnMode::precise;
+}
+
 // arch024-S0a (PLAN v3 N3, P-size): the inputs of the startup sizing's pure functions (startfit::*, vram::planFit,
 // numerics::serverPoolFit, tier::ramTierSize), gathered while the server sizes itself and logged as one line
 // "startup inputs: key=value ..." so tests/pins/startup_replay can recompute the decisions from a real log. Log only:
@@ -576,7 +586,10 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
         const std::uint64_t st1 = ssb.st1;
         const std::uint64_t pend1 = ssb.pend1;
         // (WHIRL_DUMP_KV: one "D kv: site=server.est_uma" line)
-        const KvFormat kv_est = numerics::kvEstimate(numerics::KvEstSite::server_uma, nreq, cfg.moe, numerics::kvEstimateRequest(settings::envGet("KV")));
+        // v0252-8sq4 (fallback): the per-request context is not settled here; ctx 0 = the larger format when the switch is on
+        const KvFormat kv_est = numerics::kvEstimate(numerics::KvEstSite::server_uma, nreq, cfg.moe, numerics::kvEstimateRequest(settings::envGet("KV")),
+                                                     numerics::fastKvQ8hMoe(device::profile(device::k_uma_estimate_arch).fast_kv_q8h_moe_ctx,
+                                                                            settings::envGet("FAST_KVQ8H"), 0));
         hip::UmaNeed need;
         need.weights = est.weights + (use_dflash && dfile ? am->sizing.dflashWeightBytes(*dfile) : 0);
         const std::uint64_t bufs =
@@ -622,6 +635,14 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
                  "raise the GPU memory / UMA frame buffer size in Armoury Crate or the BIOS");
             pool_req = *cap;
         }
+        // v0252-w4a4vram (PLAN V1-144): the carve-out this estimate leaves after the model, its buffers, the slots, the
+        // checkpoints, the KV pool (the size kept above) and the desktop reserve - the room of the fast dense W4A4 default's
+        // copy form (numerics::w4a4CopyPick). Unknown (= the LUT form) with --mmproj: on the integrated GPU the vision
+        // encoder is loaded after the KV pool and is not in this estimate.
+        if (!mmprojPath(opt.mmproj, [] { return settings::envGet("MMPROJ"); })) {
+            const std::uint64_t used = need.at(pool_req.value_or(need.want_tokens));
+            lo.w4a4_copy_room = uma.dedicated > used ? uma.dedicated - used : 0;
+        }
     }
     b.mem0 = ops->memInfo();
     std::optional<std::size_t> exec_req;  // unset = the device default (prefillExecDefault, after the load)
@@ -629,6 +650,8 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
         exec_req = settings::prefillChunk(nullptr);  // (arch025-N15: the shared number rule; malformed = unset)
         logI("prefill forward up to {} rows requested (WHIRL_PREFILL_CHUNK)", exec_req.value_or(0));
     }
+    // v0252-kvlong2 (O1): the q8 / q8h / q4 prefill dequant copy covers one request's context (the pool is sized after the load)
+    lo.dq_ctx = slot_ctx;
     std::unique_ptr<qwen35::Model>& mp = b.mp = model::loadServerModel(*am, f, 0, stats, lo);  // the arch module's load (X-16)
     qwen35::Model& model = *mp;
     // whole schedule chunks that fit the prefill batch (a forward never exceeds the batch:
@@ -871,6 +894,11 @@ private:
 void ServerRun::planSlots() {
     // slots: KV-cache regions, recurrent state, MTP hidden rows
     model.gdn_replay = settings::gdnReplay();
+    // v0252-gdnrep round 2 / v0252-gdnrepbd: a code object with the replay twins (gfx1151) replays when WHIRL_GDN_REPLAY says so,
+    // or - unset - where the device row defaults it (dense model; fast without a fast E1 default, balance over E1's select
+    // mode; never precise, never MoE, never with WHIRL_E1 set: qwen35::gdnReplayDefault); "0" opts out. Logged in makeEngine.
+    model.gdn_replay_optin = settings::gdnReplayOptin(
+        qwen35::gdnReplayDefault(model.cfg.moe, gdnModeOf(nreq.mode), settings::e1().has_value(), model.arch));
     // REVIEW-0221 C3: the pre-load estimate can be off (it lowered --parallel 16 -> 15 for a 16384-token request and the
     // real pool held 13312). With the weights and buffers loaded, measure the VRAM usable now (same rule as the pool
     // sizing below) and lower --parallel again, one slot at a time, until one request of min(ctx-per-slot, 16384)
@@ -993,6 +1021,18 @@ void ServerRun::makeEngine() {
     eo.ngram_force = settings::ngramForce(false);
     // WHIRL_SLOT_DRAFTS: 0 / unset uniform, 1 marginal-gain swaps, 2 cost-model allocation
     if (const std::optional<std::uint32_t> sd = settings::slotDrafts()) eo.slot_drafts = *sd;  // (config.settings, arch025-lane1 leg 8)
+    // v0252-e1p1 (feat026-acc port): WHIRL_SPEC_ACC 0 host (default), 1 pinned, 2 gpu, 3 gpu-zc, 4 check, or those names
+    // (EngineOptions::spec_acc); a bad value warns and runs host (FR-SRV P3-10: never a startup failure)
+    // v0252-b5 round 3 (E1 review item C2): spec_acc_env = the mode the user set (a bad value: 0 = host, what the warning
+    // says); the default E1 below yields to it (chooseE1)
+    std::optional<std::uint32_t> spec_acc_env;
+    if (const std::optional<std::string> sa = settings::specAcc()) {
+        if (const std::optional<std::uint32_t> m = parseSpecAcc(*sa)) eo.spec_acc = *m;
+        else logW("WHIRL_SPEC_ACC={} is not one of 0..4 / host, pinned, gpu, gpu-zc, check; using 0 (host)", *sa);
+        spec_acc_env = eo.spec_acc;
+    }
+    // v0252-e1p1b (E1): WHIRL_E1 0 / 1 / 2 (EngineOptions::e1; v0252-e1p1c: 2 = one cycle ahead) is chosen below, once the
+    // backend can say whether the model has the E1 path (v0252-e1def)
     if (lm.use_dflash) {
         // MTP-only settings: the per-slot MTP draft allocation, the draft-head vocabulary subset and
         // the MTP draft attention window have nothing to act on without the MTP block (qwen35::dflashMtpOnly, module
@@ -1022,14 +1062,66 @@ void ServerRun::makeEngine() {
     eo.lcp_on = settings::envFlag("SYS_LCP", true);
     eo.n_ck = lm.n_ck;
     eo.tail_ck = settings::tailCk();  // debug knob: WHIRL_TAIL_CK=0 turns the tail checkpoint off
-    // v0252-n10: the tail checkpoint written inside the prefill forward (R9700 only in 0.2.5.2; the 8060S row is false)
-    eo.tail_ck_in_forward = device::profile(model.arch).tail_ck_in_forward;
+    // v0252-n10: the tail checkpoint written inside the prefill forward (the device row; both cards since v0252-tailck8s);
+    // WHIRL_TAIL_CK_IN_FWD=0 / 1 overrides it (A/B switch, same bits)
+    eo.tail_ck_in_forward = settings::tailCkInForward(device::profile(model.arch).tail_ck_in_forward);
     eo.n_spe = startfit::sharedCkpts(lm.n_ck, lm.no_pc, [&] { return lm.n_spe_plan; });  // (module server.kv_fit, arch025-lane1 leg 10)
     eo.ckpt_host = settings::envFlag("CKPT_HOST", false);
     eo.prefill_exec = lm.prefill_exec;
     eo.seed = seed0;
 
     backend = makeQwen35Backend(model);
+    // v0252-e1def (PLAN V1-93): WHIRL_E1 when set (a bad value warns and runs 0); else the device profile's default for the
+    // model class (2 = the one-cycle lookahead for MoE models on the R9700, 0 elsewhere), only where a cycle can use it
+    const std::optional<std::string> e1_env = settings::e1();
+    const E1Choice e1c = chooseE1(e1_env, qwen35::e1Default(model.cfg.moe, model.arch),
+                                  E1Site{.mtp = eo.use_mtp,
+                                         .dflash = eo.use_dflash,
+                                         .relax = eo.relax.on,
+                                         .fast = nreq.mode == numerics::Mode::fast,
+                                         .model_ok = backend->e1InputsOk(),
+                                         .spec_acc_env = spec_acc_env,
+                                         // v0252-e1fast: fast mode's own default, with the device's relaxed accept only
+                                         .fast_def = qwen35::e1DefaultFast(model.cfg.moe, model.arch),
+                                         .relax_dev = backend->specRelaxOk()});
+    eo.e1 = e1c.e1;
+    // v0252-e1len (PLAN V1-93): only the DEFAULT is length-aware - at or above this context length a decode cycle runs
+    // the ordinary way (the boundary and the measurements it comes from: qwen35::e1_default_ctx_max). An explicitly set
+    // WHIRL_E1 gets 0 = every length: the user's order, unchanged.
+    eo.e1_ctx_max = e1DefaultCtxMax(e1c, qwen35::e1CtxMax(model.arch));  // v0252-e1s8 round 2: the card's own boundary
+    // v0252-e1fast: fast mode's own boundary (device::Profile::e1_ctx_max_fast) for fast's own default
+    if (nreq.mode == numerics::Mode::fast) eo.e1_ctx_max = e1DefaultCtxMax(e1c, qwen35::e1CtxMaxFast(model.arch));
+    // v0252-swe1: a dense model's default has its own boundary in every mode (device::Profile::e1_ctx_max_dense, 0 = none; the
+    // MoE boundaries above were measured on Ornith). Round 2: gfx1151 dense precise / balance below 33025 (swe1-bal KEEP)
+    if (!model.cfg.moe) eo.e1_ctx_max = e1DefaultCtxMax(e1c, qwen35::e1CtxMaxDense(model.arch));
+    if (e1c.bad) logW("WHIRL_E1={} is not 0, 1 or 2; using 0", *e1_env);
+    // v0252-gdnrepbd: once at load, which DeltaNet verify runs (replay / snapshot sets) and what E1 does with it, and why
+    {
+        qwen35::GdnVerifyIn gv;
+        gv.choice = model.k.caps.gdn_replay_twins && !model.k.caps.gdn_replay;
+        gv.wanted = model.gdn_replay_optin;
+        gv.replay = model.gdn_replay;
+        gv.env_set = settings::envGet("GDN_REPLAY").has_value();
+        gv.e1_set = e1_env.has_value();
+        gv.e1 = eo.e1;
+        if (const std::string l = qwen35::gdnVerifyLine(gv); !l.empty()) logI("{}", l);
+    }
+    // v0252-swe1 round 2: WHIRL_E1_GROW (EngineOptions::e1_grow: 0 = every growth of the draft count behind a cycle in flight drains)
+    if (const std::optional<std::string> g = settings::e1Grow()) {
+        if (const std::optional<float> v = parseE1Grow(*g)) {
+            eo.e1_grow = *v;
+            logI("decode: WHIRL_E1_GROW={} (a growth of the automatic draft count behind a cycle in flight drains once the clamps cost {} of a cycle)", *g, *v);
+        } else {
+            logW("WHIRL_E1_GROW={} is not a number >= 0; using {}", *g, eo.e1_grow);
+        }
+    }
+    // v0252-b5 round 3 (C2): the explicit accept mode wins over the default lookahead (which would raise it to gpu-zc)
+    if (e1c.yielded)
+        logI("the default E1 lookahead is off: WHIRL_SPEC_ACC={} ({}) is set and stays as set (WHIRL_E1=2 turns the lookahead on)", eo.spec_acc,
+             specAccName(eo.spec_acc));
+    // v0252-b5 round 3 (PLAN V1-117): the multi-block verify argmax kernels as this load chose them (Model::load: the
+    // device profile's default for MoE models in fast mode on the R9700, or WHIRL_ARGMAX_MB)
+    if (model.argmax_mb != 0) logI("verify argmax: multi-block kernels on (WHIRL_ARGMAX_MB=0 turns them off)");
     engine.emplace(*backend, *lm.ops, tok, eo);
     // the checkpoint VRAM is measured around allocState only (F-7: Engine::allocStateMeasured, CPU-tested order)
     const Engine::StateMem mem_ck = engine->allocStateMeasured();
@@ -1250,7 +1342,7 @@ void ServerRun::planPool() {
         // (startfit::poolFitExplicit / poolAdjust, module server.kv_fit, arch025-lane1 leg 10)
         const startfit::PoolFitExplicit fe = startfit::poolFitExplicit(lm.is_uma, opt.ctx.has_value(), opt.ctx_per_slot.has_value());
         {
-            const numerics::KvFitLabel lb = numerics::kvFitLabel(nreq, lm.cfg.moe, model.kv_choice.kv);
+            const numerics::KvFitLabel lb = numerics::kvFitLabel(nreq, lm.cfg.moe, model.kv_choice.kv, device::profile(model.arch).numerics_8060s);
             lm.sin.put("pool.avail", avail);
             lm.sin.put("pool.per_token", model.kvBytesPerToken());
             lm.sin.put("pool.req", lm.pool_req ? std::to_string(*lm.pool_req) : std::string("-"));
@@ -1265,7 +1357,7 @@ void ServerRun::planPool() {
         }
         const numerics::PoolFit pf = numerics::serverPoolFit(avail, model.kvBytesPerToken(), lm.pool_req,
                                                              fe.pool, lm.slot_ctx, fe.slot, kv_page, 8 * lm.cap_max,
-                                                             numerics::kvFitLabel(nreq, lm.cfg.moe, model.kv_choice.kv));
+                                                             numerics::kvFitLabel(nreq, lm.cfg.moe, model.kv_choice.kv, device::profile(model.arch).numerics_8060s));
         if (pf.refuse) throw app::UserError(app::exit_vram, pf.msg);
         const std::string fit_why = std::format("{:.2f} GiB usable for the KV cache ({}), {:.1f} KiB per token in {}", avail / 1073741824.0,
                                                 budget_note.empty() ? "free VRAM" : "WDDM budget minus the margin",
@@ -1394,7 +1486,9 @@ void ServerRun::planPool() {
     {
         const std::uint32_t pool_now = model.pool_pages * kv_page;
         // (startfit::poolFloorWarn, module server.kv_fit; arch025-lane1 leg 9)
-        const bool int8_hint = model.kv_choice.kv == KvFormat::f16 && !lm.cfg.moe && nreq.mode == numerics::Mode::precise;
+        // (v0252-ornkv2 text item: a MoE model too on the card where its balance KV is int8, the gfx1151 row)
+        const bool int8_hint = model.kv_choice.kv == KvFormat::f16 && (!lm.cfg.moe || device::profile(model.arch).numerics_8060s) &&
+                               nreq.mode == numerics::Mode::precise;
         if (const std::string w = startfit::poolFloorWarn(pool_now, slot_ctx_eff, opt.parallel, int8_hint); !w.empty()) logW("{}", w);
     }
 }

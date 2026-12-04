@@ -46,6 +46,18 @@ void Context::setStateCapture(u32 row, std::span<const DevPtr> conv, std::span<c
     ck_cap_row = row;
 }
 
+// v0252-e1p1b (E1, PLAN V1-93 P1b): the replay count of sequence s (replay mode; context.h). npend_dev: the kernels read
+// it from the sequence's ctl_npend word (GdnSeg npend < 0 = the int at snap[0], unused in replay mode; kernel_args.h)
+void Context::replayCount(GdnSeg& g, std::uint32_t s) const {
+    const Seq& sq = seqs[s];
+    if (sq.npend == npend_dev) {
+        g.npend = -1;
+        g.snap[0] = ctlWord(s, ctl_npend);
+        return;
+    }
+    g.npend = static_cast<i32>(sq.npend);
+}
+
 GdnSegs Context::gdnSegsBatch(const BatchPlan& bp, std::size_t i, bool conv) const {
     GdnSegs segs;
     i32 row = 0;
@@ -57,7 +69,20 @@ GdnSegs Context::gdnSegsBatch(const BatchPlan& bp, std::size_t i, bool conv) con
         segs.s[kk].nrows = static_cast<i32>(sg.nd + 1);
         if (gdn_replay) {
             segs.s[kk].pend = pendPtr(sq, i, conv);
-            segs.s[kk].npend = static_cast<i32>(sq.npend);
+            replayCount(segs.s[kk], sg.seq);  // v0252-e1p1b: by value or the sequence's ctl_npend word
+            row += static_cast<i32>(sg.nd + 1);
+            continue;
+        }
+        if (sq.npend == npend_dev) {
+            // v0252-e1s8 (E1 in snapshot mode, kernels/gdn_select.h; verifyBatchEnqueue checked one sequence, nd <= sel_m and
+            // the spare set): a SELECT segment - candidates = the last verify's snapshot sets 0 .. m - 1 then the live state,
+            // the input picked on the device from the sequence's NPEND word, the final state into the spare set
+            const u32 m = std::min(sq.sel_m, gdn_max_snap - 1);
+            segs.s[kk].state = conv ? e1_conv[i] : e1_ssm[i];
+            for (u32 j = 0; j < m; ++j) segs.s[kk].snap[j] = conv ? snap_conv[j][i] : snap_ssm[j][i];
+            segs.s[kk].snap[m] = conv ? sq.conv[i] : sq.ssm[i];
+            segs.s[kk].pend = ctlWord(sg.seq, ctl_npend);
+            segs.s[kk].npend = static_cast<i32>(m);
             row += static_cast<i32>(sg.nd + 1);
             continue;
         }
@@ -68,6 +93,27 @@ GdnSegs Context::gdnSegsBatch(const BatchPlan& bp, std::size_t i, bool conv) con
         row += static_cast<i32>(sg.nd + 1);
     }
     return segs;
+}
+
+// v0252-e1s8 round 2 (A): context.h
+bool Context::isSelect(const GdnSegs& segs) const {
+    if (gdn_replay) return false;
+    for (const GdnSeg& g : segs.s)
+        if (g.pend != 0) return true;
+    return false;
+}
+
+Context::GdnDecodeFns Context::gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select, bool rep) const {
+    GdnDecodeFns f;
+    if (rep) {  // v0252-gdnrep: the replay twins (isReplayTwin; never together with select)
+        f.conv = dp.gates == ops::GdnDecodeGates::abconv ? k.gdn_abconv_rep[ti(beta_ty)] : k.gdn_conv_l2_rep;
+        f.step = k.gdn_step_norm_rep;
+        return f;
+    }
+    if (dp.gates == ops::GdnDecodeGates::abconv) f.conv = select ? k.gdn_abconv_sel[ti(beta_ty)] : dp.f;
+    else f.conv = select ? k.gdn_conv_l2_sel : k.gdn_conv_l2;
+    f.step = select ? k.gdn_step_norm_sel : k.gdn_step_norm;
+    return f;
 }
 
 GdnSegs Context::gdnSegsSingle(std::size_t i, bool conv, u32 n) const {
@@ -189,6 +235,10 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
         const u32 n_seg = bplan ? static_cast<u32>(bplan->segs.size()) : 1;
         const GdnSegs segs_c = bplan ? gdnSegsBatch(*bplan, i, true) : gdnSegsSingle(i, true, n);
         const ops::GdnDecodePlan dp = ops::chooseGdnDecode(g.beta.ty, n, small_max, nf().prec_dec, nf().dbg_flags, bap, k);
+        // v0252-e1s8 round 2 (A): a select verify launches the select twins (verifyBatchEnqueue checked selectOk)
+        // v0252-gdnrep: a replay table on gfx1151 launches the replay twins (isReplayTwin)
+        const GdnDecodeFns lf = gdnDecodeFns(dp, g.beta.ty, isSelect(segs_c), isReplayTwin(segs_c));
+        if (lf.conv == nullptr || lf.step == nullptr) throw ModelError("BadBatch");
         if (dp.gates == ops::GdnDecodeGates::precise_ba || dp.gates == ops::GdnDecodeGates::precise_split) {
             // precise decode: [beta; alpha] on the f16 GEMM from h (f32, written by
             // rmsnormQ8), the gates, then the same conv step as below
@@ -201,24 +251,24 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
                 matmul(g.alpha, h, alpha, n, false);
                 hip::launch(k.gdn_gates, D((nhr + 63) / 64), D(64), 0, stream, beta, alpha, g.dt, g.a, I(nhr), I(nh));
             }
-            hip::launch(k.gdn_conv_l2, D(ch / 128, n_seg), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps,
+            hip::launch(lf.conv, D(ch / 128, n_seg), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps,
                         segs_c);
         } else if (dp.gates == ops::GdnDecodeGates::abconv) {
             // beta/alpha projections and the conv step share one launch
             const u32 ab_blocks = (2 * nh + 7) / 8;
-            hip::launch(dp.f, D(ab_blocks * n + (ch / 128) * n_seg), D(256), 0, stream, g.beta.ptr, g.alpha.ptr, g.beta.row_bytes, xq, xd,
+            hip::launch(lf.conv, D(ab_blocks * n + (ch / 128) * n_seg), D(256), 0, stream, g.beta.ptr, g.alpha.ptr, g.beta.row_bytes, xq, xd,
                         beta, alpha, g.dt, g.a, I(g.beta.ncols), I(nh), I(n), qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps,
                         segs_c);
         } else {
             hip::launch(dp.f, D((2 * nh + 7) / 8, n), D(256), 0, stream, g.beta.ptr, g.alpha.ptr, g.beta.row_bytes, xq,
                         xd, beta, alpha, g.dt, g.a, I(g.beta.ncols), I(nh));
-            hip::launch(k.gdn_conv_l2, D(ch / 128, n_seg), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps,
+            hip::launch(lf.conv, D(ch / 128, n_seg), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps,
                         segs_c);
         }
         mark(OpClass::gdn_prep);
         const float scale_g = 1.0f / std::sqrt(static_cast<float>(cfg.d_state));
         const GdnSegs segs_s = bplan ? gdnSegsBatch(*bplan, i, false) : gdnSegsSingle(i, false, n);
-        hip::launch(k.gdn_step_norm, D(nh, n_seg), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
+        hip::launch(lf.step, D(nh, n_seg), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
                     scale_g, cfg.eps, I(cfg.n_v_heads), I(ch), segs_s);
         xq_src = gdn_out;
         xq_n = n;

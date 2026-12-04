@@ -40,6 +40,10 @@ inline bool mtp() { return envFlag("MTP", true); }
 inline bool mtpQ4() { return envFlag("MTP_Q4", true); }
 // WHIRL_TAIL_CK: the prefill's tail checkpoint forward end (default on; 0 = off, debug knob).
 inline bool tailCk() { return envFlag("TAIL_CK", true); }
+// v0252-tailck8s (PLAN V1-138): WHIRL_TAIL_CK_IN_FWD, whirl-server's TAIL-CK checkpoint written inside the prefill forward
+// (EngineOptions::tail_ck_in_forward): unset = `def` (device::Profile::tail_ck_in_forward), "0" = off (the forward ends at
+// the tail point, as 0.2.5.1), other values on. A/B switch only: either way the same output bits.
+inline bool tailCkInForward(bool def) { return envFlag("TAIL_CK_IN_FWD", def); }
 // WHIRL_DRAFT_HEAD=q4: the older Q4_K draft head instead of the 2-bit one.
 inline bool draftHeadQ4() { return envGet("DRAFT_HEAD").value_or("") == "q4"; }
 // WHIRL_DRAFT_MODEL / WHIRL_DRAFT_VOCAB / WHIRL_MODE: passed as text to their resolvers
@@ -96,6 +100,12 @@ inline std::uint32_t ngramMax(std::uint32_t def, const Warn& warn) { return envU
 inline bool mtpFullHead() { return envGet("MTP_FULLHEAD").has_value(); }
 // WHIRL_GDN_REPLAY (default on), WHIRL_NGRAM (the caller's default: on), WHIRL_NGRAM_FORCE: set and not "0".
 inline bool gdnReplay() { return envFlag("GDN_REPLAY", true); }
+// v0252-gdnrep: WHIRL_GDN_REPLAY set and not "0" - the explicit request a code object with only the replay twins (gfx1151,
+// Caps::gdn_replay_twins) needs before it replays (its default stays snapshot mode; kernels::gdnReplayUsable).
+inline bool gdnReplayExplicit() { return envFlag("GDN_REPLAY", false); }
+// v0252-gdnrep round 2: the replay request of a code object with the twins - WHIRL_GDN_REPLAY set: not "0" = on, "0" = off (the
+// opt-out); unset = `def` (whirl-server: qwen35::gdnReplayDefault of the model class / mode / E1 setting)
+inline bool gdnReplayOptin(bool def) { return envFlag("GDN_REPLAY", def); }
 inline bool ngram(bool def) { return envFlag("NGRAM", def); }
 inline bool ngramForce(bool def) { return envFlag("NGRAM_FORCE", def); }
 // WHIRL_NGRAM_SLOPE: std::strtof of the text (both former readers); `def` when unset.
@@ -125,6 +135,15 @@ inline std::optional<std::uint32_t> visCkptMin(const Warn& warn) { return envU32
 // WHIRL_SLOT_DRAFTS: unset nullopt; "2" = 2 (cost-model allocation), "0" = 0 (uniform), any other text 1 (marginal-gain swaps).
 std::optional<std::uint32_t> parseSlotDrafts(const std::optional<std::string>& v);
 inline std::optional<std::uint32_t> slotDrafts() { return parseSlotDrafts(envGet("SLOT_DRAFTS")); }
+// v0252-e1p1 (feat026-acc port): WHIRL_SPEC_ACC as text; whirl-server parses it with server::parseSpecAcc (the names
+// host / pinned / gpu / gpu-zc / check or 0..4; a bad value warns there and runs host)
+inline std::optional<std::string> specAcc() { return envGet("SPEC_ACC"); }
+// v0252-e1p1b (E1, PLAN V1-93 P1b): WHIRL_E1 as text; whirl-server parses it with server::parseE1 (0 / 1 / 2, v0252-e1p1c:
+// 2 = the one-cycle lookahead; a bad value warns there and runs 0)
+inline std::optional<std::string> e1() { return envGet("E1"); }
+// v0252-swe1 round 2: WHIRL_E1_GROW as text; whirl-server parses it with server::parseE1Grow (a number >= 0, the fraction of a
+// cycle one growth drain of the snapshot-mode lookahead costs: EngineOptions::e1_grow; a bad value warns there, the default runs)
+inline std::optional<std::string> e1Grow() { return envGet("E1_GROW"); }
 // WHIRL_GATHER_MS: std::stod (a leading number counts); unset or unreadable nullopt (the engine's default stays).
 std::optional<double> parseGatherMs(const std::optional<std::string>& v);
 inline std::optional<double> gatherMs() { return parseGatherMs(envGet("GATHER_MS")); }

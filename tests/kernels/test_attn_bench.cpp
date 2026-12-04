@@ -7,13 +7,16 @@
 // different ways; the CPU tolerance tests are in test_attn.cpp).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <numeric>
+#include <thread>
 
 #include "kt.h"
+#include "kt_sx_arm.h"
 
 namespace kt {
 
@@ -512,8 +515,346 @@ static void benchPrefill1151(Ctx& c) {
     }
 }
 
+// v0252-strixc2 (PLAN V1-09): the kernel A/B of the balance prefill attention attn_sx<NP> (B) against attn_prefill_wmma
+// (A: the kernel the gfx1151 balance prefill runs today, f16 cache and KG-3 copy alike) - WHIRL_KT_BENCH_SX=1 with
+// --only attnbench. f16 paged cache (shuffled pages, as the pool), n queries at the end of L keys (pos L - n), the
+// production launch geometry (head ranges of <= 4096 x 128k query-key pairs, ops::chooseAttnPrefill headParts; attn_sx NP
+// by ops::attnSxFor's rule). Rounds alternate ABBA / BAAB (each arm timed twice per round, one launch series each after
+// one warm series); per round ratio = mean(A) / mean(B) (> 1: attn_sx faster). Cells: WHIRL_KT_BENCH_SHAPES (default
+// "24/4,16/2" = Swift, Ornith), WHIRL_KT_BENCH_NS ("2048,4096"), WHIRL_KT_BENCH_LS ("8192,32768,65536,131072"),
+// WHIRL_KT_BENCH_ROUNDS (6). Lines: "SXAB <heads>/<kv> n <n> L <L> round <r> A <us> B <us> ratio <x>" per round,
+// "SXNUM ... rel_rms <x> maxabs <y> finite <0|1>" per cell (B vs A over the whole output; also a check row: rel_rms <= 4e-3,
+// finite - the v0252-b8s-c2 pair limit). The judge (scratch/v0252_strixc2/strixc2_kt_judge.py) applies the KEEP rule.
+// v0252-attnlat (PLAN V1-148): WHIRL_KT_BENCH_SX_B=<kernel> (kt_sx_arm.h) replaces arm B by that kernel launched with arm A's
+// geometry and arguments ({cdiv(n, 128), heads per launch, 1} x 256): fa_probe_* (a phase removed; SXNUM is an info row, Kind
+// skip, never a failure) or a same-bits candidate (attn_pfx_f16r; attn_prefill_wmma = A/A control: SXNUM is a bitwise row).
+// v0252-attnsx: an sx_same_bits / sx_probe arm (attn_sx8, attn_sxp_*8 - the probes only in a -DWHIRL_ATTNSX_PROBES code object -
+// and round 2's product forms attn_sxn2 / 4 / 8) makes arm A attn_sx<NP> (NP = the arm name's last digit) and runs both arms at
+// attn_sx<NP>'s grid; cells whose attn_sx pick is another NP are skipped (SXSKIP).
+static std::vector<int> envInts(const char* name, std::vector<int> def) {
+    const char* e = std::getenv(name);
+    if (!e) return def;
+    std::vector<int> v;
+    std::string s = e;
+    for (std::size_t a = 0; a < s.size();) {
+        std::size_t b = s.find_first_of(",/", a);
+        if (b == std::string::npos) b = s.size();
+        if (b > a) v.push_back(std::atoi(s.substr(a, b - a).c_str()));
+        a = b + 1;
+    }
+    return v.empty() ? def : v;
+}
+
+static void benchSx1151(Ctx& c) {
+    const int hd = 256, qstride = 2 * hd;
+    const float scale = 1.0f / 16.0f;
+    const auto fA = c.fnOpt("attn_prefill_wmma");
+    const hip::Function fsx[3] = {c.fnOpt("attn_sx2"), c.fnOpt("attn_sx4"), c.fnOpt("attn_sx8")};
+    const sxarm::Arm arm = sxarm::armFromEnv(std::getenv("WHIRL_KT_BENCH_SX_B"));
+    const hip::Function fX = arm.kind == sxarm::Kind::sx || arm.kind == sxarm::Kind::invalid ? hip::Function{} : c.fnOpt(arm.kernel);
+    // v0252-attnsx: sx_same_bits / sx_probe arms run at attn_sx<NP>'s geometry against attn_sx<NP> (kt_sx_arm.h); round 2: NP =
+    // the arm name's last digit (attn_sxn2 -> attn_sx2, the probes and attn_sxn8 -> attn_sx8)
+    const bool sxg = sxarm::sxGeometry(arm.kind);
+    const int armNp = sxg ? sxarm::sxArmNp(arm.kernel) : 0;
+    const hip::Function fSxA0 = armNp == 8 ? fsx[2] : armNp == 4 ? fsx[1] : armNp == 2 ? fsx[0] : hip::Function{};
+    // v0252-attnsx round 7: WHIRL_KT_BENCH_SX_A (arm A = attn_sxn<NP> instead of attn_sx<NP>) and WHIRL_KT_BENCH_PAGES (contig =
+    // identity pages, the server's KG-3 copy layout); both kt_sx_arm.h, unit-tested
+    const sxarm::Pages layout = sxarm::pagesFromEnv(std::getenv("WHIRL_KT_BENCH_PAGES"));
+    const char* armA = sxg ? sxarm::armAFromEnv(std::getenv("WHIRL_KT_BENCH_SX_A"), armNp) : "";
+    const hip::Function fSxA = armA != nullptr && *armA != '\0' ? c.fnOpt(armA) : fSxA0;
+    const std::string nameA = !sxg ? "attn_prefill_wmma" : armA != nullptr && *armA != '\0' ? std::string(armA) : "attn_sx" + std::to_string(armNp);
+    std::printf("   SXPAGES %s\n", layout == sxarm::Pages::contig ? "contig" : layout == sxarm::Pages::shuffled ? "shuffled" : "invalid");
+    if (sxg) std::printf("   SXARM A %s\n", armA == nullptr ? "invalid" : nameA.c_str());
+    // v0252-attnsx round 8: sustained mode, only for the attn_sx-geometry arms (both arms attn_sx<NP>-shaped)
+    const sxarm::Sustain sus = sxarm::sustainFromEnv(std::getenv("WHIRL_KT_BENCH_SUSTAIN"), std::getenv("WHIRL_KT_BENCH_SUSTAIN_GAP"));
+    const auto t_bench0 = std::chrono::steady_clock::now();
+    if (sus.on || !sus.valid) std::printf("   SXSUSTAIN %s\n", !sus.valid ? "invalid" : !sxg ? "refused (needs an attn_sx-geometry arm B)" : "on");
+    // v0252-attnsx round 9: the KG-3 copy before every sustained call (kt_sx_arm.h copyFromEnv)
+    const sxarm::Copy copy = sxarm::copyFromEnv(std::getenv("WHIRL_KT_BENCH_SUSTAIN_COPY"));
+    const hip::Function fDq = copy == sxarm::Copy::on ? c.fnOpt("kv_dq_rows_r") : hip::Function{};
+    if (copy != sxarm::Copy::off) {
+        const char* why = copy == sxarm::Copy::invalid ? "WHIRL_KT_BENCH_SUSTAIN_COPY: not 0 / 1"
+                          : !sus.on                    ? "WHIRL_KT_BENCH_SUSTAIN_COPY needs WHIRL_KT_BENCH_SUSTAIN"
+                          : layout != sxarm::Pages::contig ? "WHIRL_KT_BENCH_SUSTAIN_COPY needs WHIRL_KT_BENCH_PAGES=contig"
+                          : !fDq                       ? "kv_dq_rows_r not in this code object"
+                                                       : nullptr;
+        std::printf("   SXCOPY %s\n", why ? "refused" : "on (kv_dq_rows_r of keys 0 .. L - 1 before every call)");
+        if (why) {
+            c.rep.skip("attnbench", "kernel A/B sustained + copy", why);
+            return;
+        }
+    }
+    if (!sus.valid || (sus.on && !sxg)) {
+        c.rep.skip("attnbench", "kernel A/B sustained", !sus.valid ? "WHIRL_KT_BENCH_SUSTAIN / _GAP: not seconds in (0, 600] / [0, 600]"
+                                                                   : "WHIRL_KT_BENCH_SUSTAIN: needs an sx_same_bits / sx_probe arm B");
+        return;
+    }
+    if (layout == sxarm::Pages::invalid || armA == nullptr) {
+        c.rep.skip("attnbench", "kernel A/B", layout == sxarm::Pages::invalid ? "WHIRL_KT_BENCH_PAGES: not shuffled / contig" : "WHIRL_KT_BENCH_SX_A: not a same-bits kernel of the arm's NP");
+        return;
+    }
+    if (arm.kind != sxarm::Kind::sx) {
+        std::printf("   SXARM B %s kind %s\n", arm.kernel.c_str(), sxarm::kindName(arm.kind));
+        if (arm.kind == sxarm::Kind::invalid || (sxg ? !fSxA : !fA) || !fX) {
+            c.rep.skip("attnbench", "kernel A/B " + nameA + " vs " + arm.kernel,
+                       arm.kind == sxarm::Kind::invalid ? "WHIRL_KT_BENCH_SX_B: not a probe / same-bits kernel (kt_sx_arm.h)" : "kernel not in this code object");
+            return;
+        }
+    } else if (!fA || (!fsx[0] && !fsx[1] && !fsx[2])) {
+        std::printf("   SX: attn_prefill_wmma / attn_sx* not in this code object\n");
+        c.rep.skip("attnbench", "attn_sx kernel A/B", "kernel not in this code object");
+        return;
+    }
+    const std::vector<int> shp = envInts("WHIRL_KT_BENCH_SHAPES", {24, 4, 16, 2});
+    const std::vector<int> ns = envInts("WHIRL_KT_BENCH_NS", {2048, 4096});
+    const std::vector<int> ls = envInts("WHIRL_KT_BENCH_LS", {8192, 32768, 65536, 131072});
+    const int rounds = std::getenv("WHIRL_KT_BENCH_ROUNDS") ? std::max(1, std::atoi(std::getenv("WHIRL_KT_BENCH_ROUNDS"))) : 6;
+    const int lmax = *std::max_element(ls.begin(), ls.end());
+    for (std::size_t si = 0; si + 1 < shp.size(); si += 2) {
+        const int heads = shp[si], nkv = shp[si + 1];
+        if (heads <= 0 || nkv <= 0 || heads % nkv != 0) continue;
+        const int grp = heads / nkv;
+        // the f16 cache for the longest L of this shape (shorter L read its first keys): random N(0, 0.3) f16 values,
+        // a 1M-element random block repeated (generation time), shuffled pages
+        const int pages = (lmax + wk::kKvPage - 1) / wk::kKvPage;
+        const std::size_t nel = static_cast<std::size_t>(pages) * wk::kKvPage * nkv * hd;
+        std::vector<int> pt(static_cast<std::size_t>(pages));
+        std::iota(pt.begin(), pt.end(), 0);
+        if (layout == sxarm::Pages::shuffled) std::shuffle(pt.begin(), pt.end(), c.rng);  // v0252-attnsx r7: contig = identity pages
+        Buf dpt(pt);
+        std::vector<std::uint16_t> kh(nel), vh(nel);
+        {
+            const std::size_t blk = std::min<std::size_t>(nel, 1u << 20);
+            const auto kf = c.randn(blk, 0.3f), vf = c.randn(blk, 0.3f);
+            for (std::size_t i = 0; i < nel; ++i) {
+                kh[i] = f2h(kf[i % blk]);
+                vh[i] = f2h(vf[(i * 7 + 3) % blk]);
+            }
+        }
+        Buf dk(kh), dv(vh);
+        wk::KvArgs a{};
+        a.k = dk.p();
+        a.v = dv.p();
+        a.ptab = dpt.p();
+        for (const int n : ns) {
+            const std::vector<float> qp = c.randn(static_cast<std::size_t>(n) * heads * qstride);
+            Buf dq(qp), outA(static_cast<std::size_t>(n) * heads * hd * 4), outB(outA.bytes());
+            for (const int L : ls) {
+                if (L < n) continue;
+                Buf dpos(std::vector<int>{L - n});
+                // head ranges (ops::chooseAttnPrefill headParts): <= 4096 x 128k query-key pairs per launch
+                const long long budget = 4096ll * 131072ll;
+                int P = static_cast<int>(std::min<long long>(heads, (static_cast<long long>(n) * L + budget - 1) / budget));
+                while (P > 1 && heads % P != 0) ++P;
+                const int hp = heads / P;
+                int np = 0;
+                for (const int x : {8, 4, 2})
+                    if (grp % x == 0) {
+                        np = hp % x == 0 ? x : 0;
+                        break;
+                    }
+                const bool armx = arm.kind != sxarm::Kind::sx && !sxg;  // arm B at attn_prefill_wmma's geometry
+                if (sxg && np != armNp) {
+                    std::printf("   SXSKIP %d/%d n %d L %d: attn_sx pick is NP %d, arm %s needs NP %d\n", heads, nkv, n, L, np, arm.kernel.c_str(), armNp);
+                    continue;
+                }
+                const hip::Function fB = armx || sxg ? fX : np == 8 ? fsx[2] : np == 4 ? fsx[1] : np == 2 ? fsx[0] : hip::Function{};
+                if (!fB) {
+                    std::printf("   SXSKIP %d/%d n %d L %d: no attn_sx for group %d / %d heads per launch\n", heads, nkv, n, L, grp, hp);
+                    continue;
+                }
+                const unsigned cols = armx ? 0u : 64u / static_cast<unsigned>(np);
+                auto goA = [&] {
+                    for (int p = 0; p < P; ++p) {
+                        if (sxg)  // arm A = attn_sx<NP> at its production geometry
+                            hip::launch(fSxA, hip::Dim3{cdiv(n, cols) * static_cast<unsigned>(hp / np), 1, 1}, {256, 1, 1}, 0, c.s, dq.p(), a,
+                                        outA.p(), heads, nkv, qstride, dpos.p(), n, scale, p * hp);
+                        else
+                            hip::launch(fA, {cdiv(n, 128), static_cast<unsigned>(hp), 1}, {256, 1, 1}, 0, c.s, dq.p(), a, outA.p(), heads, nkv, qstride,
+                                        dpos.p(), n, scale, p * hp);
+                    }
+                };
+                auto goB = [&] {
+                    for (int p = 0; p < P; ++p) {
+                        const hip::Dim3 grid = armx ? hip::Dim3{cdiv(n, 128), static_cast<unsigned>(hp), 1}
+                                                    : hip::Dim3{cdiv(n, cols) * static_cast<unsigned>(hp / np), 1, 1};
+                        hip::launch(fB, grid, {256, 1, 1}, 0, c.s, dq.p(), a, outB.p(), heads, nkv, qstride, dpos.p(), n, scale, p * hp);
+                    }
+                };
+                auto timed = [&](const std::function<void()>& go) {
+                    hip::Event e0 = hip::eventCreate(true), e1 = hip::eventCreate(true);
+                    hip::eventRecord(e0, c.s);
+                    go();
+                    hip::eventRecord(e1, c.s);
+                    hip::eventSync(e1);
+                    const double us = 1000.0 * hip::eventElapsedMs(e0, e1);
+                    hip::eventDestroy(e0);
+                    hip::eventDestroy(e1);
+                    return us;
+                };
+                goA();
+                goB();
+                c.sync();
+                // numerics: B vs A over the whole output
+                if (armx) {
+                    const std::size_t on = static_cast<std::size_t>(n) * heads * hd;
+                    const auto oa = outA.down<float>(on), ob = outB.down<float>(on);
+                    const std::string what = arm.kernel + " vs attn_prefill_wmma (heads " + std::to_string(heads) + " / kv " + std::to_string(nkv) +
+                                             ", n " + std::to_string(n) + ", L " + std::to_string(L) + ")";
+                    if (arm.kind == sxarm::Kind::same_bits) {
+                        std::size_t bad = 0;
+                        for (std::size_t i = 0; i < on; ++i) bad += std::memcmp(&oa[i], &ob[i], 4) != 0;
+                        std::printf("   SXNUM %d/%d n %d L %d B %s parts %d bitwise_mismatches %zu of %zu\n", heads, nkv, n, L, arm.kernel.c_str(), P, bad, on);
+                        benchBitRow(c, arm.kernel + " == attn_prefill_wmma, n " + std::to_string(n), heads, nkv, L, 0, bad, on);
+                    } else {
+                        double ma = 0;
+                        for (std::size_t i = 0; i < on; ++i) ma = std::max(ma, std::fabs(static_cast<double>(ob[i]) - oa[i]));
+                        std::printf("   SXNUM %d/%d n %d L %d B %s parts %d probe maxabs %.4g (info: output wrong by design)\n", heads, nkv, n, L,
+                                    arm.kernel.c_str(), P, ma);
+                        c.rep.skip("attnbench", what, "probe kernel: a phase is removed, output wrong by design (info row, not a check)");
+                    }
+                } else if (sxg) {  // v0252-attnsx: B vs attn_sx<NP> over the whole output
+                    const std::size_t on = static_cast<std::size_t>(n) * heads * hd;
+                    const auto oa = outA.down<float>(on), ob = outB.down<float>(on);
+                    std::size_t bad = 0;
+                    double ma = 0;
+                    for (std::size_t i = 0; i < on; ++i) {
+                        bad += std::memcmp(&oa[i], &ob[i], 4) != 0;
+                        ma = std::max(ma, std::fabs(static_cast<double>(ob[i]) - oa[i]));
+                    }
+                    if (arm.kind == sxarm::Kind::sx_same_bits) {
+                        std::printf("   SXNUM %d/%d n %d L %d B %s parts %d bitwise_mismatches %zu of %zu (vs %s)\n", heads, nkv, n, L, arm.kernel.c_str(),
+                                    P, bad, on, nameA.c_str());
+                        benchBitRow(c, arm.kernel + " == " + nameA + ", n " + std::to_string(n), heads, nkv, L, 0, bad, on);
+                    } else {
+                        std::printf("   SXNUM %d/%d n %d L %d B %s parts %d probe maxabs %.4g bitwise_mismatches %zu of %zu (vs %s; info: a phase removed)\n",
+                                    heads, nkv, n, L, arm.kernel.c_str(), P, ma, bad, on, nameA.c_str());
+                        c.rep.skip("attnbench", arm.kernel + " vs " + nameA + " (heads " + std::to_string(heads) + " / kv " + std::to_string(nkv) + ", n " +
+                                                    std::to_string(n) + ", L " + std::to_string(L) + ")",
+                                   "probe kernel: a phase is removed, output wrong by design (info row, not a check)");
+                    }
+                } else {
+                    const std::size_t on = static_cast<std::size_t>(n) * heads * hd;
+                    const auto oa = outA.down<float>(on), ob = outB.down<float>(on);
+                    double se = 0, sr = 0, ma = 0;
+                    bool fin = true;
+                    for (std::size_t i = 0; i < on; ++i) {
+                        fin = fin && std::isfinite(ob[i]);
+                        const double d = static_cast<double>(ob[i]) - oa[i];
+                        se += d * d;
+                        sr += static_cast<double>(oa[i]) * oa[i];
+                        ma = std::max(ma, std::fabs(d));
+                    }
+                    const double rel = sr > 0 ? std::sqrt(se / sr) : INFINITY;
+                    std::printf("   SXNUM %d/%d n %d L %d np %d parts %d rel_rms %.4g maxabs %.4g finite %d\n", heads, nkv, n, L, np, P, rel, ma, fin ? 1 : 0);
+                    Result r;
+                    r.family = "attnbench";
+                    r.name = "attn_sx" + std::to_string(np) + " vs attn_prefill_wmma (heads " + std::to_string(heads) + " / kv " + std::to_string(nkv) +
+                             ", n " + std::to_string(n) + ", L " + std::to_string(L) + ")";
+                    r.kind = Kind::tol;
+                    r.n = on;
+                    r.max_err = ma;
+                    r.metric = rel / 4e-3;
+                    r.pass = fin && rel <= 4e-3;
+                    c.rep.add(r);
+                }
+                if (sus.on) {  // v0252-attnsx round 8: sustained segments (kt_sx_arm.h sustainFromEnv), per-call lines
+                    const hip::Function fClk = c.fnOpt("sxp_probe_clock");  // only in the round-8 probe object (-include)
+                    Buf clk(4 * sizeof(unsigned long long));
+                    auto mhzNow = [&]() -> double {
+                        if (!fClk) return -1.0;
+                        hip::launch(fClk, {1, 1, 1}, {32, 1, 1}, 0, c.s, clk.p(), 5000);  // ~50 us at 100 MHz, as on 2026-11-07
+                        c.sync();
+                        const auto h = clk.down<unsigned long long>(2);
+                        return sxarm::clockMhz(h[0], h[1]);
+                    };
+                    // round 9: the q8 cache the KG-3 copy reads (int8 K / V of every row + an f16 scale per 32, identity pages) and the
+                    // copy of keys 0 .. L - 1 into dk / dv (the f16 rows both arms read; contiguous pages = row r at r x rel)
+                    const int rel = nkv * hd;
+                    Buf q8k, q8v, q8ks, q8vs, q8pt;
+                    wk::KvArgs qa{};
+                    if (fDq) {
+                        const std::size_t qn = static_cast<std::size_t>(L) * rel;
+                        std::vector<std::int8_t> qk(qn), qv(qn);
+                        for (std::size_t i = 0; i < qn; ++i) {
+                            qk[i] = static_cast<std::int8_t>(static_cast<int>(c.rng() % 255) - 127);
+                            qv[i] = static_cast<std::int8_t>(static_cast<int>(c.rng() % 255) - 127);
+                        }
+                        const std::vector<std::uint16_t> sc(qn / 32, f2h(0.3f / 64.0f));
+                        std::vector<int> idt(static_cast<std::size_t>(L / wk::kKvPage + 1));
+                        std::iota(idt.begin(), idt.end(), 0);
+                        q8k = Buf(qk);
+                        q8v = Buf(qv);
+                        q8ks = Buf(sc);
+                        q8vs = Buf(sc);
+                        q8pt = Buf(idt);
+                        qa.k = q8k.p();
+                        qa.v = q8v.p();
+                        qa.ks = q8ks.p();
+                        qa.vs = q8vs.p();
+                        qa.ptab = q8pt.p();
+                    }
+                    auto goCopy = [&] {
+                        hip::launch(fDq, {static_cast<unsigned>(cdiv(static_cast<long long>(L) * rel, 2048)), 1, 1}, {256, 1, 1}, 0, c.s, qa, dk.p(), dv.p(), 0, L,
+                                    rel);
+                    };
+                    std::printf("   SXSUSCFG %d/%d n %d L %d seg_s %.1f gap_s %.1f rounds %d clock %s A %s B %s%s\n", heads, nkv, n, L, sus.seg_s, sus.gap_s,
+                                rounds, fClk ? "probe_clock" : "none", nameA.c_str(), arm.kernel.c_str(), fDq ? " copy kv_dq_rows_r" : "");
+                    for (int rd = 0; rd < rounds; ++rd)
+                        for (int k = 0; k < 4; ++k) {
+                            const char side = sxarm::sustainArm(rd, k);
+                            std::fflush(stdout);
+                            std::this_thread::sleep_for(std::chrono::duration<double>(sus.gap_s));  // GPU idle, as between server cells
+                            const auto s0 = std::chrono::steady_clock::now();
+                            int calls = 0;
+                            double sum = 0;
+                            while (std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count() < sus.seg_s) {
+                                const double cus = fDq ? timed(goCopy) : -1.0;  // round 9: the copy right before the call, own events
+                                const double us = side == 'A' ? timed(goA) : timed(goB);
+                                const double tms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bench0).count();
+                                const double mhz = mhzNow();
+                                if (fDq)
+                                    std::printf("   SXSUS %d/%d n %d L %d round %d seg %d arm %c call %d t_ms %.1f us %.1f mhz %.0f copy_us %.1f\n", heads, nkv, n,
+                                                L, rd + 1, k + 1, side, calls, tms, us, mhz, cus);
+                                else
+                                    std::printf("   SXSUS %d/%d n %d L %d round %d seg %d arm %c call %d t_ms %.1f us %.1f mhz %.0f\n", heads, nkv, n, L, rd + 1,
+                                                k + 1, side, calls, tms, us, mhz);
+                                sum += us;
+                                ++calls;
+                            }
+                            std::printf("   SXSEG %d/%d n %d L %d round %d seg %d arm %c calls %d mean_us %.1f\n", heads, nkv, n, L, rd + 1, k + 1, side, calls,
+                                        calls ? sum / calls : 0.0);
+                        }
+                    std::fflush(stdout);
+                    continue;
+                }
+                for (int rd = 0; rd < rounds; ++rd) {
+                    double ta = 0, tb = 0;
+                    if (rd % 2 == 0) {  // A B B A
+                        ta += timed(goA);
+                        tb += timed(goB);
+                        tb += timed(goB);
+                        ta += timed(goA);
+                    } else {  // B A A B
+                        tb += timed(goB);
+                        ta += timed(goA);
+                        ta += timed(goA);
+                        tb += timed(goB);
+                    }
+                    std::printf("   SXAB %d/%d n %d L %d round %d A %.1f B %.1f ratio %.4f\n", heads, nkv, n, L, rd + 1, ta / 2, tb / 2, ta / tb);
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+}
+
 void benchAttn(Ctx& c) {
     c.rep.family = "attnbench";
+    if (std::getenv("WHIRL_KT_BENCH_SX")) {  // v0252-strixc2
+        benchSx1151(c);
+        return;
+    }
     if (std::getenv("WHIRL_KT_BENCH_PREFILL")) {
         if (!c.fnOpt("attn_kg6") && c.fnOpt("attn_prefill_wmma_q8")) {
             benchPrefill1151(c);

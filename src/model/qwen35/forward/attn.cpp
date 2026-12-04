@@ -6,6 +6,9 @@
 
 #include "../forward_internal.h"
 
+#include <atomic>
+#include <cstdio>
+
 namespace whirl::qwen35 {
 
 // Gated full-attention sublayer on h (already attn-normed) for n tokens at
@@ -98,6 +101,11 @@ void Context::attnBlock(const AttnW& a, const KvLayer& lkv, u32 n) {
             ap.row_base = std::span<const i32>(row_base.data(), n);
         }
         ap.win = kva.win;
+        ap.rows_one_seq = !ap.rows_known && row_seq1 == n;  // v0252-e1s8 round 2: an E1 verify of one slot (context.h row_seq1)
+        if (ap.rows_one_seq) {
+            ap.pos0_lo = row0_lo;  // v0252-e1grp: row 0's position interval (context.h row0_lo / row0_hi)
+            ap.pos0_hi = row0_hi;
+        }
         ap.o_on_gemv = fused(n) && k.gemvq[ti(a.o.ty)] != nullptr && n <= gvMax();
         ops::AttnDecodeFlags af;
         af.attn_ws4 = nf().attn_ws4;
@@ -110,6 +118,15 @@ void Context::attnBlock(const AttnW& a, const KvLayer& lkv, u32 n) {
         // v0252-ws4r97b (PLAN V1-87 phase 2): WHIRL_ATTN_WS4R; default auto = device::Profile::attn_ws4r_q8 / _f16
         static_assert(ops::kAttnWs4rAuto == numerics::kAttnWs4rAuto, "attn_ws4r auto: one value in numerics and ops");
         af.attn_ws4r = nf().attn_ws4r;
+        // v0252-l2split (PLAN V1-88): WHIRL_ATTN_LSPLIT; numerics plan: precise 0 (today's split), balance / fast auto =
+        // device::Profile::attn_lsplit_blocks
+        static_assert(ops::kAttnLsplitAuto == numerics::kAttnLsplitAuto, "attn_lsplit auto: one value in numerics and ops");
+        af.attn_lsplit = nf().attn_lsplit;
+        af.dq4_order = nf().dq4_order;        // v0252-8sq4 (F8 order: attn_dq4o; WHIRL_DQ4_ORDER)
+        af.dq4_min_keys = nf().dq4_min_keys;  // v0252-8sq4 (F8 split; WHIRL_DQ4_MINKEYS)
+        // v0252-8sq5 (PLAN V1-109): the q4 split count from the profile's measured table (fast auto; WHIRL_DQ4_SPLITS)
+        static_assert(ops::kDq4SplitsAuto == numerics::kDq4SplitsAuto, "dq4_splits auto: one value in numerics and ops");
+        af.dq4_splits = nf().dq4_splits;
         const ops::AttnDecodePlan pl = ops::chooseAttnDecode(ap, af, k, k.caps, device::profile(arch));
         if (pl.kind == ops::AttnDecodeKind::split)
             hip::launch(pl.f, pl.grid, pl.block, 0, stream, qf, kva, part_ml, part_acc, I(cfg.n_head), I(cfg.n_head_kv), I(hd), I(2 * hd), pos_buf,
@@ -160,6 +177,8 @@ void Context::prefillAttn(DevPtr q, const KvArgs& kva, DevPtr out, DevPtr pos, u
     pp.dq_rows = dq_rows;
     pp.dq_ptab = dq_ptab != 0;
     pp.dq_st_ml = dq_st_ml != 0;
+    // v0252-attnlat: one K (= one V) array of the f16 cache, for attn_pfx's 4 GiB guard on the plain path (0 for q8 / q4 KV: not read there)
+    pp.kv_bytes = pp.kv_q8 ? 0 : static_cast<u64>(pool_pages) * kv_page * cfg.n_head_kv * cfg.head_dim * 2;
     ops::AttnPrefillFlags pf;
     pf.attn_kg_on = nf().attn_kg_on;
     pf.attn_kx_on = nf().attn_kx_on;
@@ -168,7 +187,18 @@ void Context::prefillAttn(DevPtr q, const KvArgs& kva, DevPtr out, DevPtr pos, u
     // v0252-c1port (C1): WHIRL_ATTN_KGVAR; v0252-c1acc: default auto on gfx1201 (ops::kAttnKgAuto), 0 on gfx1151
     static_assert(ops::kAttnKgVarAuto == numerics::kAttnKgVarAuto, "attn_kg_var auto: one value in numerics and ops");
     pf.attn_kg_var = nf().attn_kg_var;
+    pf.attn_sx_on = nf().attn_sx;  // v0252-strixc2: balance-only gfx1151 prefill attention (numerics plan)
+    pf.attn_sxn_on = nf().attn_sxn;  // v0252-attnsx: attn_sxn<NP> for attn_sx<NP> (same bits; the 8060S default, WHIRL_ATTN_SXN=0 = attn_sx)
+    pf.attn_sxn_kv_max = device::profile(arch).attn_sxn_kv_max;  // v0252-attnsx round 10: only chunks with pos0 + n <= this (8060S 40960)
+    pf.attn_i4qk_on = nf().attn_i4qk;  // v0252-8sfp: fast-only gfx1151 int4 Q.K^T prefill attention (numerics plan)
+    pf.attn_i4pf_on = nf().attn_i4pf;  // v0252-8sattn3: its Q-in-LDS + prefetch form (numerics plan, opt-in)
+    pf.attn_pfx_on = nf().attn_pfx;    // v0252-attnlat: the one-clause f16 prefill attention attn_pfx_f16r (numerics plan, opt-in)
     const ops::AttnPrefillPlan pl = ops::chooseAttnPrefill(pp, pf, k);
+    // v0252-attnlat: WHIRL_ATTN_PFX asked for attn_pfx_f16r but a K / V array of 4 GiB or more keeps attn_prefill_wmma (32-bit
+    // byte offsets): said once per process
+    static std::atomic<bool> pfx_guard_said{false};
+    if (pl.pfx_guarded && !pfx_guard_said.exchange(true))
+        std::fprintf(stderr, "whirl: WHIRL_ATTN_PFX: K / V array of 4 GiB or more (or of unknown size): attn_prefill_wmma kept for that launch (attn_pfx_f16r uses 32-bit byte offsets)\n");
     const i32 H = I(cfg.n_head), HKV = I(cfg.n_head_kv), QS = I(2 * cfg.head_dim);
     for (const ops::AttnStep& s : pl.steps) {
         switch (s.op) {

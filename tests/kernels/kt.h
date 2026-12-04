@@ -212,6 +212,9 @@ void testQuant(Ctx& c);
 void testGemv(Ctx& c);
 void testGemvk(Ctx& c);   // "gemvk": gfx1151 K-balanced MXFP4 multi-token GEMV bitwise == 1-token (feat026-ggemv)
 void testGemm(Ctx& c);
+// v0252-w4a4k2 "w4s" (test_gemm.cpp): the gfx1151 W4A4 fake-quant arm w4s_* == its host reference (bitwise), the sim GEMM vs
+// the CPU / the probe's per-32 fold / w4a4p_gemm_i4fb; presence rows per arch
+void testW4s(Ctx& c);
 void testAttn(Ctx& c);
 void testAttnDq4(Ctx& c);  // "attndq4": attn_dq4 at 256 splits / contexts up to 256k / random draft windows
 // v0252-c1acc (AO-2): "attnkgl" (on request): attn_kg / kgf / kgv / kgk <np> == attn_prefill_wmma[_q8] bit for bit at
@@ -219,6 +222,7 @@ void testAttnDq4(Ctx& c);  // "attndq4": attn_dq4 at 256 splits / contexts up to
 // (kv_dq_rows_r_q4) attn_kgk / attn_kg <np> == one-range attn_kgs <np> (fast prefill, candidate A)
 void testAttnKgLong(Ctx& c);
 void testGemvh(Ctx& c);   // "gemvh": bitwise sweep of precise-decode gemvh/gemvh2
+void testGemvhg(Ctx& c);  // "gemvhg": grouped gemvhg == gemvh per matrix (v0252-8sdec, gfx1151)
 void benchGemvh(Ctx& c);  // "gemvhbench": timing only
 void testGemvhv(Ctx& c);  // "gemvhv": bitwise sweep of gfx1201 gemvh candidates from WHIRL_KT_GEMVH_HSACO (on request)
 void benchAttn(Ctx& c);  // "attnbench": timing only, run with --only attnbench
@@ -235,6 +239,17 @@ void testMoeF(Ctx& c);  // "moef": precise MoE decode experts moe_gu_f_* / moe_d
 // v0252-c3port "moefuse" (test_moe_fused.cpp): gfx1201 fused precise MoE decode moe_gus*_f_mxfp4 == moe_gu_f + silu_mul and
 // f32_to_f16 + gemvh x2 + silu_mul + f32_to_f16, gemvhf_<T> == f32_to_f16 + gemvh_<T> (bitwise); presence rows per arch
 void testMoeFused(Ctx& c);
+// v0252-silu "silu" (test_silu_w.cpp): gfx1201 silu_mul_x8w / silu_mul_x8w4 == silu_mul_x8h (fp8 rows and row scales
+// bitwise, rows past nrows untouched; random, edge-value and real Ornith g / u), presence rows per arch. The real g / u
+// (WHIRL_KT_SILU_RT dumps, gemm8r_moeh on Ornith weights) are shared with the bench family "silu" (bench_kernels.cpp)
+void testSiluW(Ctx& c);
+struct SiluGu {
+    int n = 0, pairs = 0, F = 0, fwd = -1, bn = 0;  // tokens, rows (n x K), F, forward index in the dump, token tile
+    std::vector<std::uint16_t> g, u;                 // f16 bits, [pairs][F]
+};
+std::vector<std::string> siluDumpPaths();
+bool siluRealGu(Ctx& c, const std::string& path, int layer, SiluGu& out, std::string& why);
+void testMoeSkip(Ctx& c);  // "moeskip" (v0252-f5, fast): the moeskip entry points vs moe_topk / the shipped kernels / the host reference
 // v0251-a11port (called by testMoeMx, family "moemx"): fused router moe_router_fused_i* == moe_logits_f32 + moe_topk
 // (bitwise) and vs CPU, presence rows (every code object + host table; v0252-c5port adds gfx1201) (test_moe_router.cpp)
 void testMoeRouter(Ctx& c);
@@ -247,6 +262,23 @@ void moeGuChecks(Ctx& c, const HostMat& gate, const HostMat& up, const HostMat& 
 void moepChecks(Ctx& c, const HostMat& gate, const HostMat& up, const HostMat& down, int R, int K);
 void testMisc(Ctx& c);
 void testDflash(Ctx& c);
+// v0252-e1p1 (feat026-acc port; test_spec_accept.cpp): "specacc" = spec_accept_rows bit for bit vs kernels/spec_accept.h as
+// WHIRL_SPEC_ACC gpu / check launch it (hand case + random cycles); "specaccz" (on request) = the gpu-zc zero-copy write
+// into hip::hostMalloc memory through the host pointer
+void testSpecAcc(Ctx& c);
+void testSpecAccZc(Ctx& c);
+// v0252-e1fast (test_spec_accept.cpp): "specaccx" = spec_accept_relax_rows (gfx1151 object) bit for bit vs
+// kernels/spec_accept_relax.h: control words, history ring, rank-word copy, next-cycle rows (chains of cycles + mixed launches)
+void testSpecAccRelax(Ctx& c);
+// v0252-e1p1b (test_e1_inputs.cpp): "e1in" = the E1 next-cycle inputs on the device - set_rows_dp, rmsnorm_q8_rows_dv, the
+// gfx1201 GDN replay count from a device word, spec_accept_rows' device position - each device-value launch == the by-value one
+void testE1Inputs(Ctx& c);
+// v0252-gdnrep (test_e1_inputs.cpp): "gdnrep" = the DeltaNet replay path == the snapshot path, bit for bit: a verify that
+// records its rows (pend) then the next verify replaying k kept rows == the snapshot-mode verify from snapshot k - 1 (out / xq /
+// xd / state, conv and delta rule, Swift 16/48 and Ornith 16/32 heads); the replay entries are the shipping ones on gfx1201 and
+// the twins gdn_conv_l2_rep / gdn_abconv_rep_<T> / gdn_step_norm_rep on gfx1151 (an object with the gfx1151 marker but no twins
+// FAILS)
+void testGdnReplay(Ctx& c);
 
 inline unsigned cdiv(std::uint64_t a, std::uint64_t b) { return static_cast<unsigned>((a + b - 1) / b); }
 

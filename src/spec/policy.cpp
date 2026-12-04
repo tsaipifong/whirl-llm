@@ -705,4 +705,55 @@ MtpDefaults mtpDefaults(bool moe, hip::Arch arch) {
     return {8, 0.0f, 0, true};
 }
 
+// v0252-e1def (PLAN V1-93): the device profile's WHIRL_E1 default of the model class (the pattern of defaultGemvK)
+std::uint32_t e1Default(bool moe, hip::Arch arch) {
+    const device::Profile& p = device::profile(arch);
+    return moe ? p.e1_moe : p.e1_dense;
+}
+
+// v0252-e1s8 round 2 (policy.h)
+std::uint32_t e1CtxMax(hip::Arch arch) { return device::profile(arch).e1_ctx_max; }
+
+// v0252-e1fast (policy.h)
+std::uint32_t e1DefaultFast(bool moe, hip::Arch arch) {
+    const device::Profile& p = device::profile(arch);
+    return moe ? p.e1_moe_fast : p.e1_dense_fast;  // v0252-swe1: dense fast from its own field
+}
+std::uint32_t e1CtxMaxFast(hip::Arch arch) { return device::profile(arch).e1_ctx_max_fast; }
+std::uint32_t e1CtxMaxDense(hip::Arch arch) { return device::profile(arch).e1_ctx_max_dense; }  // v0252-swe1
+
+// v0252-gdnrep round 2, v0252-gdnrepbd (policy.h)
+bool gdnReplayDefault(bool moe, GdnMode mode, bool e1_set, hip::Arch arch) {
+    if (moe || e1_set) return false;
+    const device::Profile& p = device::profile(arch);
+    switch (mode) {
+    case GdnMode::fast: return p.gdn_replay_dense_fast && e1DefaultFast(false, arch) == 0;
+    case GdnMode::balance: return p.gdn_replay_dense_balance;
+    case GdnMode::precise: return false;
+    }
+    return false;
+}
+
+// v0252-gdnrepbd (policy.h)
+std::string gdnVerifyLine(const GdnVerifyIn& in) {
+    if (!in.choice) return {};
+    std::string l = "DeltaNet verify mode: ";
+    if (in.replay) {
+        l += in.env_set ? "replay of kept rows (WHIRL_GDN_REPLAY set)"
+                        : "replay of kept rows (the default of a dense model in this mode on this card; WHIRL_GDN_REPLAY=0 = snapshot sets + E1 select)";
+        l += in.e1 != 0 ? "; E1 lookahead " + std::to_string(in.e1) + " on replay rows, select mode off" : std::string("; E1 lookahead off");
+        return l;
+    }
+    if (in.wanted)
+        l += "snapshot sets (replay asked for, but the replay kernels are not usable in this build)";
+    else if (in.env_set)
+        l += "snapshot sets (WHIRL_GDN_REPLAY=0)";
+    else if (in.e1_set)
+        l += "snapshot sets (WHIRL_E1 set: the user's lookahead order keeps snapshot mode)";
+    else
+        l += "snapshot sets (the default of this model, mode and card)";
+    l += in.e1 != 0 ? "; E1 lookahead " + std::to_string(in.e1) + " in select mode" : std::string("; E1 lookahead off");
+    return l;
+}
+
 }  // namespace whirl::qwen35

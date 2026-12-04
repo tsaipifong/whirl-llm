@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <format>
 #include <stdexcept>
+#include <utility>
 
 namespace whirl::numerics {
 
@@ -25,7 +26,7 @@ constexpr std::array<ItemInfo, n_items> k_items = {{
     {"moefp8", "MoE expert prefill GEMMs with fp8 activations"},
     {"gdnwmma", "f16-WMMA DeltaNet prefill chunks"},
     {"h16", "f16 FFN / DeltaNet GEMM outputs"},
-    {"kvq8", "q8h KV on dense models"},
+    {"kvq8", "q8h KV (dense models; MoE models on the Radeon 8060S)"},
     {"specsample", "race-coupled sampled MTP drafts (temperature > 0)"},
     {"kvq4", "4-bit KV"},
     {"relaxacc", "relaxed speculative acceptance"},
@@ -34,6 +35,10 @@ constexpr std::array<ItemInfo, n_items> k_items = {{
     {"a8", "int8 activations for K-quant prefill (W4A8)"},
     {"a4", "int4 activations for prefill (W4A4)"},
 }};
+
+// v0252-headq: the plan note of headq (no parenthesis or semicolon: tests cut an item entry at its closing one and the
+// plan line joins its sections with "; ")
+constexpr const char* k_headq_note = "Q4_K copy of the Q6_K output head for the decode and verify logits, draft head unchanged";
 
 constexpr const char* k_q8dec = "q8dec (int8 activations in the decode / verify GEMV, as llama.cpp's q8_1)";
 constexpr const char* k_f16dec = "f16 decode / verify activations into the f16 GEMM, f32 accumulation (no int8)";
@@ -124,7 +129,9 @@ Request parseMode(std::string_view spec, std::string source) {
         return r;
     }
     if (trim(items).empty()) {
-        r.items = r.mode == Mode::balance ? balance_items : (balance_items | fast_only_items);
+        // v0252-f5: a plain --fast leaves out the opt-in items (fast_optin_items: moeskip; plan() adds them by the per-card
+        // fast default rule, Target::moeskip_default)
+        r.items = r.mode == Mode::balance ? balance_items : (balance_items | (fast_only_items & ~fast_optin_items));
     } else {
         r.items = parseItems(items);
         r.custom = true;
@@ -222,7 +229,25 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"ATTN_KGVAR", &S::attn_kgvar},
         {"MOE_FUSE", &S::moe_fuse},    // v0252-c3port (feat026-moedec)
         {"GEMVH_F32", &S::gemvh_f32},  // v0252-c3port (feat026-moedec)
+        {"GEMVH_GRP", &S::gemvh_grp},  // v0252-8sdec (PLAN V1-142)
         {"ATTN_WS4R", &S::attn_ws4r},  // v0252-ws4r97b (PLAN V1-87 phase 2)
+        {"ATTN_LSPLIT", &S::attn_lsplit},  // v0252-l2split (PLAN V1-88)
+        {"MOESKIP", &S::moeskip},  // v0252-f5
+        {"ATTN_SX", &S::attn_sx},      // v0252-strixc2
+        {"ATTN_I4QK", &S::attn_i4qk},  // v0252-8sfp
+        {"ATTN_I4PF", &S::attn_i4pf},  // v0252-8sattn3
+        {"ATTN_PFX", &S::attn_pfx},    // v0252-attnlat
+        {"ATTN_SXN", &S::attn_sxn},    // v0252-attnsx
+        {"MOEP_GUW", &S::moep_guw},    // v0252-8smoe
+        {"MOEP_DHS", &S::moep_dhs},    // v0252-8smoe2 (C)
+        {"MOEP_DNA", &S::moep_dna},    // v0252-8smoe2 (D)
+        {"MOEP_FQ", &S::moep_fq},      // v0252-8smoe2 (E)
+        {"DQ4_ORDER", &S::dq4_order},  // v0252-8sq4 (F8 order)
+        {"DQ4_MINKEYS", &S::dq4_min_keys},  // v0252-8sq4 (F8 split)
+        {"DQ4_SPLITS", &S::dq4_splits},  // v0252-8sq5 (measured split table)
+        {"W4A4_SIM", &S::w4a4_sim},  // v0252-w4a4k2 (W4A4 fake-quant research arm)
+        {"W4A4", &S::w4a4},          // v0252-w4a4p (product W4A4 iu4 GEMM, fast opt-in)
+        {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
     }};
     return t;
 }
@@ -297,7 +322,89 @@ std::string Plan::bitsKey() const {
     return k;
 }
 
+// v0252-w4a4k2: WHIRL_W4A4_SIM values (numerics.h)
+std::optional<std::uint32_t> parseW4a4Sim(std::string_view s) {
+    if (s.empty() || s == "0") return 0u;
+    if (s == "1") return w4a4_sim_w | w4a4_sim_a;
+    // round 2: the weight token (longest first), then the activation token
+    static constexpr std::pair<std::string_view, std::uint32_t> kW[] = {{"w1e", 2u}, {"w1d", 3u}, {"w1", 1u}, {"wb", 4u}, {"w", 0u}};
+    std::uint32_t v = 0;
+    for (const auto& [tok, grid] : kW)
+        if (s.substr(0, tok.size()) == tok) {
+            v = w4a4_sim_w | (grid << w4a4_sim_grid_shift);
+            s.remove_prefix(tok.size());
+            break;
+        }
+    // round 3: the gain modifier (only after a weight token): g = per tensor, r = per output row
+    if (v != 0 && !s.empty() && (s.front() == 'g' || s.front() == 'r')) {
+        v |= s.front() == 'g' ? w4a4_sim_g : w4a4_sim_r;
+        s.remove_prefix(1);
+    }
+    if (s.empty()) return v != 0 ? std::optional<std::uint32_t>(v) : std::nullopt;
+    if (s == "a") return v | w4a4_sim_a;
+    if (s == "am") return v | w4a4_sim_am;
+    return std::nullopt;
+}
+
+// v0252-w4a4p: WHIRL_W4A4 values (numerics.h)
+std::optional<std::uint32_t> parseW4a4(std::string_view s) {
+    if (s.empty() || s == "0") return 0u;
+    if (s == "1") return w4a4_sim_wga | w4a4_iu4;
+    if (s == "2") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut;  // round 2: the LUT form
+    if (s == "3") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse;  // round 2: + activation reuse per group
+    if (s == "4") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_wide;  // round 2b: + 256-token tile
+    if (s == "5") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_occ8;  // round 3: + 192-VGPR kernel
+    if (s == "6") return w4a4_sim_wga | w4a4_iu4 | w4a4_iu4_lut | w4a4_iu4_xreuse | w4a4_iu4_rpipe;  // w4a4lut: + remap in the compute phase
+    return std::nullopt;
+}
+
+// v0252-w4a4vram (numerics.h)
+W4a4CopyPick w4a4CopyPick(std::uint64_t copy_bytes, std::optional<std::uint64_t> room) {
+    W4a4CopyPick p;
+    p.known = room.has_value();
+    p.room = room.value_or(0);
+    p.margin = w4a4_copy_margin;
+    p.need = copy_bytes + w4a4_copy_margin;
+    p.copy = p.known && copy_bytes != 0 && p.room >= p.need;
+    return p;
+}
+
+std::string w4a4CopyPickLine(const W4a4CopyPick& p, std::uint32_t copy_digit, std::uint32_t lut_digit) {
+    constexpr double g = 1024.0 * 1024.0 * 1024.0;
+    const double copy = static_cast<double>(p.need - p.margin) / g, margin = static_cast<double>(p.margin) / g, need = static_cast<double>(p.need) / g;
+    const std::string room_txt = p.known ? std::format("free {:.2f} GiB in GPU memory after the model and the KV pool", static_cast<double>(p.room) / g)
+                                         : std::string("free memory unknown (only the server on an integrated GPU with a known carve-out measures it)");
+    if (p.copy)
+        return std::format("w4a4 iu4 form: copy form (WHIRL_W4A4={}: int4 weights converted once per matrix at load) - needed {:.2f} GiB of weight "
+                           "copies + {:.2f} GiB margin = {:.2f} GiB, {}",
+                           copy_digit, copy, margin, need, room_txt);
+    return std::format("w4a4 iu4 form: LUT form (WHIRL_W4A4={}: no weight copy) - the copy form needs {:.2f} GiB of weight copies + {:.2f} GiB "
+                       "margin = {:.2f} GiB, {}",
+                       lut_digit, copy, margin, need, room_txt);
+}
+
 namespace {
+
+// v0252-w4a4k2: where the W4A4 fake-quant arm may run: fast, the gfx1151 object (its kernels), a dense model with MXFP4 tensors
+bool w4a4SimTaken(const Request& r, const Target& t) { return r.mode == Mode::fast && t.gfx1151 && !t.moe && t.has_mxfp4; }
+
+// v0252-w4a4def: where the device row's WHIRL_W4A4 default applies - the same place as an explicit value, WHIRL_W4A4 not set,
+// no WHIRL_W4A4_SIM research value ("0" / "" count as unset there), and a row value other than 0
+bool w4a4DefaultTaken(const Request& r, const Target& t) {
+    const Raw& sim = r.env.w4a4_sim;
+    const bool sim_set = sim && !sim->empty() && *sim != "0";
+    return w4a4SimTaken(r, t) && !r.env.w4a4 && !sim_set && t.w4a4_dense_fast_profile != 0;
+}
+
+// v0252-headq (PLAN V1-143): why the fast item headq does not apply to this target ("" = it applies). The Radeon 8060S and
+// dense models only: the copy is screened there (8060S fast decode, Swift); the R9700 and MoE models keep the Q6_K head
+// until a screen of their own (one note, never an error).
+std::string headqWhy(const Target& t) {
+    if (!t.gfx1151) return "the Q4_K output-head copy is screened on the Radeon 8060S only";
+    if (t.moe) return "dense models only (MoE models keep their head)";
+    if (!t.k_head_q4k) return "the output head is not a Q6_K head with a Q4_K requantizer in this code object";
+    return std::string();
+}
 
 // "if (v) x = *v != "0"" (tune.cpp:853, :876-885, :896)
 void setNe0(bool& x, const Raw& v) {
@@ -334,9 +441,34 @@ std::uint32_t srvU32(const Raw& v, std::uint32_t def) {
 // v0252-moedf16 (PLAN V1-76): on the gfx1201 code object (R9700) with MXFP4 routed experts, a request with the balance item
 // h16 (f16 intermediates: balance and fast, never precise) takes 3 = the down projection's output moe_yd stored f16 +
 // moe_combine4h (ops::chooseMoe, fp8 kind); A/B by WHIRL_MOEP_COMB=0 (the f32 path) / 3.
-std::uint32_t moepCombDefault(const Target& t, bool h16) {
-    if (t.gfx1151) return t.moe_mxfp4 ? kernels::kMoepDefault.comb : 0u;
+// v0252-ornkv2 (PLAN V1-94): the gfx1151 code object (Radeon 8060S) takes 3 as well, in BALANCE with the item h16:
+// gemm_moepdh_* (f16 moe_yd) + moe_combine4h on the moep GU / DN defaults (ops::chooseMoe, moep branch). Env-only screen
+// on the frozen int0252 7dc6832 exe (scratch\abscreen\moedf8s, 4 ABBA rounds, KEEP): Ornith balance prefill 8k +1.00 %,
+// 32k +1.14 %; with WHIRL_MOEP_DN=m64w4n128k64 on top NEAR (+0.6..+0.7 %), so the DN default stays. Precise never (f16
+// intermediates are a balance item). A/B by WHIRL_MOEP_COMB=1 (the f32 moe_yd) / 3.
+// v0252-b5 round 3 (PLAN V1-95 / V1-94, item (d)): the gfx1151 FAST plan takes 3 as well (fast prefill +1.05..+1.61 %
+// +-0.80) - where moeskip is off: this function is the mode's combine WITHOUT moeskip; loadOverrides replaces it by
+// moepCombMoeSkip when the fast plan runs moeskip (the default for MXFP4 MoE models since round 3, PLAN V1-116).
+std::uint32_t moepCombDefault(const Request& r, const Target& t) {
+    const bool h16 = r.has(Item::h16);
+    if (t.gfx1151) {
+        if (!t.moe_mxfp4) return 0u;
+        return r.mode != Mode::precise && h16 ? 3u : kernels::kMoepDefault.comb;
+    }
     return t.moe_mxfp4 && h16 ? 3u : 0u;
+}
+
+// v0252-b5 round 3 (the combine rule accepted 2026-11-13, PLAN V1-116): the combine of a fast plan that runs moeskip when
+// WHIRL_MOEP_COMB is not set = the card's non-f16 one (gfx1151 MXFP4 experts: kMoepDefault.comb = 1; gfx1201: 0), because
+// ops::chooseMoe (skipOk) refuses the moeskip prefill path with the f16 moe_yd combines (pl.ydh: 3 / 4) and with the fused
+// one. An explicit WHIRL_MOEP_COMB wins (with 3 the decode skips and the prefill does not: the screen's other arm).
+// v0252-8smoe (A, PLAN V1-95): the family's row device::Profile::moep_comb_fast_skip (Target::moep_comb_fast_skip_profile)
+// replaces it where set: the gfx1151 row is 5, the atomic scatter fused into the down projection (skipOk takes the moeskip
+// prefill path with it; fast only, as this function is reached only by a fast plan running moeskip). WHIRL_MOEP_COMB=1 is
+// the 0.2.5.1 arm.
+std::uint32_t moepCombMoeSkip(const Target& t) {
+    if (t.moe_mxfp4 && t.moep_comb_fast_skip_profile != 0) return t.moep_comb_fast_skip_profile;
+    return t.gfx1151 && t.moe_mxfp4 ? kernels::kMoepDefault.comb : 0u;
 }
 
 // loader.cpp:548-553 and :743, then tune.cpp:850-914 (before the numerics block)
@@ -351,8 +483,9 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         F.moep_gu = static_cast<std::uint32_t>(kernels::kMoepDefault.gu) + 1;
         F.moep_dn = static_cast<std::uint32_t>(kernels::kMoepDefault.dn) + 1;
     }
-    // the combine default of every card (gfx1151: kMoepDefault.comb; v0252-moedf16 gfx1201: 3 with the item h16, else 0)
-    F.moep_comb = moepCombDefault(t, r.has(Item::h16));
+    // the combine default of every card (gfx1151: kMoepDefault.comb, v0252-ornkv2 / v0252-b5 3 in balance and fast with the
+    // item h16; v0252-moedf16 gfx1201: 3 with the item h16, else 0); loadOverrides: the non-f16 one where fast runs moeskip
+    F.moep_comb = moepCombDefault(r, t);
     // feat026-moep (was loader.cpp, envGet): WHIRL_MOEP_GU / _DN name a variant (index + 1); any other value ("0", "",
     // an unknown name) is off; WHIRL_MOEP_COMB by std::strtoul (unparsable = 0 = moe_combine)
     if (e.moep_gu) {
@@ -366,6 +499,54 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
             if (*e.moep_dn == kernels::kMoepDn[i].name) F.moep_dn = static_cast<std::uint32_t>(i) + 1;
     }
     if (e.moep_comb) F.moep_comb = static_cast<std::uint32_t>(std::strtoul(e.moep_comb->c_str(), nullptr, 10));
+    // v0252-8smoe (B, PLAN V1-147): the routing-aware wide gate + up tile (device::Profile::moep_guw) in balance / fast on the
+    // card's moep plan (gfx1151, MXFP4 routed experts); ops::chooseMoe takes it per forward from bn tokens per expert. Every
+    // moep gate + up variant stores the same bits (kt moemx), so WHIRL_MOEP_GUW names a variant in any mode ("0", "" or an
+    // unknown name = off), as WHIRL_MOEP_GU does
+    if (t.gfx1151 && t.moe_mxfp4 && r.mode != Mode::precise) F.moep_guw = t.moep_guw_profile;
+    if (e.moep_guw) {
+        F.moep_guw = 0;
+        for (int i = 0; i < kernels::kMoepGuN; ++i)
+            if (*e.moep_guw == kernels::kMoepGu[i].name) F.moep_guw = static_cast<std::uint32_t>(i) + 1;
+    }
+    // v0252-8smoe2 (PLAN V1-147): the card's row on the moep plan (gfx1151, MXFP4 routed experts). v0252-8sflip: C and E are
+    // the gfx1151 default (device::Profile rows on; gfx1201 off: no moep kernels there). E moep_fq (the fused-dequant twins,
+    // same bits as the kernels they replace) in EVERY mode - screens 8smoe2-e / -ec-bands (balance / fast KEEP, balance hash
+    // same) and 8smoe2-e-precise (precise pp 2048 +9.47 % +-1.49, 8192 +6.22 % +-1.59, 32768 +4.50 % +-1.35, output hash
+    // same 6 of 6). C moep_dhs where the f16 epilogue (gemm_moepdh, pl.ydh) can run: balance / fast (COMB 3 with the item
+    // h16; fast runs it only without moeskip); precise never stores f16 expert outputs, so its row is not applied there.
+    // D moep_dna in fast (COMB 5 is fast-only; row 0 = opt-in, screen OPEN). The variables override the row in any mode, as
+    // WHIRL_MOEP_GUW: MOEP_DHS / MOEP_FQ "0" / "" = off (the previous kernels: the reference arm of later screens), any
+    // other value on; MOEP_DNA a kMoepDn name ("0", "", unknown = off). ops::chooseMoe uses each only where its kernel
+    // exists and its path is taken.
+    if (t.gfx1151 && t.moe_mxfp4) {
+        F.moep_fq = t.moep_fq_profile;
+        if (r.mode != Mode::precise) F.moep_dhs = t.moep_dhs_profile;
+    }
+    if (t.gfx1151 && t.moe_mxfp4 && r.mode == Mode::fast) F.moep_dna = t.moep_dna_profile;
+    auto onOff = [](const Raw& v) { return !v->empty() && *v != "0"; };
+    if (e.moep_dhs) F.moep_dhs = onOff(e.moep_dhs);
+    if (e.moep_fq) F.moep_fq = onOff(e.moep_fq);
+    if (e.moep_dna) {
+        F.moep_dna = 0;
+        for (int i = 0; i < kernels::kMoepDnN; ++i)
+            if (*e.moep_dna == kernels::kMoepDn[i].name) F.moep_dna = static_cast<std::uint32_t>(i) + 1;
+    }
+    // v0252-8sq4 (PLAN V1-140 / V1-109, F8), fast only (q4 KV exists only there; precise / balance keep false / 0 and ignore
+    // the variables): the card's rows (device::Profile attn_dq4_row_order / dq4_min_keys, opt-in), then WHIRL_DQ4_ORDER ("0" /
+    // "" off, any other value on) and WHIRL_DQ4_MINKEYS (a whole decimal 1 .. 1048576 = the keys-per-split target; "0", ""
+    // or anything else = 0 = today's rule). ops::chooseAttnDecode uses them only on the attn_dq4 path.
+    if (r.mode == Mode::fast) {
+        F.dq4_order = t.dq4_order_profile;
+        F.dq4_min_keys = t.dq4_min_keys_profile;
+        if (e.dq4_order) F.dq4_order = onOff(e.dq4_order);
+        if (e.dq4_min_keys) F.dq4_min_keys = parseDq4MinKeys(*e.dq4_min_keys);
+        // v0252-8sq5 (PLAN V1-109): the q4 decode split count from the profile's measured table (auto); WHIRL_DQ4_SPLITS =
+        // auto / 0 (today's rule ops::dq4Splits: the screen's A arm) / 1..256; an invalid value keeps auto (noted below)
+        F.dq4_splits = kDq4SplitsAuto;
+        if (e.dq4_splits)
+            if (const std::optional<std::uint32_t> v = parseDq4Splits(*e.dq4_splits)) F.dq4_splits = *v;
+    }
     // v0251-a11port (feat026-router): the fused MoE router by default for MoE models, every mode (bit-identical to
     // moe_logits_f32 + moe_topk: kt moemx, golden); 0.2.5.1 on the gfx1151 code object (Radeon 8060S), v0252-c5port also
     // on the gfx1201 one (R9700): both kernel sets carry it, so the default no longer depends on the card (llama.cpp's
@@ -382,6 +563,11 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // everywhere (C3 screen: Swift -10 %). WHIRL_MOE_FUSE=0 / any other value overrides it (the loader's envFlag rule).
     F.moe_fuse = flagOr(e.moe_fuse, !t.gfx1151 && t.moe);
     F.gemvh_f32 = flagOr(e.gemvh_f32, false);
+    // v0252-8sdec (PLAN V1-142): the precise grouped gemvh, default on dense models where the device profile says so
+    // (v0252-8sgrp: the gfx1151 row); bitwise (same per-tile kernel body). v0252-8sgrp: the profile default is precise only
+    // (the screened cell): balance / fast plans keep it off (their bitsKey does not move); WHIRL_GEMVH_GRP still sets it in
+    // every mode by the envFlag rule ("0" off, any other value on); MoE models off (Ornith not screened)
+    F.gemvh_grp = flagOr(e.gemvh_grp, t.gemvh_grp_profile && !t.moe && r.mode == Mode::precise);
     // tune.cpp:852-861
     if (e.fp8) F.fp8_prefill = *e.fp8 != "0";
     if (e.fp8 && *e.fp8 == "0") F.moe_fp8 = false;
@@ -417,6 +603,13 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     F.attn_ws4r = kAttnWs4rAuto;
     if (e.attn_ws4r)
         if (const std::optional<std::uint32_t> v = parseWs4r(*e.attn_ws4r)) F.attn_ws4r = *v;
+    // v0252-l2split (PLAN V1-88): the decode / verify attention split count by machine fill (ops::lsplitCount) changes the
+    // split partition and so the f32 combine order: by MODE, precise never (0 = today's split, bit-identical; WHIRL_ATTN_LSPLIT
+    // ignored there, loadOverrides notes it), balance / fast auto (device::Profile::attn_lsplit_blocks); WHIRL_ATTN_LSPLIT =
+    // auto / 0..4096 overrides it in balance / fast, any other value keeps auto (loadOverrides notes it)
+    F.attn_lsplit = r.mode == Mode::precise ? 0u : kAttnLsplitAuto;
+    if (r.mode != Mode::precise && e.attn_lsplit)
+        if (const std::optional<std::uint32_t> v = parseLsplit(*e.attn_lsplit)) F.attn_lsplit = *v;
     setNe0(F.attn_dqf_on, e.attn_dqf);
     if (e.attn_seg) F.attn_seg = static_cast<std::uint32_t>(std::strtoul(e.attn_seg->c_str(), nullptr, 10)) / 256 * 256;
     setNe0(F.gdn_ba_on, e.gdn_ba);
@@ -436,6 +629,62 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         if (e.gdn_strix_min)
             F.gdn_strix_min = static_cast<std::uint32_t>(std::max<unsigned long>(32, std::strtoul(e.gdn_strix_min->c_str(), nullptr, 10)));
     }
+    // v0252-strixc2 (PLAN V1-09): the gfx1151 balance prefill attention attn_sx (strix-llama.cpp fattn-rdna35: GQA-packed
+    // columns, split-D scores, lazy rescale; f32 scores / O / row sums, f16 P) - not bitwise, so balance only, under its
+    // item h16 (f16 intermediates); precise and fast never (fast keeps its own path). The device row decides
+    // (device::Profile::attn_sx_balance, like gdn_strix); ops::chooseAttnPrefill still needs the kernel and the shape.
+    // Like h16 itself on this GPU ("MXFP4 models only"), only for models with MXFP4 tensors (the product models).
+    // WHIRL_ATTN_SX=0 turns it off (A/B arm); other values change nothing (loadOverrides notes them in precise / fast).
+    // v0252-b5 round 3, item (h): the DEFAULT was the MoE class only (Ornith screen KEEP: balance long prefill +1.60 % +-0.63 /
+    // +1.37 % +-1.25). v0252-swattn (PLAN V1-148): dense models too where the row says so (device::Profile::attn_sx_dense, the
+    // 8060S; Swift screen swattn-sx KEEP: balance server pp98304 +0.53 % +-0.38; the per-chunk gate then gives attn_sxn2 up to
+    // attn_sxn_kv_max keys and attn_sx2 deeper).
+    // WHIRL_ATTN_SX=1 forces it on wherever it may run (a dense model too: the arm of that screen), =0 forces the old kernel.
+    const bool sx_can = r.mode == Mode::balance && t.attn_sx_profile && t.has_mxfp4 && r.has(Item::h16);
+    const bool sx_default = t.moe || t.attn_sx_dense_profile;
+    const bool sx_on = e.attn_sx && *e.attn_sx == "1" ? true : sx_default;
+    F.attn_sx = sx_can && sx_on && !(e.attn_sx && *e.attn_sx == "0");
+    // v0252-8sfp (PLAN V1-144): the FAST gfx1151 prefill attention with int4 Q.K^T (attn_prefill_wmma_i4 / _s_i4 on
+    // v_wmma_i32_16x16x16_iu4, 2x the f16 WMMA rate on this card; per-row int4 query / key scales, kernels/shared/attn_i4qk.h).
+    // Changes the output, so fast only (the mode standard: 4-bit-level quality); precise / balance never. The device row
+    // decides (device::Profile::attn_i4qk_fast); models with MXFP4 tensors only (the product models, like h16 here);
+    // ops::chooseAttnPrefill still needs both kernels and the KG-3 copy path. WHIRL_ATTN_I4QK=0 turns it off (A/B arm).
+    F.attn_i4qk = r.mode == Mode::fast && t.attn_i4qk_profile && t.has_mxfp4 && !(e.attn_i4qk && *e.attn_i4qk == "0");
+    // v0252-8sattn3 (PLAN V1-148): the second int4 form (attn_prefill_wmma_i4p / _s_i4p: int4 Q codes in LDS + K / V register
+    // prefetch; bit-identical to the int4 kernels), only where attn_i4qk is on (fast, gfx1151 row, MXFP4) - so precise /
+    // balance and the R9700 never take it. The card's row (device::Profile::attn_i4_qlds_pf, opt-in), then WHIRL_ATTN_I4PF
+    // ("0" / "" off, any other value on: the WHIRL_DQ4_ORDER rule). ops::chooseAttnPrefill still needs both i4p kernels.
+    if (F.attn_i4qk) F.attn_i4pf = e.attn_i4pf ? !e.attn_i4pf->empty() && *e.attn_i4pf != "0" : t.attn_i4pf_profile;
+    // v0252-w4a4k2 (PLAN V1-144, kill-screen K2): the W4A4 fake-quant research arm of the dense prefill GEMM (WHIRL_W4A4_SIM,
+    // parseW4a4Sim): changes the output at 4-bit level, so fast only; only the gfx1151 object has its kernels (8060S) and only
+    // the dense MXFP4 path is simulated (no MoE expert path): precise / balance / the R9700 / MoE models never take it
+    // (loadOverrides notes it). Default off everywhere.
+    if (w4a4SimTaken(r, t) && e.w4a4_sim)
+        if (const std::optional<std::uint32_t> v = parseW4a4Sim(*e.w4a4_sim)) F.w4a4_sim = *v;
+    // v0252-w4a4p (PLAN V1-144 round 1): WHIRL_W4A4=1, the PRODUCT W4A4 iu4 GEMM, where the arm may run (same rule: fast,
+    // gfx1151, dense MXFP4); it replaces any WHIRL_W4A4_SIM value by its reference arm wga + the iu4 bit (loadOverrides notes it)
+    if (w4a4SimTaken(r, t) && e.w4a4)
+        if (const std::optional<std::uint32_t> v = parseW4a4(*e.w4a4); v && *v != 0) F.w4a4_sim = *v;
+    // v0252-w4a4def (PLAN V1-144): WHIRL_W4A4 UNSET -> the device row's value (device::Profile::w4a4_dense_fast; the gfx1151
+    // row 3 = the copy-free LUT form + activation reuse), under exactly the rule of an explicit value (fast, gfx1151, dense
+    // MXFP4) and only when no WHIRL_W4A4_SIM research value is set (an explicit arm wins over a default). "0" / "" = off.
+    // v0252-w4a4vram (PLAN V1-144): the row's copy-form digit instead (device::Profile::w4a4_dense_fast_copy, the gfx1151 row 1 =
+    // the converted int4 copy) when the load measured room for the copy and its margin (w4a4CopyPick); else the row value above.
+    if (w4a4DefaultTaken(r, t)) {
+        std::uint32_t digit = t.w4a4_dense_fast_profile;
+        if (t.w4a4_copy_profile != 0 && w4a4CopyPick(t.w4a4_copy_bytes, t.w4a4_copy_room).copy) digit = t.w4a4_copy_profile;
+        if (const std::optional<std::uint32_t> v = parseW4a4(std::to_string(digit))) F.w4a4_sim = *v;
+    }
+    // v0252-attnlat (PLAN V1-148): the f16 prefill attention with all 13 K / V loads of a 32-key step in one clause
+    // (attn_pfx_f16r, bit-identical to attn_prefill_wmma), in EVERY mode (same bits: precise reads the f16 cache, balance /
+    // fast the one-range KG-3 copy). The card's row (device::Profile::attn_pfx_f16r, opt-in: off on both rows), then
+    // WHIRL_ATTN_PFX ("0" / "" off, any other value on: the WHIRL_DQ4_ORDER rule). ops::chooseAttnPrefill still needs the
+    // kernel (gfx1151 object only) and a K / V buffer below 4 GiB (32-bit byte offsets; ops::attnPfxPick).
+    F.attn_pfx = e.attn_pfx ? !e.attn_pfx->empty() && *e.attn_pfx != "0" : t.attn_pfx_profile;
+    // v0252-attnsx (PLAN V1-148): attn_sxn<NP> (attn_sx<NP> without the key < kv_end select at the K / V load; same bits) only
+    // where attn_sx is on (balance, gfx1151 row). The card's row (device::Profile::attn_sx_nosel: on in the gfx1151 row since round 5),
+    // then WHIRL_ATTN_SXN ("0" / "" off, any other value on). ops::attnSxFor still needs the attn_sxn kernel of that NP.
+    if (F.attn_sx) F.attn_sxn = e.attn_sxn ? !e.attn_sxn->empty() && *e.attn_sxn != "0" : t.attn_sxn_profile;
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags
@@ -461,7 +710,9 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
         if (const Raw& v = e.kv; v && *v == "q4") {
             if (std::string ign = applyFastOnlyOverride(p, Item::kvq4, "KV", *v, true, true); !ign.empty()) p.ignored.push_back(std::move(ign));
         } else if (v && !v->empty() && *v != "auto")
-            applyOverride(p, Item::kvq8, "KV", *v, *v != "f16", !t.moe || *v != "f16");
+            // v0252-ornkv2: a MoE model on gfx1151 has kvq8 on by default, as a dense model: WHIRL_KV=f16 turns it off
+            // (the way back to f16 KV in balance); the R9700 MoE rule is unchanged (kvq8 is skipped there)
+            applyOverride(p, Item::kvq8, "KV", *v, *v != "f16", !t.moe || t.gfx1151 || *v != "f16");
     }
     // tune.cpp:954-957
     F.prec_dec = !p.q8dec_default;
@@ -471,18 +722,23 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
     // WHIRL_Q8DEC=1 clears in precise): WHIRL_MOEP_COMB=5 (atomic scatter, f32 order varies run to run) is fast-only;
     // 3 / 4 (f16 expert outputs, the balance item f16 intermediates) never in precise. Refused as bug-fastonly does: the
     // mode's own combine stays (moepCombDefault) and Plan::ignored says so; ops::chooseMoe checks the mode again.
-    if (const Raw& v = e.moep_comb; v && F.moep_comb >= 3 && F.moep_comb <= 5) {
+    // v0252-8sdet (PLAN V1-140): 6 = the fixed-point (i32) combine fused into the down projection (order-independent,
+    // 4-bit-level rounding of each expert output): fast-only like 5.
+    if (const Raw& v = e.moep_comb; v && F.moep_comb >= 3 && F.moep_comb <= 6) {
         const char* why = nullptr;
         std::string tail;
         if (F.moep_comb == 5 && p.mode != Mode::fast) {
             why = "the atomic-scatter MoE combine (f32 order varies run to run) is fast-only";
             tail = std::format(" ({} never takes it)", modeName(p.mode));
-        } else if (F.moep_comb != 5 && p.mode == Mode::precise) {
+        } else if (F.moep_comb == 6 && p.mode != Mode::fast) {
+            why = "the fixed-point MoE combine (i32 sums, 4-bit-level) is fast-only";
+            tail = std::format(" ({} never takes it)", modeName(p.mode));
+        } else if (F.moep_comb != 5 && F.moep_comb != 6 && p.mode == Mode::precise) {
             why = "f16 MoE expert outputs are a balance item";
             tail = " (precise never takes them)";
         }
         if (why != nullptr) {
-            F.moep_comb = moepCombDefault(t, r.has(Item::h16));
+            F.moep_comb = moepCombDefault(r, t);
             if (items) p.ignored.push_back(std::format("WHIRL_MOEP_COMB={} ignored: {}{}", *v, why, tail));
         }
     }
@@ -504,7 +760,9 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
         F.relax_on = true;
         // v0252-f2: on a MoE model the arm (default or forced by WHIRL_RELAX=1) gives the base k / alpha / drafts; the
         // WHIRL_RELAX_* values below still override them. No arm: the Flags defaults (dense, and MoE forced as before).
-        if (const RelaxArm* arm = t.moe ? relaxArm(t.relax_moe_arm) : nullptr; arm != nullptr && arm->on) {
+        // v0252-b5 round 3 (PLAN V1-97): a dense model takes its own arm the same way (Target::relax_dense_arm: k8a02 on
+        // gfx1201, and on gfx1151 since v0252-8sdec)
+        if (const RelaxArm* arm = t.moe ? relaxArm(t.relax_moe_arm) : relaxDenseArm(t.relax_dense_arm); arm != nullptr && arm->on) {
             F.relax_k = arm->k;
             F.relax_alpha = arm->alpha;
             p.relax_drafts = arm->drafts;
@@ -519,6 +777,61 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
                 std::format(" [k {}, alpha {:.2f}, eps {:.2f}, delta {:.2f}]", k, F.relax_alpha, F.relax_eps, F.relax_delta);
         }
     }
+    // v0252-f5 (feat027 moeskip): WHIRL_MOESKIP=T[:M] is fast-only (precise / balance: plan untouched, one note for any value
+    // but "0"); in fast T > 0 = on (a user override where the mode did not request it), "0" = off, a malformed value = one
+    // note and nothing else. moe_skip_thr / moe_skip_min: fast + the item on + int8 decode activations (not prec_dec: the
+    // precise decode experts never see id -1), from the value or the defaults (moeskip_default_thr / _min = the arm k6,
+    // static top 6; a value "T" without ":M" keeps the top moeskip_value_min = 1); else 0 / 1.
+    std::optional<MoeSkipValue> skv;
+    if (const Raw& v = e.moeskip; v && !v->empty()) {
+        if (p.mode != Mode::fast) {
+            if (items)
+                if (std::string ign = applyFastOnlyOverride(p, Item::moeskip, "MOESKIP", *v, *v != "0", true); !ign.empty())
+                    p.ignored.push_back(std::move(ign));
+        } else if (!(skv = parseMoeSkip(*v))) {
+            if (items)
+                p.ignored.push_back(std::format("WHIRL_MOESKIP={} ignored: not T or T:M (T in [0, 1], M a whole number in [1, 64]; e.g. 0.05, 1:6)", *v));
+        } else if (items) {
+            applyOverride(p, Item::moeskip, "MOESKIP", *v, skv->thr > 0.f, t.moe && t.moe_mxfp4 && t.k_moe_skip);
+        }
+    }
+    // v0252-headq (PLAN V1-143): WHIRL_HEADQ is fast-only (precise / balance: plan untouched, one note for any value but "0");
+    // in fast a value but "0" requests headq where it applies (else one note: why not), "0" turns a listed headq off. No Flags
+    // field: the Model reads the item (Model::applyHeadq), and bitsKey carries it (headq=1).
+    if (const Raw& v = e.headq; items && v && !v->empty()) {
+        const bool forced = *v != "0";
+        if (p.mode != Mode::fast) {
+            if (std::string ign = applyFastOnlyOverride(p, Item::headq, "HEADQ", *v, forced, true); !ign.empty()) p.ignored.push_back(std::move(ign));
+        } else if (const std::string why = headqWhy(t); forced && !why.empty()) {
+            p.ignored.push_back(std::format("WHIRL_HEADQ={} ignored: {}", *v, why));
+        } else {
+            applyOverride(p, Item::headq, "HEADQ", *v, forced, why.empty());
+            if (p.on(Item::headq)) p.items[static_cast<std::size_t>(Item::headq)].note += std::format(" [{}]", k_headq_note);
+        }
+    }
+    F.moe_skip_thr = 0.f;
+    F.moe_skip_min = moeskip_value_min;
+    if (p.mode == Mode::fast && p.on(Item::moeskip) && !F.prec_dec) {
+        const bool by_value = skv && skv->thr > 0.f;  // WHIRL_MOESKIP=T[:M]; else the default arm (static top 6)
+        F.moe_skip_thr = by_value ? skv->thr : moeskip_default_thr;
+        F.moe_skip_min = by_value ? skv->min_keep.value_or(moeskip_value_min) : moeskip_default_min;
+        if (items)
+            p.items[static_cast<std::size_t>(Item::moeskip)].note +=
+                F.moe_skip_thr >= 1.f ? std::format(" [static top {}]", F.moe_skip_min)
+                                      : std::format(" [tau {:.3f}, top {} kept]", F.moe_skip_thr, F.moe_skip_min);
+    }
+    // v0252-b5 round 3 (the combine rule, PLAN V1-116): fast with moeskip running and no WHIRL_MOEP_COMB = the card's
+    // non-f16 MoE prefill combine (moepCombMoeSkip); the explicit value wins; balance / precise never get here with
+    // moe_skip_thr > 0. The note says so in the plan line (no parenthesis in it: tests cut the item's entry at its closing
+    // one; no semicolon: the plan line joins its sections with "; ").
+    if (F.moe_skip_thr > 0.f && !e.moep_comb) {
+        const std::uint32_t comb = moepCombMoeSkip(t);
+        if (items && comb != F.moep_comb)
+            p.items[static_cast<std::size_t>(Item::moeskip)].note +=
+                std::format(" [MoE prefill combine {} instead of {}: the moeskip prefill path needs f32 expert outputs, WHIRL_MOEP_COMB overrides]", comb,
+                            F.moep_comb);
+        F.moep_comb = comb;
+    }
     // v0252-c1acc (C-3): an invalid WHIRL_ATTN_KGVAR is reported once (the default from loadFlags stays)
     if (items)
         if (const Raw& v = e.attn_kgvar; v && !parseKgVar(*v))
@@ -527,6 +840,75 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
     if (items)
         if (const Raw& v = e.attn_ws4r; v && !parseWs4r(*v))
             p.ignored.push_back(std::format("WHIRL_ATTN_WS4R={} ignored: not auto, 0, 1 or 2 (auto stays)", *v));
+    // v0252-l2split: WHIRL_ATTN_LSPLIT in precise (never another split: bit-identical) or an invalid value, reported once
+    if (items)
+        if (const Raw& v = e.attn_lsplit; v) {
+            if (r.mode == Mode::precise)
+                p.ignored.push_back(std::format("WHIRL_ATTN_LSPLIT={} ignored: precise keeps the split count (bit-identical)", *v));
+            else if (!parseLsplit(*v))
+                p.ignored.push_back(std::format("WHIRL_ATTN_LSPLIT={} ignored: not auto or 0..4096 (auto stays)", *v));
+        }
+    // v0252-strixc2: WHIRL_ATTN_SX turns the balance attn_sx off ("0") or forces it on ("1", v0252-b5 round 3: also for
+    // the model class whose default is off); a non-"0" value in precise / fast is noted once
+    // (the flag stays off there: the kernel is not bitwise, and fast keeps its own path)
+    if (items)
+        if (const Raw& v = e.attn_sx; v && *v != "0" && p.mode != Mode::balance)
+            p.ignored.push_back(std::format("WHIRL_ATTN_SX={} ignored: the strix prefill attention is balance-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+    // v0252-8sfp: WHIRL_ATTN_I4QK other than "0" in precise / balance is noted once (the flag stays off there: the
+    // output would change)
+    if (items)
+        if (const Raw& v = e.attn_i4qk; v && *v != "0" && p.mode != Mode::fast)
+            p.ignored.push_back(std::format("WHIRL_ATTN_I4QK={} ignored: the int4 Q.K^T prefill attention is fast-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+    // v0252-w4a4k2: WHIRL_W4A4_SIM other than "0" / "" where it is not taken (not fast, not the 8060S, a MoE model, no MXFP4
+    // tensors) or with an invalid value is noted once (the flag stays 0)
+    if (items)
+        if (const Raw& v = e.w4a4_sim; v && !v->empty() && *v != "0") {
+            if (!parseW4a4Sim(*v))
+                p.ignored.push_back(std::format("WHIRL_W4A4_SIM={} ignored: not [w|w1|w1e|w1d|wb][g|r][a|am], a, am or 1 (the W4A4 fake-quant arm stays off)", *v));
+            else if (!w4a4SimTaken(r, t))
+                p.ignored.push_back(std::format("WHIRL_W4A4_SIM={} ignored: the W4A4 fake-quant arm is fast-only, 8060S dense MXFP4 models ({} never takes it here)",
+                                                *v, modeName(p.mode)));
+        }
+    // v0252-w4a4p: WHIRL_W4A4 other than "0" / "" where it is not taken or with an invalid value is noted once; a
+    // WHIRL_W4A4_SIM value that WHIRL_W4A4=1 replaces is noted too
+    if (items)
+        if (const Raw& v = e.w4a4; v && !v->empty() && *v != "0") {
+            if (!parseW4a4(*v))
+                p.ignored.push_back(std::format("WHIRL_W4A4={} ignored: not 1, 2, 3, 4 or 0 (the W4A4 iu4 GEMM stays off)", *v));
+            else if (!w4a4SimTaken(r, t))
+                p.ignored.push_back(std::format("WHIRL_W4A4={} ignored: the W4A4 iu4 GEMM is fast-only, 8060S dense MXFP4 models ({} never takes it here)",
+                                                *v, modeName(p.mode)));
+            else if (const Raw& s = e.w4a4_sim; s && !s->empty() && *s != "0")
+                p.ignored.push_back(std::format("WHIRL_W4A4_SIM={} ignored: WHIRL_W4A4={} runs the product kernel with its reference arm wga", *s, *v));
+        }
+    // v0252-8sattn3: WHIRL_ATTN_I4PF other than "0" in precise / balance is noted once (it rides on the fast-only int4 form)
+    if (items)
+        if (const Raw& v = e.attn_i4pf; v && *v != "0" && p.mode != Mode::fast)
+            p.ignored.push_back(std::format("WHIRL_ATTN_I4PF={} ignored: the int4 Q.K^T prefill attention is fast-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+    // v0252-attnsx: WHIRL_ATTN_SXN other than "0" outside balance is noted once (it rides on the balance-only attn_sx)
+    if (items)
+        if (const Raw& v = e.attn_sxn; v && *v != "0" && p.mode != Mode::balance)
+            p.ignored.push_back(std::format("WHIRL_ATTN_SXN={} ignored: the strix prefill attention is balance-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+    // v0252-8sq4: WHIRL_DQ4_ORDER / WHIRL_DQ4_MINKEYS other than "0" outside fast are noted once each (q4 KV and its attn_dq4
+    // path exist only in fast; the flags stay off there)
+    if (items) {
+        if (const Raw& v = e.dq4_order; v && *v != "0" && p.mode != Mode::fast)
+            p.ignored.push_back(std::format("WHIRL_DQ4_ORDER={} ignored: the q4 KV decode attention is fast-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+        if (const Raw& v = e.dq4_min_keys; v && *v != "0" && p.mode != Mode::fast)
+            p.ignored.push_back(std::format("WHIRL_DQ4_MINKEYS={} ignored: the q4 KV decode attention is fast-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+        // v0252-8sq5: WHIRL_DQ4_SPLITS: outside fast any value but "0" / "" is noted (the flag stays 0); in fast an invalid one
+        if (const Raw& v = e.dq4_splits; v && p.mode != Mode::fast && *v != "0" && !v->empty())
+            p.ignored.push_back(std::format("WHIRL_DQ4_SPLITS={} ignored: the q4 KV decode attention is fast-only ({} never takes it)", *v,
+                                            modeName(p.mode)));
+        else if (v && p.mode == Mode::fast && !parseDq4Splits(*v))
+            p.ignored.push_back(std::format("WHIRL_DQ4_SPLITS={} ignored: not auto, 0 or 1..256 (auto stays)", *v));
+    }
     if (items) {
         if (const Raw& v = e.spec_sample; v && !v->empty())
             applyOverride(p, Item::specsample, "SPEC_SAMPLE", *v, *v != "0", t.mtp && t.k_spec_sample);
@@ -611,6 +993,95 @@ std::optional<std::uint32_t> parseWs4r(std::string_view s) {
     return std::nullopt;
 }
 
+// v0252-l2split: WHIRL_ATTN_LSPLIT values (numerics.h)
+std::optional<std::uint32_t> parseLsplit(std::string_view s) {
+    if (s == "auto") return kAttnLsplitAuto;
+    if (s.empty() || s.size() > 4) return std::nullopt;
+    std::uint32_t v = 0;
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        v = v * 10 + static_cast<std::uint32_t>(ch - '0');
+    }
+    if (v <= 4096) return v;
+    return std::nullopt;
+}
+
+// v0252-8sq5: WHIRL_DQ4_SPLITS values (numerics.h)
+std::optional<std::uint32_t> parseDq4Splits(std::string_view s) {
+    if (s == "auto") return kDq4SplitsAuto;
+    if (s.empty()) return 0u;
+    if (s.size() > 3) return std::nullopt;
+    std::uint32_t v = 0;
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        v = v * 10 + static_cast<std::uint32_t>(ch - '0');
+    }
+    if (v <= 256) return v;
+    return std::nullopt;
+}
+
+// v0252-8sq4: WHIRL_DQ4_MINKEYS values (numerics.h)
+std::uint32_t parseDq4MinKeys(std::string_view s) {
+    if (s.empty() || s.size() > 7) return 0;
+    std::uint32_t v = 0;
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9') return 0;
+        v = v * 10 + static_cast<std::uint32_t>(ch - '0');
+    }
+    return v <= 1048576u ? v : 0u;
+}
+
+// v0252-8sq4: the fallback's load-time decision (numerics.h)
+bool fastKvQ8hMoe(std::uint32_t row, const std::optional<std::string>& env, std::uint32_t ctx) {
+    std::uint32_t thr = row;
+    if (env) {
+        const std::string& s = *env;
+        bool num = !s.empty() && s.size() <= 9;
+        std::uint32_t v = 0;
+        for (const char ch : s) {
+            if (ch < '0' || ch > '9') {
+                num = false;
+                break;
+            }
+            v = v * 10 + static_cast<std::uint32_t>(ch - '0');
+        }
+        if (num) thr = v;
+    }
+    if (thr == 0) return false;
+    return ctx == 0 || ctx >= thr;
+}
+
+// v0252-f5: "T" or "T:M" - T a plain decimal in [0, 1] (digits with at most one '.', no sign, exponent, hex, inf or nan),
+// M a whole decimal in [1, 64]
+std::optional<MoeSkipValue> parseMoeSkip(std::string_view s) {
+    const std::size_t colon = s.find(':');
+    const std::string_view ts = s.substr(0, colon);
+    if (ts.empty() || ts.size() > 12) return std::nullopt;
+    int dots = 0, digits = 0;
+    for (const char ch : ts) {
+        if (ch == '.') ++dots;
+        else if (ch >= '0' && ch <= '9') ++digits;
+        else return std::nullopt;
+    }
+    if (dots > 1 || digits == 0) return std::nullopt;
+    const double t = std::strtod(std::string(ts).c_str(), nullptr);
+    if (!(t >= 0.0 && t <= 1.0)) return std::nullopt;
+    MoeSkipValue v;
+    v.thr = static_cast<float>(t);
+    if (colon != std::string_view::npos) {
+        const std::string_view ms = s.substr(colon + 1);
+        if (ms.empty() || ms.size() > 2) return std::nullopt;
+        std::uint32_t m = 0;
+        for (const char ch : ms) {
+            if (ch < '0' || ch > '9') return std::nullopt;
+            m = m * 10 + static_cast<std::uint32_t>(ch - '0');
+        }
+        if (m < 1 || m > 64) return std::nullopt;
+        v.min_keep = m;
+    }
+    return v;
+}
+
 // loader.cpp:537-540 and :730 before arch025-N2b (envFlag = flagOr)
 void loaderFlags(const Request& r, Flags& F) {
     const EnvValues& e = r.env;
@@ -622,7 +1093,11 @@ void loaderFlags(const Request& r, Flags& F) {
 }
 
 Plan plan(const Request& r_in, const Target& t) {
-    const Request r = forModel(r_in, t.moe);
+    Request r = forModel(r_in, t.moe);
+    // v0252-f5 (DISCOVERY v4 F5): the fast default rule - a plain --fast (no item list) requests moeskip where the loader set
+    // Target::moeskip_default (moeskip_fast_default_r9700 / _8060s), for MoE models with MXFP4 experts only (a dense model's
+    // log line stays as it was)
+    if (r.mode == Mode::fast && !r.custom && t.moeskip_default && t.moe && t.moe_mxfp4) r.items |= bit(Item::moeskip);
     Plan p;
     p.mode = r.mode;
     p.source = r.source;
@@ -664,7 +1139,11 @@ Plan plan(const Request& r_in, const Target& t) {
                 else if (t.gfx1151) note = "f16 weights only on this GPU";
                 break;
             case Item::kvq8:
-                if (t.moe) why = "MoE models keep f16 KV";
+                // v0252-ornkv2 (PLAN V1-113): MoE models take int8 KV on the gfx1151 card (balance item int8 KV; Ornith
+                // balance server decode q8h vs f16 +7.94 % at 32k, +15.52 % at 64k, 2k and prefill inside the band:
+                // scratch\abscreen\ornkv8s, KEEP). The R9700 keeps f16 KV on MoE models: its q8h screen was a DROP
+                // (decode 128k -3.60 %, KB v0252-b8s2 R1). KvCaps::moe_q8 is the same rule in chooseKv.
+                if (t.moe && !t.gfx1151) why = "MoE models keep f16 KV";
                 else note = t.k_kv_q8h ? "q8h KV (int8 + f16 scale / 32, Hadamard-rotated q/k)" : "q8 KV (int8 + f16 scale / 32)";
                 break;
             case Item::specsample:
@@ -701,6 +1180,19 @@ Plan plan(const Request& r_in, const Target& t) {
                 }
                 note = "drafts accepted when close to the target (greedy: top-k + p ratio; sampling: typical acceptance)";
                 break;
+            case Item::headq:
+                // v0252-headq (PLAN V1-143): the Model builds the copy at load from this item (Model::applyHeadq)
+                why = headqWhy(t);
+                if (why.empty()) note = k_headq_note;
+                break;
+            case Item::moeskip:
+                // v0252-f5 (feat027-moeskip-r1 4b6474b): the routing entry points in this code object; the per-path decode /
+                // prefill entry points are ops::chooseMoe's (a block without them runs moe_topk: no id -1 there)
+                if (!t.moe) why = "dense model";
+                else if (!t.moe_mxfp4) why = "experts are not MXFP4";
+                else if (!t.k_moe_skip) why = "no moe_topk_skip / moe_route_skip kernels in this code object";
+                else note = "routed slots with renormalized weight < tau dropped (the top ones kept), kept weights renormalized";
+                break;
             default:
                 why = "not yet implemented (balance behaviour)";
                 break;
@@ -716,6 +1208,19 @@ Plan plan(const Request& r_in, const Target& t) {
 }
 
 void applyFront(Plan& p, Front f, const RuntimeValues& v, bool k_gdn_v0) { runtimeFlags(f, v, k_gdn_v0, p.flags); }
+
+// v0252-kgcrash (numerics.h)
+std::optional<std::string> serializeKernelNoGraph(const Raw& amd_serialize_kernel, RuntimeValues& v) {
+    if (!amd_serialize_kernel || v.no_graph) return std::nullopt;
+    const char* s = amd_serialize_kernel->c_str();
+    char* end = nullptr;
+    const unsigned long x = std::strtoul(s, &end, 0);
+    if (end == s || (x & 2ul) == 0) return std::nullopt;
+    v.no_graph = std::string("1");
+    return std::format("AMD_SERIALIZE_KERNEL={}: decode hip graph off (as WHIRL_NO_GRAPH=1): the HIP runtime corrupts the heap "
+                       "replaying a graph when it waits after each launch (bit 2); WHIRL_NO_GRAPH=0 keeps the graph",
+                       *amd_serialize_kernel);
+}
 
 void setQ8dec(Plan& p, bool q8, const std::string& env) {
     p.q8dec = q8;
@@ -736,6 +1241,13 @@ const RelaxArm* relaxArm(std::string_view name) {
     return nullptr;
 }
 std::string_view relaxMoeDefaultName(bool gfx1151) { return gfx1151 ? relax_moe_default_8060s : relax_moe_default_r9700; }
+// v0252-b5 round 3 (PLAN V1-97)
+const RelaxArm* relaxDenseArm(std::string_view name) {
+    for (const RelaxArm& a : relax_dense_arms)
+        if (a.name == name) return &a;
+    return nullptr;
+}
+std::string_view relaxDenseDefaultName(bool gfx1151) { return gfx1151 ? relax_dense_default_8060s : relax_dense_default_r9700; }
 
 void skipItem(Plan& p, Item it, const std::string& why) {
     ItemState& s = p.items[static_cast<std::size_t>(it)];
@@ -803,7 +1315,7 @@ std::string logLine(const Plan& p) {
         l += std::string(" - f16/f32 prefill activations, ") + (p.q8dec ? "" : "f16 decode / verify activations, ") + "f32 DeltaNet, f16 KV";
     else l += " - enabled: " + (en.empty() ? std::string("none") : en);
     if (p.mode != Mode::precise || !sk.empty()) l += "; skipped: " + (sk.empty() ? std::string("none") : sk);
-    if (p.mode == Mode::fast && !p.on(Item::kvq4) && !p.on(Item::relaxacc))
+    if (p.mode == Mode::fast && !p.on(Item::kvq4) && !p.on(Item::relaxacc) && !p.on(Item::moeskip) && !p.on(Item::headq))
         l += "; no fast item applies here: fast runs as balance";
     for (const std::string& o : p.overrides) l += "; " + o;
     l += std::string("; decode: ") + (p.q8dec ? k_q8dec : k_f16dec);
@@ -860,9 +1372,10 @@ KvChoice chooseKvMode(const Request& r, bool moe, const KvCaps& caps) {
     // int8 with rotation where the code object has it, else plain int8 (every code object has q8)
     const KvFormat q8 = caps.q8h ? KvFormat::q8h : KvFormat::q8;
     if (r.has(Item::kvq4)) {
-        if (caps.fast_q8h && caps.q8h && !moe) {
+        if (caps.fast_q8h && caps.q8h && (!moe || caps.fast_q8h_moe)) {
             // RC6 (FAST-8S, 3-run means on the Radeon 8060S): q8h decodes +7/+19/+14% faster than q4 at
-            // 32k/64k/128k, prefill within noise, KL error 4-10x smaller
+            // 32k/64k/128k, prefill within noise, KL error 4-10x smaller. v0252-8sq4 (fallback): MoE models too where
+            // caps.fast_q8h_moe (opt-in; the q4 verify rows re-read the KV per row there, progress/v0252-8sq4.HANDOFF.md)
             c.kv = KvFormat::q8h;
             c.why = std::format("{}, {}: q8h (Radeon 8060S: faster decode than q4)", modeName(r.mode), model);
             return c;
@@ -878,7 +1391,9 @@ KvChoice chooseKvMode(const Request& r, bool moe, const KvCaps& caps) {
         }
         return c;
     }
-    if (r.has(Item::kvq8) && !moe) {
+    // v0252-ornkv2: MoE models too where caps.moe_q8 (gfx1151). q8h, not q8v: half the KV bytes (q8v saves V only) and
+    // the gfx1151 q8h decode attention is the tuned int8 path; progress\v0252-ornkv.PRIOR_ART.md
+    if (r.has(Item::kvq8) && (!moe || caps.moe_q8)) {
         c.kv = q8;
         c.why = std::format("{}, {}: {}", modeName(r.mode), model, kvFormatName(q8));
         return c;
@@ -910,12 +1425,13 @@ KvChoice chooseKv(const Request& r, bool moe, const KvCaps& caps, std::optional<
 }
 
 
-KvFitLabel kvFitLabel(const Request& r, bool moe, KvFormat kv) {
+KvFitLabel kvFitLabel(const Request& r, bool moe, KvFormat kv, bool moe_q8) {
     KvFitLabel l;
     l.mode = modeName(r.mode);
     l.fmt = kvFormatName(kv);
-    // a lower-precision mode only helps where it changes the format (precise, dense: balance is q8h)
-    l.alt = r.mode == Mode::precise && !moe && kv == KvFormat::f16 ? "--balance allows int8 KV" : "";
+    // a lower-precision mode only helps where it changes the format (precise, dense: balance is q8h; v0252-ornkv2: a
+    // MoE model too where its balance KV is int8, moe_q8 = the Radeon 8060S - on the R9700 MoE balance is f16 as well)
+    l.alt = r.mode == Mode::precise && (!moe || moe_q8) && kv == KvFormat::f16 ? "--balance allows int8 KV" : "";
     return l;
 }
 
@@ -923,8 +1439,8 @@ std::optional<KvFormat> kvEstimateRequest(const std::optional<std::string>& kv_e
     return kv_env && *kv_env != "auto" ? kvFormatFromName(*kv_env) : std::nullopt;
 }
 
-KvFormat kvEstimate(KvEstSite site, const Request& r, bool moe, std::optional<KvFormat> req) {
-    const KvCaps caps = kvCapsEstimate(kvEstSiteIntegrated(site));
+KvFormat kvEstimate(KvEstSite site, const Request& r, bool moe, std::optional<KvFormat> req, bool fast_q8h_moe) {
+    const KvCaps caps = kvCapsEstimate(kvEstSiteIntegrated(site), fast_q8h_moe);
     return dump::kv(kvEstSiteName(site), r, moe, caps, req, chooseKv(r, moe, caps, req)).kv;
 }
 

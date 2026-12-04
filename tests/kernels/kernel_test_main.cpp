@@ -7,7 +7,7 @@
 // Exit: 0 pass, 1 a failing check (or, with --require-all, a kernel missing that the arch requires),
 // 2 usage error: unknown --only family, a given model path that does not exist, 0 checks run, or
 // --require-all on an arch without a required-kernel list (FIX-TEST-A, FR-TEST P3-3 / P3-4).
-// families: quant gemv gemm attn attndq4 gdn moe moemx moef moefuse misc gemvh dflash ws4 ws4g vision
+// families: quant gemv gemm attn attndq4 gdn moe moemx moef moefuse silu moeskip misc gemvh dflash ws4 ws4g vision
 //
 // Leak count (arch025-Q2, include/whirl/leak_count.h): with WHIRL_LEAK_CHECK=1 every family must leave as many device /
 // pinned allocations, streams and events alive as it found; a family that leaks gets a failing "leak check" result
@@ -32,6 +32,7 @@
 #include "cpu_ref.h"
 #include "kt_bench.h"
 #include "kt_ggemv_widths.h"
+#include "kt_w4a4p.h"  // v0252-w4a4: --list-bench-w4a4p
 #include "whirl/common.h"
 #include "whirl/leak_count.h"
 
@@ -49,15 +50,17 @@ std::string envOr(const char* name) {
 
 int usage() {
     std::printf(
-        "usage: whirl-kernel-test [--device SPEC] [--only quant,gemv,gemm,attn,attndq4,gdn,moe,moemx,moef,moefuse,misc,dflash,gemvh,gemvhv,ws4,ws4g,vision,attnkgl] [--quick] [-v]\n"
+        "usage: whirl-kernel-test [--device SPEC] [--only quant,gemv,gemm,attn,attndq4,gdn,moe,moemx,moef,moefuse,silu,moeskip,misc,dflash,gemvh,gemvhv,ws4,ws4g,vision,attnkgl,specacc,specaccz,e1in,specaccx,gdnrep] [--quick] [-v]\n"
+        "  specaccz (gpu-zc: the kernel writes pinned host memory through the host pointer) runs only when named\n"
         "                         [--q4 GGUF] [--mx GGUF] [--moe GGUF] [--moemx GGUF]\n"
         "  --require-all  a kernel missing from the code object fails unless the arch lacks it by design\n"
-        "  --bench gemv,gemvh,gemm,attn,moe,gdn,fdq [--jsonl FILE] [--ab HSACO] [--burst-idle S] [--bench-max-s S]\n"
+        "  --bench gemv,gemvh,gemm,attn,moe,gdn,fdq,ggemv,ws4r,silu,lsplit,argmax [--jsonl FILE] [--ab HSACO] [--burst-idle S] [--bench-max-s S]\n"
         "          [--rot-mb N] [--rot-cap-mb N] [--moe-layers N] [--no-anchor]: kernel timing (kt::Bench) instead of tests\n"
         "          fdq: in-object A/B (ABBA) of the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair vs gemmfq_<v>_mxfp4\n"
         "          [--fdq-n ROWS,...] (default 1024,1280,2048,4096) [--fdq-v c2,t2] (gfx1151 code object)\n"
         "          [--bench-nt 5,6]: ggemv widths, a subset of the gemvk table (--list-bench-nt prints it and exits 0)\n"
-        "          [--bench-v 7]: ggemv: only these gemvk variants (1..9) next to the production kernel\n"
+        "          [--bench-v 7,10]: ggemv: only these gemvk variants (1..10) next to the production kernel\n"
+        "          w4a4p: W4A4 speed probe (gfx1151; env WHIRL_KT_W4A4P_*, bench_kernels.cpp; --list-bench-w4a4p prints its cells)\n"
         "  --device  index, gfx arch, name substring, r9700 or 8060s (default: WHIRL_DEVICE, else the\n"
         "            first R9700, else the first GPU this build has kernels for)\n"
         "  models default to WHIRL_TEST_Q4 (else WHIRL_TEST_GGUF) / WHIRL_TEST_MX / WHIRL_TEST_MOE /\n"
@@ -101,7 +104,8 @@ int main(int argc, char** argv) {
                 std::string f;
                 while (std::getline(ss, f, ',')) {
                     if (!kt::benchFamilyKnown(f)) {
-                        std::printf("whirl-kernel-test: --bench: no timing family named \"%s\" (gemv gemvh gemm attn moe gdn fdq ggemv ws4r)\n", f.c_str());
+                        std::printf("whirl-kernel-test: --bench: no timing family named \"%s\" (gemv gemvh gemm attn moe gdn fdq ggemv ws4r silu lsplit argmax)\n",
+                                    f.c_str());
                         return usage();
                     }
                     bo.families.insert(f);
@@ -134,12 +138,26 @@ int main(int argc, char** argv) {
                     std::size_t e1 = lv.find(',', p0);
                     if (e1 == std::string::npos) e1 = lv.size();
                     const int v = std::stoi(lv.substr(p0, e1 - p0));  // throws on a non-number: usage below
-                    if (v < 1 || v > 9) throw std::invalid_argument("--bench-v: variants are 1..9");
+                    if (v < 1 || v >= whirl::kernels::kNGemvk)  // v0252-gemvlds: v10 = the LDS activation panel
+                        throw std::invalid_argument("--bench-v: variants are 1.." + std::to_string(whirl::kernels::kNGemvk - 1));
                     bo.ggemv_v.push_back(v);
                     p0 = e1 + 1;
                 }
             } else if (a == "--list-bench-nt") {  // before any device call: the runners size their estimate from it
                 std::printf("ggemv bench widths: %s\n", kt::joinNts(kt::ggemvBenchNts()).c_str());
+                return 0;
+            } else if (a == "--list-bench-w4a4p") {  // v0252-w4a4: the W4A4 speed probe's cell table (CPU only, exits 0)
+                std::printf("w4a4p (W4A4 speed probe, gfx1151 bench-only entries; A = gemmfq_t2_mxfp4 in every gemm pair)\n");
+                std::printf("  reg   A %s vs B", kt::w4a4p::kRegA);
+                for (const char* b : kt::w4a4p::kRegB) std::printf(" %s", b);
+                std::printf(" (%d blocks x 256 threads x %d iters)\n", kt::w4a4p::kRegBlocks, kt::w4a4p::kRegIters);
+                for (const auto& s : kt::w4a4p::kSwift)
+                    std::printf("  gemm  %-9s %-24s %5d x %5d  launches/forward %3d\n", s.name, s.tensor, s.rows, s.k, s.n);
+                std::printf("  gemm  B variants:");
+                for (const auto& g : kt::w4a4p::kGemms) std::printf(" %s (%dx%d%s)", g.name, g.bm, g.bn, !g.fold ? "" : g.fg == 4 ? ", per-128 fold" : ", per-32 fold");
+                std::printf("\n  quant w4a4p_quant_x K");
+                for (const auto& p : kt::w4a4p::kProd) std::printf(" %d (x%d / forward)", p.k, p.n);
+                std::printf("\n  GEMM launches per forward: %d\n", kt::w4a4p::launchesPerForward());
                 return 0;
             } else return usage();
         } catch (const std::exception& e) {
@@ -157,8 +175,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    const char* fam_names[] = {"quant", "gemv", "gemm", "attn", "attndq4", "gdn", "moe", "moemx", "moef", "moefuse", "misc", "attnbench",
-                               "gemvh", "gemvhbench", "gemvhv", "dflash", "ws4", "ws4bench", "ws4g", "ws4gbench", "vision", "gemvk", "attnkgl", "ws4r"};  // = fams below
+    const char* fam_names[] = {"quant", "gemv", "gemm", "attn", "attndq4", "gdn", "moe", "moemx", "moef", "moefuse", "silu", "moeskip", "misc", "attnbench",
+                               "gemvh", "gemvhg", "gemvhbench", "gemvhv", "dflash", "ws4", "ws4bench", "ws4g", "ws4gbench", "vision", "gemvk", "attnkgl", "ws4r",
+                               "specacc", "specaccz", "e1in", "specaccx", "gdnrep", "w4s"};  // = fams below
     const bool bench = !bo.families.empty();
     if ((!bo.ggemv_nt.empty() || !bo.ggemv_v.empty()) && bo.families.count("ggemv") == 0) {
         std::printf("whirl-kernel-test: --bench-nt / --bench-v need --bench ggemv\n");
@@ -269,15 +288,21 @@ int main(int argc, char** argv) {
         const char* name;
         void (*run)(kt::Ctx&);
     };
-    const Fam fams[] = {{"quant", kt::testQuant}, {"gemv", kt::testGemv}, {"gemm", kt::testGemm},
+    const Fam fams[] = {{"quant", kt::testQuant}, {"gemv", kt::testGemv}, {"gemm", kt::testGemm}, {"w4s", kt::testW4s},
                         {"attn", kt::testAttn},   {"attndq4", kt::testAttnDq4},   {"gdn", kt::testGdn},   {"moe", kt::testMoe},
-                        {"moemx", kt::testMoeMx}, {"moef", kt::testMoeF}, {"moefuse", kt::testMoeFused}, {"misc", kt::testMisc},   {"attnbench", kt::benchAttn},
-                        {"gemvh", kt::testGemvh}, {"gemvhbench", kt::benchGemvh}, {"gemvhv", kt::testGemvhv}, {"dflash", kt::testDflash},
+                        {"moemx", kt::testMoeMx}, {"moef", kt::testMoeF}, {"moefuse", kt::testMoeFused}, {"silu", kt::testSiluW},
+                        {"moeskip", kt::testMoeSkip},  // moeskip: v0252-f5
+                        {"misc", kt::testMisc},   {"attnbench", kt::benchAttn},
+                        {"gemvh", kt::testGemvh}, {"gemvhg", kt::testGemvhg}, {"gemvhbench", kt::benchGemvh}, {"gemvhv", kt::testGemvhv}, {"dflash", kt::testDflash},
                         {"ws4", kt::testAttnWs4}, {"ws4bench", kt::benchAttnWs4},
                         {"ws4g", kt::testAttnWs4g}, {"ws4gbench", kt::benchAttnWs4g},
                         {"vision", kt::testVision}, {"gemvk", kt::testGemvk},  // gemvk: v0251-a6port
                         {"attnkgl", kt::testAttnKgLong},  // attnkgl: v0252-c1acc (on request)
-                        {"ws4r", kt::testAttnWs4r}};  // ws4r: v0252-ws4r97 (gfx1201 attn_ws4r* == attn_wsplit1 / 2)
+                        {"ws4r", kt::testAttnWs4r},  // ws4r: v0252-ws4r97 (gfx1201 attn_ws4r* == attn_wsplit1 / 2)
+                        {"specacc", kt::testSpecAcc}, {"specaccz", kt::testSpecAccZc},  // v0252-e1p1 (specaccz on request)
+                        {"e1in", kt::testE1Inputs},  // v0252-e1p1b (E1 device inputs, test_e1_inputs.cpp)
+                        {"specaccx", kt::testSpecAccRelax},  // v0252-e1fast (relaxacc on the device, gfx1151)
+                        {"gdnrep", kt::testGdnReplay}};  // v0252-gdnrep (replay == snapshot path, test_e1_inputs.cpp)
     if (bench) {
         const auto t0 = std::chrono::steady_clock::now();
         try {
@@ -294,7 +319,7 @@ int main(int argc, char** argv) {
     for (const Fam& f : fams) {
         if (bench) break;
         if (!only.empty() && !only.count(f.name)) continue;
-        if (only.empty() && (std::string(f.name) == "attnbench" || std::string(f.name) == "gemvhbench" || std::string(f.name) == "gemvhv" || std::string(f.name) == "ws4bench" || std::string(f.name) == "ws4gbench" || std::string(f.name) == "attnkgl")) continue;  // timing only / long (attnkgl), on request
+        if (only.empty() && (std::string(f.name) == "attnbench" || std::string(f.name) == "gemvhbench" || std::string(f.name) == "gemvhv" || std::string(f.name) == "ws4bench" || std::string(f.name) == "ws4gbench" || std::string(f.name) == "attnkgl" || std::string(f.name) == "specaccz")) continue;  // timing only / long (attnkgl) / a zero-copy write that may fault (specaccz), on request
         const auto t0 = std::chrono::steady_clock::now();
         std::printf("== %s\n", f.name);
         c.beginFamily(f.name);  // v0252-ktrng: this family's own input stream (kt_seed.h)

@@ -130,6 +130,21 @@ void testEnv() {
     for (const char* n : k_names) whirl::platform::env::set(n, "");
 }
 
+// v0252-tailck8s (PLAN V1-138): WHIRL_TAIL_CK_IN_FWD, the A/B switch of the in-forward TAIL-CK checkpoint: unset = the
+// device profile's value (the caller's def), "0" = off (the forward ends at the tail point, 0.2.5.1), any other value = on
+void testTailCkInFwd() {
+    whirl::platform::env::set("WHIRL_TAIL_CK_IN_FWD", "");
+    ISO_CHECK(st::tailCkInForward(true));
+    ISO_CHECK(!st::tailCkInForward(false));
+    whirl::platform::env::set("WHIRL_TAIL_CK_IN_FWD", "0");
+    ISO_CHECK(!st::tailCkInForward(true));
+    ISO_CHECK(!st::tailCkInForward(false));
+    whirl::platform::env::set("WHIRL_TAIL_CK_IN_FWD", "1");
+    ISO_CHECK(st::tailCkInForward(true));
+    ISO_CHECK(st::tailCkInForward(false));
+    whirl::platform::env::set("WHIRL_TAIL_CK_IN_FWD", "");
+}
+
 // arch025-N10 (lane 1 leg 6): the two small-card / KV-room settings whirl-server read by hand (536d470 server_main.cpp:397-398,
 // :512-513, :954-955, :1302-1307): references are the old expressions.
 void testPoolReserve() {
@@ -240,6 +255,9 @@ void testSpecVis() {
     ISO_CHECK(st::mtpPmin(0.25f) == 0.25f);
     ISO_CHECK(st::mtpNmin(0, w) == 0u && st::mtpNmin(5, w) == 5u);
     ISO_CHECK(!st::mtpFullHead() && st::gdnReplay() && st::ngram(true) && !st::ngram(false));
+    ISO_CHECK(!st::gdnReplayExplicit());  // v0252-gdnrep: unset = not an explicit request (gfx1151 stays snapshot mode)
+    // v0252-gdnrep round 2: unset = the caller's default (qwen35::gdnReplayDefault)
+    ISO_CHECK(st::gdnReplayOptin(true) && !st::gdnReplayOptin(false));
     ISO_CHECK(st::ngramMin(3, w) == 3u && st::ngramMax(0, w) == 0u && !st::ngramForce(false) && st::ngramForce(true));
     ISO_CHECK(st::ngramSlope(0.015f) == 0.015f && st::profile() == 0u);
     ISO_CHECK(!st::visMode() && !st::visDump() && !st::visCkptMin(w).has_value());
@@ -293,6 +311,12 @@ void testSpecVis() {
     whirl::platform::env::set("WHIRL_MTP_PMIN", "0.4");
     whirl::platform::env::set("WHIRL_MTP_NMIN", "2");
     whirl::platform::env::set("WHIRL_MTP_FULLHEAD", "0");  // set at all: the full head
+    whirl::platform::env::set("WHIRL_GDN_REPLAY", "0");
+    ISO_CHECK(!st::gdnReplayExplicit());  // v0252-gdnrep: "0" is not an explicit request
+    ISO_CHECK(!st::gdnReplayOptin(true) && !st::gdnReplayOptin(false));  // round 2: "0" = the opt-out of the default
+    whirl::platform::env::set("WHIRL_GDN_REPLAY", "1");
+    ISO_CHECK(st::gdnReplayExplicit() && st::gdnReplay());
+    ISO_CHECK(st::gdnReplayOptin(false) && st::gdnReplayOptin(true));  // round 2: "1" = on whatever the default
     whirl::platform::env::set("WHIRL_GDN_REPLAY", "0");
     whirl::platform::env::set("WHIRL_NGRAM", "0");
     whirl::platform::env::set("WHIRL_NGRAM_MIN", "4");
@@ -470,5 +494,5 @@ void testVisModeFrom() {
 }
 
 int main(int argc, char** argv) {
-    return iso::run("config.settings", {{"u32", testU32}, {"mtp_adapt", testMtpAdapt}, {"env", testEnv}, {"pool_reserve", testPoolReserve}, {"spec_vis", testSpecVis}, {"server_leg8", testServerLeg8}, {"vis_mode_from", testVisModeFrom}}, argc, argv);
+    return iso::run("config.settings", {{"u32", testU32}, {"mtp_adapt", testMtpAdapt}, {"env", testEnv}, {"tail_ck_in_fwd", testTailCkInFwd}, {"pool_reserve", testPoolReserve}, {"spec_vis", testSpecVis}, {"server_leg8", testServerLeg8}, {"vis_mode_from", testVisModeFrom}}, argc, argv);
 }

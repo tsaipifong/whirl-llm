@@ -522,10 +522,23 @@ static void testFingerprintCoversBitsKey() {
         t.k_kv_q8h = t.k_kv_q4 = t.mtp = t.k_spec_sample = t.k_gdn_v0 = true;
         t.fast_kv_q8h = s8060;
         t.strix_profile = t.k_gdn_sx = s8060;
+        t.attn_sx_profile = s8060;  // v0252-strixc2 (device::Profile::attn_sx_balance)
+        t.attn_sx_dense_profile = s8060;  // v0252-swattn (device::Profile::attn_sx_dense: the gfx1151 row on, gfx1201 off)
+        t.attn_i4qk_profile = s8060;  // v0252-8sfp (device::Profile::attn_i4qk_fast)
+        t.attn_i4pf_profile = s8060;  // v0252-8sattn3 (device::Profile::attn_i4_qlds_pf: the gfx1151 row on, gfx1201 off)
+        t.attn_sxn_profile = s8060;  // v0252-attnsx round 5 (device::Profile::attn_sx_nosel: the gfx1151 row on, gfx1201 off)
+        t.moep_comb_fast_skip_profile = s8060 ? 5u : 0u;  // v0252-8smoe (A: device::Profile::moep_comb_fast_skip)
+        t.moep_guw_profile = 0u;  // v0252-8smoe (B: device::Profile::moep_guw; v0252-8sopen: opt-in, 0 on both rows)
+        t.moep_dhs_profile = t.moep_fq_profile = s8060;  // v0252-8smoe2 (C / E); v0252-8sflip: on in the gfx1151 row, off in gfx1201
+        t.moep_dna_profile = 0u;                         // v0252-8smoe2 (D: opt-in, 0 on both rows)
+        t.dq4_order_profile = s8060;                     // v0252-8sflip2 (F8 order: the gfx1151 row is on, gfx1201 off)
+        t.dq4_min_keys_profile = 0u;                     // v0252-8sq4 (F8 split: opt-in, 0 on both rows)
         t.gdn_strix_shape = true;
         // v0252-f2 / f2def: the loader's fast MoE relaxacc arm and F1's one-pass check (R9700 code object)
         t.relax_moe_arm = nu::relaxMoeDefaultName(s8060);
         t.k_relax_rank = true;  // v0252-f1flip: the one-pass check on both GPUs (device::Profile::relax_rank_check)
+        t.k_moe_skip = true;  // v0252-f5: both code objects have the moeskip entry points (WHIRL_MOESKIP changes bitsKey in fast)
+        t.k_head_q4k = true;  // v0252-headq: Q6_K head + requant_q6k_q4k (WHIRL_HEADQ changes bitsKey in fast, 8060S dense)
         return t;
     };
     std::vector<std::string> names;

@@ -49,6 +49,10 @@
 #include "model/qwen35/load_types.h"
 #include "model/qwen35/model_error.h"
 
+namespace whirl::ops {
+struct GdnDecodePlan;  // whirl/ops/gdn.h (v0252-e1s8 round 2: Context::gdnDecodeFns; only forward/gdn.cpp needs the body)
+}  // namespace whirl::ops
+
 namespace whirl::qwen35 {
 
 // ---------------------------------------------------------------------------
@@ -150,6 +154,13 @@ inline std::int32_t draftWindowArg(std::uint32_t w, std::uint32_t min_ctx) {
 // (src/model/qwen35/kv.h, arch025-M2), and from Scratch and TuneTable (src/model/qwen35/scratch.h / tune_table.h,
 // arch025-M3: scratch() / tuneTable(); protected so Model's members reach them, as before when they were Model's
 // private bases). The launch internals are protected for the same reason (tune.cpp / dflash.cpp are Model members).
+// v0252-e1grp (PLAN V1-93): the interval {lo, hi} of row 0's position of a device-position verify segment (VSeg::pos_n);
+// {-1, -1} when it gives none (host rows, pos_n 0, a bound below pos_n)
+inline std::array<std::int32_t, 2> e1Row0Interval(const VSeg& sg) {
+    if (!sg.dev || sg.pos_n == 0 || sg.pos + 1 < sg.pos_n) return {-1, -1};
+    return {static_cast<std::int32_t>(sg.pos + 1 - sg.pos_n), static_cast<std::int32_t>(sg.pos)};
+}
+
 class Context : public Weights, public KvPool, public SeqTable, protected Scratch, protected TuneTable {
 public:
     Context() = default;
@@ -167,6 +178,13 @@ public:
     std::uint64_t alloc_total = 0;  // bytes live through alloc() (sizing self-check in load; freeAlloc subtracts)
     Profile* prof = nullptr;
     hip::Stream stream = nullptr;  // the work stream (owned by stream_own; every kernel call reads this value)
+    // v0252-f1arg3 (PLAN V1-63 / V1-64; progress/v0252-f1arg2.HANDOFF.md section 6): the multi-block verify argmax twins.
+    // argmax_mb: 0 off, 1 on, 2 on + the workspace tripwire (setArgmaxMb, once per load: device::Profile::argmax_mb_dense /
+    // _moe in fast mode, WHIRL_ARGMAX_MB). am_ws: THIS Context's workspace (one per stream: only argmaxMbEnqueue launches with it, always on
+    // `stream`), allocated by allocCtl directly before the control words in the same allocation, zeroed once; every
+    // launch leaves it zeroed (the last block of each row resets its row)
+    int argmax_mb = 0;
+    DevPtr am_ws = 0;
     std::unique_ptr<hip::Graph> decode_graph;
     bool head_phase = false;
     std::uint32_t row_n = 0;
@@ -186,6 +204,9 @@ public:
     // (device::Profile::fdq_default), 0 = the old dequant + f16 GEMM, 1 / 2 = slot c2 / t2 (kernels::kGemmFqNames)
     int fdq = -1;
     std::uint32_t fdq_min = 1025;
+    // v0252-pp2k2 (F1 GEMM tail split): WHIRL_GEMM_TAIL of the load's snapshot (config::gemmTailEnv, set by Model::load);
+    // gemmFlags reads it. -1 = the device default (device::Profile::gemm_tail), 0 = off, 1 = on
+    int gemm_tail = -1;
     // precise decode: the kernels every weight type of this model needs; "" = all present
     std::string precMissing() const;
 
@@ -216,6 +237,13 @@ public:
     //   attn_dqf_on: q8 / q8h KV prefill attention: dequantize the sequence's keys into f16 rows in ffn_g / ffn_u, then the f16 attn_kg (bit-identical to attn_kg_q8; WHIRL_ATTN_DQF=0 off); dq_ptab: identity page table
     //   attn_seg: KG-3 (gfx1151): keys per range of the prefill attention key-range series (attn_prefill_wmma_s; 0 = one range when the keys fit the f16 scratch). WHIRL_ATTN_SEG (multiple of 256); f16 KV also walks its cache in ranges when set. Bit-identical either way.
     //   attn_kg_on: GQA-grouped prefill attention (f16 / q8 / q8h / q8v KV; WHIRL_ATTN_KG=0 off)
+    //   attn_sx: v0252-strixc2 balance-only gfx1151 prefill attention attn_sx<NP> (strix-llama.cpp fattn-rdna35, not bitwise; device::Profile::attn_sx_balance + item h16; WHIRL_ATTN_SX=0 off)
+    //   attn_i4qk: v0252-8sfp fast-only gfx1151 int4 Q.K^T prefill attention attn_prefill_wmma_i4 / _s_i4 on the KG-3 copy (iu4 WMMA, not bitwise; device::Profile::attn_i4qk_fast; WHIRL_ATTN_I4QK=0 off)
+    //   attn_i4pf: v0252-8sattn3 its second form attn_prefill_wmma_i4p / _s_i4p (int4 Q codes in LDS + K / V prefetch, same bits; device::Profile::attn_i4_qlds_pf, opt-in; WHIRL_ATTN_I4PF)
+    //   attn_sxn: v0252-attnsx attn_sxn<NP> in place of attn_sx<NP> (the key < kv_end select at the LDS store, not at the K / V load; same bits; balance only, with attn_sx; device::Profile::attn_sx_nosel, on in the gfx1151 row since round 5; WHIRL_ATTN_SXN=0 = attn_sx<NP>)
+    //   attn_pfx: v0252-attnlat attn_pfx_f16r in place of attn_prefill_wmma (all 13 K / V loads of a key step in one clause, same bits; f16 cache in place and the one-range KG-3 copy; K / V array below 4 GiB, else attn_prefill_wmma kept and said once; device::Profile::attn_pfx_f16r, opt-in; WHIRL_ATTN_PFX)
+    //   moep_dhs / moep_dna / moep_fq: v0252-8smoe2 gfx1151 MoE prefill, opt-in: C coalesced f16 down epilogue gemm_moepdhs (same bits), D the COMB 5 atomic down variant (kMoepDn index + 1, fast), E fused-dequant twins gemm_moepfq* (same bits); device::Profile moep_dhs / moep_dna / moep_fq, WHIRL_MOEP_DHS / _DNA / _FQ
+    //   moep_guw: v0252-8smoe gfx1151 MoE prefill: the routing-aware wide gate + up tile (kMoepGu index + 1) a forward with >= its tile of tokens per expert runs (ops::moepGuFor; every variant the same bits; device::Profile::moep_guw in balance / fast; WHIRL_MOEP_GUW=0 off)
     //   h16_dq: KG-1: f16 outputs from quantized weights whatever the tuned choice (a fused quantized gemm_cN choice runs as dequant + gemm_chN, bitwise the same as gemm_cN), so whether a GEMM writes f16 never depends on autotune timings (dense non-MXFP4 models, R9700)
     //   draft_window: WHIRL_DRAFT_WINDOW / _MIN: MTP draft attention over the first 256 + the last W positions once the context reaches draft_window_min (W = 0: off); the trunk and verify always see everything
     //   moe_rbf: MXFP4 x fp8 grouped GEMM: row-block-fast gemm8r_* when present (WHIRL_MOE_RBF=0 -> gemm8_moe*)
@@ -239,8 +267,19 @@ public:
     std::span<DevPtr> conv_state, ssm_state;
     std::array<std::vector<DevPtr>, gdn_max_snap> snap_conv, snap_ssm;
     std::uint32_t snap_sets = 0;
+    // v0252-e1s8 (E1 in snapshot mode, kernels/gdn_select.h): the SPARE recurrent-state set a select verify writes its final
+    // state into (per layer, 0 for attention layers; allocated by the first select verify, ensureSelectSpare)
+    std::vector<DevPtr> e1_conv, e1_ssm;
+    // v0252-e1s8 round 2 (C): the rows of the verify forward in flight when it is ONE sequence whose positions only the device
+    // knows (an E1 verify of one slot: consecutive positions from its NPOS word); 0 otherwise (verifyBatchEnqueue sets and
+    // clears it around its forward; attn.cpp gives it to ops::AttnDecodeProblem::rows_one_seq)
+    std::uint32_t row_seq1 = 0;
+    // v0252-e1grp (PLAN V1-93): with row_seq1, the interval of row 0's position (e1Row0Interval of the segment; -1 = none);
+    // attn.cpp gives it to ops::AttnDecodeProblem::pos0_lo / pos0_hi
+    std::int32_t row0_lo = -1, row0_hi = -1;
     DevPtr gate = 0;
     bool gdn_replay = false;
+    bool gdn_replay_optin = false;  // v0252-gdnrep: WHIRL_GDN_REPLAY set explicitly (gfx1151 replays only then; gdnReplayUsable)
     std::vector<std::uint32_t> gdn_ord;
     std::uint32_t ctl_off = 0;
     DevPtr kvbase_buf = 0;
@@ -269,6 +308,9 @@ public:
     bool draftSampleOk() const { return k.draft_sample_rows != nullptr && draft_qbuf != 0; }
     std::optional<Mat> draft_head;
     std::optional<DevPtr> draft_d2;
+    // v0252-headq: the model's Q6_K output head while `output` is its Q4_K copy (Model::applyHeadq), until the draft head is
+    // built from it (Model::buildDraftHeadEx frees it then, unless it is the token embedding)
+    std::optional<Mat> head_q6_src;
     // draft-head vocabulary subset (setDraftVocab): rows of draft_d2 and their token ids on the device
     std::uint32_t draft_rows = 0;
     std::optional<DevPtr> draft_map;
@@ -331,10 +373,44 @@ public:
     std::uint64_t pendLayerBytes() const;
     void selectSeq(std::uint32_t s);
     void commitSeq(std::uint32_t s);
+    // (v0252-e1s8: in snapshot mode with a settled select verify in flight - Seq::held - the state of the cycle the host read
+    // last is in the spare set: live and spare change places, so the dropped verify's outputs never become the state)
     void dropPending(std::uint32_t s) {
-        if (s < seqs.size()) seqs[s].npend = 0;
+        if (s >= seqs.size()) return;
+        Seq& sq = seqs[s];
+        sq.npend = 0;
+        if (sq.held && e1_conv.size() == sq.conv.size())
+            for (std::size_t i = 0; i < sq.conv.size(); ++i) {
+                if (sq.ssm[i] == 0) continue;
+                std::swap(sq.conv[i], e1_conv[i]);
+                std::swap(sq.ssm[i], e1_ssm[i]);
+            }
+        sq.held = false;
     }
     void ensureSnapshots(std::uint32_t n);
+    // v0252-e1s8 (E1 in snapshot mode; ServerModel::settleSelect): the host read the accept of the verify a select verify
+    // selected from (acc accepted drafts): rename the snapshot-set / live / spare tables of sequence s (gdn_sel_settle per
+    // layer). ModelError "NothingToSettle" when the sequence's last verify did not select. selectOk: this model can run select
+    // verifies (snapshot mode, fused decode, a code object with the select-mode kernels: Caps::gdn_select)
+    void settleSelect(std::uint32_t s, std::uint32_t acc);
+    bool selectOk() const;
+    void ensureSelectSpare();
+    // v0252-e1s8 round 2 (A): the select verify launches the code object's OWN select entries (kernels/gfx1151/
+    // gdn_select.hip), never the shipping ones. selectTwinsOk: Caps::gdn_select and the conv / step twins are loaded;
+    // isSelect: a snapshot-mode segment table with a select segment (pend != 0; replay tables carry pend and never select);
+    // gdnDecodeFns: the conv launch (gdn_conv_l2, or the plan's gdn_abconv_<T>) and gdn_step_norm of one DeltaNet layer of a
+    // fused decode / verify, or their twins when select (null: the object lacks the twin)
+    struct GdnDecodeFns {
+        hip::Function conv = nullptr, step = nullptr;
+    };
+    bool selectTwinsOk() const;
+    bool isSelect(const GdnSegs& segs) const;
+    // v0252-gdnrep: isReplayTwin = a replay segment table (pend != 0) on a code object whose shipping entries cannot replay
+    // (gfx1151): it launches the replay twins (rep = true below); replayCommitFns = the conv / step of commitSeq (the shipping
+    // entries on gfx1201, the twins on gfx1151)
+    bool isReplayTwin(const GdnSegs& segs) const;
+    GdnDecodeFns replayCommitFns() const;
+    GdnDecodeFns gdnDecodeFns(const ops::GdnDecodePlan& dp, GgmlType beta_ty, bool select, bool rep = false) const;
     void reset();
 
     // ---- single-sequence forward
@@ -366,6 +442,11 @@ public:
                     std::optional<std::uint32_t> slot);
     DevPtr ctlSlot(std::uint32_t word) const;
     DevPtr draftSlot(std::uint32_t r) const { return ctlSlot(ctl_drafts + r); }
+    // v0252-e1p1b (E1): control word `word` of sequence s (any sequence, not only the selected one)
+    DevPtr ctlWord(std::uint32_t s, std::uint32_t word) const { return out_tok + 4 * (static_cast<std::uint64_t>(s) * ctl_words + word); }
+    // v0252-e1p1b (E1): the replay count of sequence s into a DeltaNet segment (replay mode): by value, or for npend_dev
+    // (ServerModel::setPending with qwen35::npend_dev) npend = -1 with the sequence's ctl_npend word at snap[0]
+    void replayCount(GdnSeg& g, std::uint32_t s) const;
     void verify(std::span<const std::uint32_t> tokens, std::uint32_t pos0, std::span<std::uint32_t> out);
     void verifyEnqueueEx(std::uint32_t next, std::uint32_t n_draft, std::optional<std::span<const std::uint32_t>> host_drafts,
                          std::uint32_t pos0);
@@ -389,6 +470,22 @@ public:
     // launches argmax_rank_rows_to over n rows (argmax into out[dst.v[b]], drafts out[src.v[b]]) when rr is set and some
     // row has a draft; false = nothing launched (the caller launches its plain argmax)
     bool relaxRankEnqueue(const RelaxRank& rr, std::uint32_t n, DevPtr out, const RowIdx& dst, const RowIdx& src);
+    // v0252-f1arg3: the twins' switch. argmaxMbMode: the profile default, WHIRL_ARGMAX_MB overrides by the envFlag rule
+    // ("0" off, any other value on), "2" = on + tripwire. setArgmaxMb keeps the mode only when the code object has both
+    // twins (else 0); call it before allocCtl. argmaxMbOn: switched on and the workspace exists.
+    // v0252-b5 round 3 (PLAN V1-117): the profile default = the row's value for the model class (argmax_mb_moe /
+    // argmax_mb_dense), and only in fast mode (the measured gain: Ornith fast on the R9700); the override works in every
+    // mode and class (the twins are bitwise the one-block kernels)
+    static int argmaxMbMode(const device::Profile& prof, bool moe, bool fast, const std::optional<std::string>& env);
+    void setArgmaxMb(int mode);
+    bool argmaxMbOn() const { return argmax_mb != 0 && am_ws != 0; }
+    // the control words (`bytes`, zeroed): with the switch on, one allocation of am_ws_bytes + bytes whose first
+    // am_ws_bytes are this Context's workspace (am_ws); returns the address of the control words
+    DevPtr allocCtl(std::uint64_t bytes);
+    // argmax of n verify rows into out[dst.v[b]] (verifyBatchEnqueue): argmax_rows_to_mb when argmaxMbOn(), else argmax_rows_to
+    void argmaxToEnqueue(std::uint32_t n, DevPtr out, const RowIdx& dst);
+    // the tripwire: throws ModelError("ArgmaxWsDirty") when a word of a downloaded workspace is not zero
+    static void checkAmWs(std::span<const std::int32_t> words);
     void mtpBatchStepEx(std::span<const MSeg> segs, std::uint32_t r, bool draft);
     void readCtl(std::span<std::int32_t> dst);
     struct Cycle {
@@ -420,6 +517,13 @@ public:
     DevPtr allocZero(std::uint64_t bytes);
     void freeAlloc(DevPtr p);
 
+    // v0252-w4a4vram (PLAN V1-144, dispatch.cpp): the bytes the W4A4 copy form (WHIRL_W4A4=1, w4qMatOf) would add for these
+    // matrices (the ones ops::w4a4Takes accepts, numerics::w4a4CopyBytesOf each; 0 without the w4q kernels), and their
+    // conversion at load when the memory rule took the copy form. false = an allocation failed: every copy made here is freed
+    // again (the caller falls back to the LUT form)
+    std::uint64_t w4qCopyBytes(const std::vector<const Mat*>& mats) const;
+    bool w4qConvertAtLoad(const std::vector<const Mat*>& mats);
+
     // ---- matmul dispatch queries (public for tests/model: the dispatch tables, no GPU). The launch internals
     // (gemvLaunch, matmulGroup, matmul, gemmF16, gdnIn2, x16bOff, run) are private since arch025-M3.
     // The matmul problem / flags matmul() hands to ops::chooseMatmulPath and ops::chooseGemvTile (K-1; the
@@ -437,8 +541,47 @@ protected:
     // ---- launch internals (private since arch025-M3; were public "for tests", no caller outside the model)
     void gemvLaunch(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, std::uint32_t n, std::int32_t acc);
     void matmulGroup(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, std::uint32_t n);
+    // v0252-8sdec: the precise grouped gemvh of matmulGroup (false = not grouped, nothing launched)
+    bool matmulGroupGemvh(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, std::uint32_t n);
     void matmul(const Mat& w, DevPtr xin, DevPtr y, std::uint32_t n, bool accumulate);
-    void gemmF16(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
+    // w4s_w: v0252-w4a4k2, the W4A4 fake-quant weight half, 0 off / grid + 1 (ops::GemmFlags::w4s_w; only Context::matmul sets it)
+    void gemmF16(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc, std::uint8_t w4s_w = 0, std::uint8_t w4s_gain = 0);
+    // v0252-w4a4k2 round 3: the gain cache of the W4A4 fake-quant arm (dispatch.cpp w4sGainsOf); w4s_gain_cur = the gains of the
+    // matrix gemmF16 is launching (0 = none)
+    struct W4sGain {
+        DevPtr w = 0;
+        int grid = 0;
+        std::uint8_t mode = 0;
+        DevPtr gains = 0;
+    };
+    std::vector<W4sGain> w4s_gains;
+    DevPtr w4s_gain_cur = 0, w4s_terms = 0;
+    std::uint64_t w4s_terms_rows = 0;
+    DevPtr w4sGainsOf(const Mat& w, int grid, std::uint8_t mode);
+    // v0252-w4a4p (PLAN V1-144 round 1): the product W4A4 iu4 GEMM (dispatch.cpp w4qGemm): per matrix its int4 copy (wq: nrows x
+    // ncols / 2 bytes, ws: nrows x ncols / 32 f32 scales with the tensor gain folded in), converted at the first use and kept for
+    // the Context's life (~0.63 bytes per weight; WHIRL_W4A4=1 only); w4q_x = the packed activations of one call
+    struct W4qMat {
+        DevPtr w = 0, wq = 0, ws = 0;
+    };
+    std::vector<W4qMat> w4q_mats;
+    DevPtr w4q_x = 0;
+    std::uint64_t w4q_x_bytes = 0, w4q_bytes = 0;
+    W4qMat w4qMatOf(const Mat& w);
+    void w4qGemm(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
+    // round 2 (WHIRL_W4A4=2 / 3, dispatch.cpp w4qGemmLut): the LUT form - no weight copy (the kernel reads the MXFP4 matrix and
+    // the reference arm's gains); w4q_x holds the input packed in the MXFP4 order. w4q_grp: inside matmulGroup (the matrices of
+    // one input); with reuse (=3) a call there skips the packing when w4q_xm_src / w4q_xm_count name the input already packed.
+    // w4q_lut_n: matrices that took the LUT form (one stderr line each at the first use)
+    DevPtr w4q_xm_src = 0;
+    std::uint64_t w4q_xm_count = 0;
+    bool w4q_grp = false;
+    std::uint32_t w4q_lut_n = 0;
+    // wide: w4q_gemm_m2 (round 2b); occ8: w4q_gemm_m8 (round 3, v0252-w4a4r3: the 192-VGPR kernel; ignored when wide);
+    // rpipe: w4q_gemm_mp (v0252-w4a4lut: the level remap in the compute phase; ignored when wide or occ8)
+    void w4qGemmLut(const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc, bool reuse, bool wide, bool occ8 = false,
+                    bool rpipe = false);
+    void gemmPlanLaunch(const ops::GemmPlan& p, const Mat& w, DevPtr x16in, DevPtr y, std::uint32_t n, std::int32_t acc);
     bool gdnIn2(const GdnW& g, std::uint32_t n) const;
     // x16b: f16 sub-buffer of x16 past the fp8 rows (tiled fp8 pads to 16 rows), 256-aligned
     std::uint64_t x16bOff() const { return ((static_cast<std::uint64_t>((max_batch + 15) / 16 * 16) * cfg.n_embd) + 255) & ~std::uint64_t(255); }
@@ -474,6 +617,10 @@ protected:
     void setTokens(DevPtr ids_dev, std::span<const std::uint32_t> tokens, std::uint32_t pos0);
     void draftHeadMatmul(const Mat& head, std::uint32_t n);
     void argmaxRowsEnqueue(std::uint32_t n);
+    // v0252-f1arg3: THE launcher of both twins (no stream / workspace argument: this Context's own), grid
+    // (AM_TILES(n_vocab), rows) x AM_THREADS; src == nullptr: argmax_rows_to_mb, else argmax_rank_rows_to_mb with
+    // src / stats / stride. false = switched off (nothing launched; the caller launches its one-block kernel)
+    bool argmaxMbEnqueue(std::uint32_t rows, DevPtr out, const RowIdx& dst, const RowIdx* src, DevPtr stats, std::uint32_t stride);
     GdnSegs gdnSegsSingle(std::size_t i, bool conv, std::uint32_t n) const;
     GdnSegs gdnSegsBatch(const BatchPlan& bp, std::size_t i, bool conv) const;
     std::uint64_t pendSsmOff() const;

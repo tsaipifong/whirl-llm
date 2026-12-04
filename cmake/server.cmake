@@ -122,6 +122,8 @@ add_executable(whirl-server-tests
   ${CMAKE_SOURCE_DIR}/tests/server/http_client.cpp)
 target_include_directories(whirl-server-tests PRIVATE ${CMAKE_SOURCE_DIR}/tests/server)
 target_link_libraries(whirl-server-tests PRIVATE whirl_server_core whirl_device_null)
+# v0252-e1p1: spec_acc_r1_env reads the env table / docs / server_main sources (as whirl-cache-tests does)
+target_compile_definitions(whirl-server-tests PRIVATE WHIRL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 if(MSVC)
   # arch025 (2026-10-29): server_tests.cpp passed the COFF section limit in the ASan build (cpu_asan: C1128 "compile with
   # /bigobj"). llama.cpp sets /bigobj on every MSVC C/C++ TU (CMakeLists.txt:88-89); here only this test target, so the
@@ -145,11 +147,25 @@ add_executable(whirl-bench-out-tests ${CMAKE_SOURCE_DIR}/tests/bench/bench_out_t
 # calibration, rotation, anchor / cooldown, ABBA, burst rule, sha256 and JSONL rows are unit-tested on the CPU.
 add_executable(whirl-kt-bench-tests
   ${CMAKE_SOURCE_DIR}/tests/kernels/unit/kt_bench_tests.cpp
-  ${CMAKE_SOURCE_DIR}/tests/kernels/kt_bench.cpp)
+  ${CMAKE_SOURCE_DIR}/tests/kernels/kt_bench.cpp
+  ${CMAKE_SOURCE_DIR}/tests/kernels/kt_dq4s.cpp
+  ${CMAKE_SOURCE_DIR}/tests/kernels/kt_ws4s.cpp)
+# v0252-8sq5: the dq4s bench table pairs every split count against ops::dq4Splits (the production rule; whirl_ops has no HIP)
+target_link_libraries(whirl-kt-bench-tests PRIVATE whirl_ops)
+# v0252-8sws: the ws4s table's B kernels must be bench entries of kernels/gfx1151/attn_ws4.hip (the test reads that source)
+target_compile_definitions(whirl-kt-bench-tests PRIVATE WHIRL_KT_SRC_DIR="${CMAKE_SOURCE_DIR}")
 
 # feat026-ggemv: the float-order contract of the gfx1151 gemvk kernels (wave / group walk, header extraction, token
 # slots) emulated on the CPU against gemv1s / gemvw (bitwise) and a double dot; no HIP.
 add_executable(whirl-gemvk-order-tests ${CMAKE_SOURCE_DIR}/tests/kernels/unit/gemvk_order_tests.cpp)
+
+# v0252-8sfp (PLAN V1-144): the int4 Q.K^T codes, fragment layout and error model of the fast gfx1151 prefill attention
+# (kernels/shared/attn_i4qk.h, attn_prefill_wmma_i4) emulated on the CPU; no HIP.
+add_executable(whirl-i4qk-ref-tests ${CMAKE_SOURCE_DIR}/tests/kernels/unit/i4qk_ref_tests.cpp)
+
+# v0252-headq (PLAN V1-143): the Q6_K -> Q4_K requantizer of the fast output-head copy (requant_q6k_q4k) emulated on the
+# CPU (tests/kernels/requant_q4k_ref.h): f16 rounding, Q4_K block layout, the stated error bound; no HIP.
+add_executable(whirl-headq-ref-tests ${CMAKE_SOURCE_DIR}/tests/kernels/unit/headq_ref_tests.cpp)
 
 # measure-tools P4: whirl-stage-bench's HIP-free part (options, stage table, KV tile plan, per-stage golden, validation
 # judge, JSONL rows, the restore / preload / hash driver) on the CPU. `--emit FILE` writes sample rows for db_record.py.

@@ -166,6 +166,53 @@ void testMtpDefaults() {
     ISO_CHECK(a.ngram_min >= 1);
 }
 
+// v0252-e1def (PLAN V1-93): the WHIRL_E1 value of a server that does not set it, per code object and model class
+// (device::Profile::e1_dense / e1_moe): the one-cycle lookahead (2) for MoE models on the R9700, 0 everywhere else
+void testE1Default() {
+    ISO_CHECK(e1Default(true, hip::Arch::gfx1201) == 2u);
+    ISO_CHECK(e1Default(false, hip::Arch::gfx1201) == 0u);
+    ISO_CHECK(e1Default(true, hip::Arch::gfx1151) == 2u);  // v0252-e1s8 round 3 (screens e1s8-orn / -r2 / -prec)
+    ISO_CHECK(e1Default(false, hip::Arch::gfx1151) == 2u);  // v0252-swe1 round 2: screen swe1-bal 20261127-0323 KEEP (Swift balance)
+    ISO_CHECK(e1Default(true) == e1Default(true, device::k_default_arch) && e1Default(false) == 0u);
+    // v0252-e1fast: fast mode's own default - 0 on both cards until screen e1fast-orn (the gfx1201 object has no
+    // spec_accept_relax_rows), dense always 0; each value is its profile row's
+    for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151}) {
+        ISO_CHECK(e1DefaultFast(true, a) == device::profile(a).e1_moe_fast && e1DefaultFast(false, a) == 0u);
+        ISO_CHECK(e1CtxMaxFast(a) == device::profile(a).e1_ctx_max_fast);
+    }
+    // screen e1fast-orn 20261125-1545 (KEEP): the 8060S MoE fast default is the lookahead below 131072 + 256 + 1; the R9700 0 / 0
+    ISO_CHECK(e1DefaultFast(true, hip::Arch::gfx1201) == 0u && e1DefaultFast(true, hip::Arch::gfx1151) == 2u);
+    ISO_CHECK(e1CtxMaxFast(hip::Arch::gfx1201) == 0u && e1CtxMaxFast(hip::Arch::gfx1151) == 131329u);
+    ISO_CHECK(e1DefaultFast(false, hip::Arch::gfx1151) == 0u);  // dense (Swift) fast stays 0
+    // v0252-swe1 (PLAN V1-93 / V1-136): the dense default's own fields (device::Profile::e1_dense_fast, e1_ctx_max_dense), 0 in
+    // both rows until a dense screen (Swift, clamp instead of drain) keeps; each value is its row's
+    for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151}) {
+        ISO_CHECK(e1DefaultFast(false, a) == device::profile(a).e1_dense_fast);
+        ISO_CHECK(e1CtxMaxDense(a) == device::profile(a).e1_ctx_max_dense);
+        ISO_CHECK(device::profile(a).e1_dense_fast == 0u);  // fast: swe1-fast 20261127-0354 OPEN, nothing flipped
+    }
+    // swe1-bal KEEP (cycd2048 +0.94 % +-0.59, cycd32768 +1.00 % +-0.78): the 8060S dense limit 32768 + 256 + 1; the R9700 none
+    ISO_CHECK(e1CtxMaxDense(hip::Arch::gfx1151) == 33025u && e1CtxMaxDense(hip::Arch::gfx1201) == 0u);
+    ISO_CHECK(e1CtxMaxDense() == e1CtxMaxDense(device::k_default_arch));
+    for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151})
+        ISO_CHECK(e1Default(true, a) == device::profile(a).e1_moe && e1Default(false, a) == device::profile(a).e1_dense);
+    // v0252-e1len (PLAN V1-93): the length boundary of that default - the smallest MEASURED length at which keeping it
+    // is proven harmful (65536: turning it off there gave +18.13 % +-5.48, a GAIN beyond the error), not the OPEN cell
+    // below it (32768: +1.56 % +-2.82) and not below 8192, where the default is proven better (-3.77 % +-3.59 to turn
+    // it off). The measurements are cited at the constant (src/spec/policy.h); whirl-server-tests pins that citation.
+    ISO_CHECK(e1_default_ctx_max == 65536u);
+    ISO_CHECK(e1_default_ctx_max > 32768u);  // never widened to the OPEN cell
+    // v0252-e1s8 round 2 (B): the boundary per code object comes from the device profile; the R9700 row keeps that constant,
+    // the 8060S row its own measured value (screen e1s8-orn 20261125-0619: cycles/s +4.04 % at 2048, +2.32 % at 8192, -4.06 %
+    // at 32768 -> 8192, the largest length with a measured gain)
+    ISO_CHECK(e1CtxMax(hip::Arch::gfx1201) == e1_default_ctx_max);
+    // v0252-e1grp: with the E1 verify's attention grouped (screens e1grp-orn 20261125-1048, e1grp-orn-long 20261125-1106,
+    // e1grp-orn-xl 20261125-1138) the 8060S gains up to 131072 -> 131329 (131072 + 256 generated + 1: the measured cell inside)
+    ISO_CHECK(e1CtxMax(hip::Arch::gfx1151) == 131329u);
+    for (const hip::Arch a : {hip::Arch::gfx1201, hip::Arch::gfx1151}) ISO_CHECK(e1CtxMax(a) == device::profile(a).e1_ctx_max);
+    ISO_CHECK(e1CtxMax() == e1CtxMax(device::k_default_arch));
+}
+
 void testNgram() {
     Ngram ng;
     ng.reset();
@@ -429,6 +476,109 @@ void testDflashRules() {
     std::printf("dflash rules: %zu cases == 729c080 makeEngine\n", n);
 }
 
+// v0252-gdnrep round 2 (PLAN V1-136): the DeltaNet replay default of a server that does not set WHIRL_GDN_REPLAY
+// (qwen35::gdnReplayDefault): on only where the profile row says so, for a DENSE model, never with WHIRL_E1 set (the user's
+// lookahead order keeps snapshot mode). FAST (device::Profile::gdn_replay_dense_fast) only where no fast E1 default runs.
+// v0252-gdnrepbd: BALANCE (device::Profile::gdn_replay_dense_balance, the 8060S) - replay WINS over the dense E1 default
+// there (E1 still runs, on replay rows; only its select mode is lost: screen gdnrep-sb arm B). PRECISE never (snapshot sets
+// + E1 select exactly as before). MoE (Ornith) never. This is a default-table check, not a mode judgement.
+void testGdnReplayDefault() {
+    const hip::Arch r97 = hip::Arch::gfx1201, s8 = hip::Arch::gfx1151;
+    const GdnMode P = GdnMode::precise, B = GdnMode::balance, F = GdnMode::fast;
+    // the full table moe x mode x e1_set x arch -> replay by default
+    struct Row {
+        bool moe;
+        GdnMode mode;
+        bool e1_set;
+        hip::Arch arch;
+        bool want;
+    };
+    const Row rows[] = {
+        // 8060S, dense (Swift)
+        {false, P, false, s8, false},  // precise: snapshot sets + E1 select (unchanged)
+        {false, B, false, s8, true},   // balance: replay (v0252-gdnrepbd, NEW)
+        {false, F, false, s8, true},   // fast: replay (round 2, unchanged)
+        {false, P, true, s8, false},   // WHIRL_E1 set: snapshot mode in every mode
+        {false, B, true, s8, false},
+        {false, F, true, s8, false},
+        // 8060S, MoE (Ornith): snapshot mode + E1 select in every mode (unchanged)
+        {true, P, false, s8, false},
+        {true, B, false, s8, false},
+        {true, F, false, s8, false},
+        {true, P, true, s8, false},
+        {true, B, true, s8, false},
+        {true, F, true, s8, false},
+        // R9700: never this rule (its shipping entries replay in every mode through Caps::gdn_replay)
+        {false, P, false, r97, false},
+        {false, B, false, r97, false},
+        {false, F, false, r97, false},
+        {false, P, true, r97, false},
+        {false, B, true, r97, false},
+        {false, F, true, r97, false},
+        {true, P, false, r97, false},
+        {true, B, false, r97, false},
+        {true, F, false, r97, false},
+        {true, P, true, r97, false},
+        {true, B, true, r97, false},
+        {true, F, true, r97, false},
+    };
+    for (const Row& r : rows) ISO_CHECK(gdnReplayDefault(r.moe, r.mode, r.e1_set, r.arch) == r.want);
+    // structural: each mode's rule reads its own profile field, dense only, no WHIRL_E1; fast also needs no fast E1 default
+    for (const hip::Arch a : {r97, s8})
+        for (const bool moe : {false, true})
+            for (const bool e1s : {false, true}) {
+                const device::Profile& pr = device::profile(a);
+                ISO_CHECK(!gdnReplayDefault(moe, P, e1s, a));
+                ISO_CHECK(gdnReplayDefault(moe, B, e1s, a) == (pr.gdn_replay_dense_balance && !moe && !e1s));
+                ISO_CHECK(gdnReplayDefault(moe, F, e1s, a) == (pr.gdn_replay_dense_fast && !moe && !e1s && e1DefaultFast(moe, a) == 0u));
+            }
+    // the balance default replaces E1 SELECT, not E1: the dense balance E1 default on the 8060S is still on (it runs on replay rows)
+    ISO_CHECK(e1Default(false, s8) != 0u && gdnReplayDefault(false, B, false, s8));
+    ISO_CHECK(gdnReplayDefault(false, B, false) == gdnReplayDefault(false, B, false, device::k_default_arch));
+    ISO_CHECK(gdnReplayDefault(false, F, false) == gdnReplayDefault(false, F, false, device::k_default_arch));
+}
+
+// v0252-gdnrepbd: the one load line that says which DeltaNet verify runs (replay or snapshot sets) and what the E1 lookahead
+// does with it, and why (qwen35::gdnVerifyLine). Only a code object that can run either (choice) prints it.
+void testGdnVerifyLine() {
+    const auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
+    GdnVerifyIn in;
+    ISO_CHECK(gdnVerifyLine(in).empty());  // no choice (gfx1201 shipping replay entries / no twins): no line
+    in.choice = true;
+    // the balance default: replay, the default E1 (2) on replay rows, select mode off
+    in.wanted = true;
+    in.replay = true;
+    in.e1 = 2;
+    std::string l = gdnVerifyLine(in);
+    ISO_CHECK(has(l, "DeltaNet verify mode: replay of kept rows") && has(l, "default") && has(l, "WHIRL_GDN_REPLAY=0"));
+    ISO_CHECK(has(l, "E1 lookahead 2 on replay rows") && has(l, "select mode off"));
+    // explicit WHIRL_GDN_REPLAY=1
+    in.env_set = true;
+    l = gdnVerifyLine(in);
+    ISO_CHECK(has(l, "replay of kept rows") && has(l, "WHIRL_GDN_REPLAY set"));
+    // WHIRL_GDN_REPLAY=0: snapshot sets + E1 select
+    in.wanted = false;
+    in.replay = false;
+    l = gdnVerifyLine(in);
+    ISO_CHECK(has(l, "DeltaNet verify mode: snapshot sets") && has(l, "WHIRL_GDN_REPLAY=0") && has(l, "E1 lookahead 2 in select mode"));
+    // WHIRL_E1 set (replay not set): snapshot mode, the user's order
+    in.env_set = false;
+    in.e1_set = true;
+    l = gdnVerifyLine(in);
+    ISO_CHECK(has(l, "snapshot sets") && has(l, "WHIRL_E1 set"));
+    // the default of this model / mode / card (precise, MoE): snapshot sets; E1 off when it is 0
+    in.e1_set = false;
+    in.e1 = 0;
+    l = gdnVerifyLine(in);
+    ISO_CHECK(has(l, "snapshot sets") && has(l, "the default of this model, mode and card") && has(l, "E1 lookahead off"));
+    // replay asked for but the replay kernels did not load: snapshot sets, and the line says why
+    in.wanted = true;
+    l = gdnVerifyLine(in);
+    ISO_CHECK(has(l, "snapshot sets") && has(l, "replay kernels"));
+    // the arm-B / arm-A strings of the screens stay distinct from this line's (expect_log greps)
+    ISO_CHECK(!has(l, "DeltaNet snapshot sets") && !has(l, "DeltaNet verify: replay"));
+}
+
 }  // namespace
 
 // ---- leg 10: verbatim c1ca7ce src/server/server_main.cpp:1440 (reportPool: the n-gram drafts the startup line prints)
@@ -467,7 +617,7 @@ int main(int argc, char** argv) {
     return iso::run("spec.policy",
                     {{"draft_vocab", testDraftVocab}, {"exe_directory", testExeDirectory}, {"exe_directory_files", testExeDirectoryFiles},
                      {"exe_directory_plain_long", testExeDirectoryPlainLong},
-                     {"mtp_defaults", testMtpDefaults}, {"ngram", testNgram},
+                     {"mtp_defaults", testMtpDefaults}, {"e1_default", testE1Default}, {"gdn_replay_default", testGdnReplayDefault}, {"gdn_verify_line", testGdnVerifyLine}, {"ngram", testNgram},
                      {"batch_drafts", testBatchDrafts}, {"draft_vocab_gate", testDraftVocabGate}, {"draft_vocab_moe_row", testDraftVocabMoeRow}, {"draft_vocab_subset", testDraftVocabSubset}, {"mtp_auto_mode", testMtpAutoMode},
                      {"dflash_rules", testDflashRules}, {"ngram_shown", testNgramShown}, {"mtp_drafts_given", testMtpDraftsGiven}},
                     argc, argv);

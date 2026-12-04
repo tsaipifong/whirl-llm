@@ -27,6 +27,7 @@ const whirl::test::Suite& unitSuite_server_kv_fit();  // arch025-iso4: split off
 const whirl::test::Suite& unitSuite_contract();
 const whirl::test::Suite& unitSuite_kernels_gemm();
 const whirl::test::Suite& unitSuite_kernels_moe();  // v0251-a7port (feat026-moep schedule replay)
+const whirl::test::Suite& unitSuite_kernels_sample();  // v0252-f1arg (multi-block verify argmax keys / rank model)
 const whirl::test::Suite& unitSuite_model_core();
 const whirl::test::Suite& unitSuite_hip_runtime();
 const whirl::test::Suite& unitSuite_platform_paths();
@@ -57,6 +58,7 @@ const OrderRow kOrder[] = {
     {"release", "testSharedHelpersN6"},
     {"accept_policy", "testRelaxAccept"},
     {"accept_policy", "testRelaxRank"},  // v0252-f1
+    {"accept_policy", "testSpecAccept"},  // v0252-e1p1 (feat026-acc port: kernels/spec_accept.h vs the host accept path)
     {"json", "testJson"},
     {"tokenizer", "testUnicode"},
     {"gguf", "testGguf"},
@@ -76,6 +78,13 @@ const OrderRow kOrder[] = {
     {"kernels.gemm", "testGemvhDirectMap"},  // v0252-c2port (feat026-gemvh: right after testKernelFetchBounds)
     {"kernels.gemm", "testGemvhTuneDefault"},  // v0252-c2acc (gfx1201 precise gemvh default = m1_q1)
     {"kernels.moe", "testMoepSchedule"},  // v0251-a7port
+    {"kernels.moe", "testMoeSkipRef"},  // v0252-f5 (moeskip host reference)
+    {"kernels.moe", "testMoepDhsMap"},  // v0252-8smoe2 (C: coalesced f16 epilogue maps)
+    {"kernels.moe", "testMoepFqMap"},   // v0252-8smoe2 (E: fused-dequant fetch map)
+    {"kernels.moe", "testMoepFixSum"},  // v0252-8sdet (COMB 6: order-independent fixed-point combine)
+    {"kernels.moe", "testMoepFixReuse"},  // v0252-8sdet round 4 (the region left zero: reuse without a clear)
+    {"kernels.sample", "testArgmaxKeys"},       // v0252-f1arg (feat026-argmax's key check)
+    {"kernels.sample", "testArgmaxRankModel"},  // v0252-f1arg
     {"model.core", "testValueScope"},
     {"hip.runtime", "testLaunchDigest"},
     {"hip.runtime", "testLaunchDigestLayout"},
@@ -144,6 +153,7 @@ int main(int argc, char** argv) {
         &unitSuite_contract(),
         &unitSuite_kernels_gemm(),
         &unitSuite_kernels_moe(),
+        &unitSuite_kernels_sample(),
         &unitSuite_model_core(),
         &unitSuite_hip_runtime(),
         &unitSuite_platform_paths(),

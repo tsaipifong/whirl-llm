@@ -18,8 +18,29 @@
 //         B bitwise == A on the full output first, then ABBA pairs; rows --fdq-n, slots --fdq-v (v0251-a3port)
 //   ws4r  in-object A/B: attn_wsplit1 / attn_wsplit2 (_q8) vs attn_ws4r1 / 2 [b] (_q8) (gfx1201 decode / verify
 //         attention, Swift 24 / 4 heads, L 2k..128k, 1 / 2 / 4 rows; v0252-ws4r97)
-//   ggemv gemvq_nt<N>r2_mxfp4 vs gemvk_nt<N>v1..9_mxfp4 (gfx1151 verify GEMV, N = every gemvk width 2..8 of
+//   silu  in-object A/B (v0252-silu, gfx1201): silu_mul_x8h vs silu_mul_x8w / silu_mul_x8w4 on the real Ornith f16 g / u of
+//         kt::siluRealGu (rt_code2k / 8k / 32k last full forward, layer 20), B bitwise == A first, then ABBA pairs
+//   lsplit in-object A/B of the decode / verify attention split count: attn_ws4r* + attn_combine over today's 64 splits vs the
+//         machine-fill grid (v0252-l2split; Swift q8 / f16, Ornith f16; L x rows x blocks; tolerance check, not bitwise)
+//   ggemv gemvq_nt<N>r2_mxfp4 vs gemvk_nt<N>v1..10_mxfp4 (gfx1151 verify GEMV, N = every gemvk width 2..8 of
 //         kt::ggemvBenchNts(), --bench-nt a subset; feat026-ggemv, v0251-a6bench)
+//   argmax in-object A/B (gfx1201): argmax_rows_to / argmax_rank_rows_to vs the multi-block twins *_mb, 248320 logits x
+//         1 / 2 / 3 / 4 / 8 verify rows, hot and cold input; B bitwise == A first and after the timing (v0252-f1arg)
+//   moepc in-object A/B (gfx1151, v0252-8sdet): COMB 6 (moe_fix_zero + gemm_moep[fq]di_<v>) vs COMB 5 (moe_combine4 K 0 +
+//         gemm_moepda_<v>) and vs COMB 1 (gemm_moepdn_<v> + moe_combine4), Ornith layer 0 down experts, n 2048 / 4096;
+//         B within the fixed-point bound of A and B run 2 bitwise == run 1 first, then ABBA pairs
+//   dq4s  in-object A/B of the q4-KV decode / verify attention split count (v0252-8sq5, gfx1151 fast): attn_dq4o +
+//         attn_combine at split S vs at S_ship = ops::dq4Splits (today's grid); Ornith 16 / 2, Swift 24 / 4, keys 8k..128k,
+//         rows 1 / 2 / 3 / MTP draft row; tolerance check, then ABBA pairs and a geometric mean with a 95 % interval
+//   ws4s  in-object A/B of the gfx1151 balance / precise decode / verify attention split count (v0252-8sws): attn_ws4 /
+//         attn_ws4g<CG>[_q8] + attn_combine at 64 (today, ws4::kNs) vs the bench-only entries <name>_ns<S> (S 8 16 32 128);
+//         q8h and f16 KV, Ornith / Swift, keys 8k..128k, rows 1 / 2 / 3 / MTP draft row; tolerance check, ABBA, geometric mean
+//   w4a4p W4A4 SPEED PROBE (v0252-w4a4, gfx1151, bench-only entries w4a4p_*): register-rate A/B (f16 vs iu8 / iu4 +- fold),
+//         gemmfq_t2_mxfp4 vs the iu4 GEMMs per Swift dense shape (B checked vs its own CPU reference), the int4 activation
+//         producer, and the projected prefill gain (benchW4a4p, kt_w4a4p.h)
+//   headq in-object A/B of the decode / verify output head (v0252-headq, fast WHIRL_HEADQ): the Q6_K head vs its Q4_K copy
+//         (requant_q6k_q4k) at 4 / 5 / 6 rows, each through the entry ops::chooseGemvTile gives it; each side vs its own CPU
+//         reference, then ABBA pairs and a geometric mean with a 95 % interval
 // Weights: --mx (Swift-1.5 27B MXFP4-A) for gemv / gemvh / gemm / anchor, --moemx (Ornith-1.5-35B-A3B MXFP4) for moe;
 // without a model the cells use synthetic MXFP4 blocks of the same shapes (cell names start with "synthetic.").
 
@@ -29,12 +50,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <numeric>
 
+#include "../../kernels/moep_map.h"  // v0252-8sdet: moep::fxLimit / kFxShift (family moepc)
+#include "argmax_key.h"  // AM_WS_BYTES (family argmax, v0252-f1arg)
 #include "cpu_ref.h"
 #include "kt_bench.h"
+#include "kt_dq4s.h"  // v0252-8sq5: family dq4s cell table, geometric-mean judge line
+#include "kt_ws4s.h"  // v0252-8sws: family ws4s cell table (attn_ws4 / attn_ws4g split count)
+#include "kt_w4a4p.h"  // v0252-w4a4: family w4a4p (W4A4 speed probe: int4 packing, references, shapes, projection)
 #include "kt_ggemv_widths.h"
+#include "whirl/device_profile.h"  // v0252-headq: the card's gemv_r row (family headq)
+#include "whirl/ops/matmul.h"      // v0252-headq: ops::chooseGemvTile picks both heads' entries
+
+#include <chrono>
+#include <map>
+#include <random>
 
 namespace kt {
 
@@ -52,6 +85,9 @@ constexpr int nk = 16, nv = 48, dk = 128, dv = 128, ch = 2 * nk * dk + nv * dv, 
 const float scale = 1.0f / std::sqrt(128.0f);
 constexpr float eps = 1e-6f;
 }  // namespace gd
+namespace amb {  // verify argmax (family argmax): vocabulary of both product models, stats stride, control words
+constexpr int n = 248320, stride = 32, words = 128;
+}  // namespace amb
 
 // ---------------------------------------------------------------- shared environment
 struct Env {
@@ -160,6 +196,15 @@ struct Cell {
     std::string kernel_b;
     std::function<void(std::uint64_t)> call_b;
     std::function<std::pair<std::size_t, std::size_t>()> bitwise_b;
+    // v0252-l2split: what bitwise_b's "mismatch" means, for the report lines (family lsplit: a tolerance, not bits)
+    std::string b_rule = "bitwise ==";
+    // v0252-8sq5 (family dq4s): also the judge line "B/A geometric mean g, 95% interval [lo, hi] ..." of the paired ratios
+    // (kt_dq4s.h geoCi) and its JSONL keys ratio_gmean / ratio_ci95_lo / ratio_ci95_hi on the ab_ratio row
+    bool geo = false;
+    std::vector<std::pair<std::string, std::string>> ab_extra;  // more JSONL keys on the ab_ratio row (value: JSON text)
+    AbStats* ab_out = nullptr;  // v0252-w4a4 (family w4a4p): the in-object A/B's stats, for the family's projection line
+    CellStats* cs_out = nullptr;  // v0252-w4a4: a single cell's stats (runCell without B)
+    std::function<void()> pre_time;  // v0252-w4a4: called right before the timing starts (the sustained-state heater)
 };
 
 // family fdq: A = k.fa through k.call, B = k.call_b of the same object; rows A / B (variant=A / B) and the paired ratio
@@ -173,17 +218,19 @@ void runCellInObject(Env& e, Cell& k) {
     rb.n = nb;
     rb.mismatches = mb;
     rb.pass = nb > 0 && mb == 0;
-    rb.name = "bench " + k.kernel_b + " " + k.ci.cell + ": bitwise == " + k.kernel + " (full output)";
+    rb.name = "bench " + k.kernel_b + " " + k.ci.cell + ": " + k.b_rule + " " + k.kernel + " (full output)";
     c.rep.add(rb);
     if (!rb.pass) {
-        std::printf("   %s %s: B is not bitwise == A (%zu of %zu values differ), no timing row\n", k.kernel_b.c_str(), k.ci.cell.c_str(), mb, nb);
+        std::printf("   %s %s: B is not %s A (%zu of %zu values differ), no timing row\n", k.kernel_b.c_str(), k.ci.cell.c_str(), k.b_rule.c_str(), mb, nb);
         return;
     }
     e.bench.beforeCell();
+    if (k.pre_time) k.pre_time();
     k.ci.started = wb::iso_now();
     const BlockFn ba = hipBlock(c, [&k, f = k.fa](std::uint64_t r) { k.call(f, r); });
     const BlockFn bb = hipBlock(c, [&k](std::uint64_t r) { k.call_b(r); });
     const AbStats ab = e.bench.runAB(ba, bb);
+    if (k.ab_out) *k.ab_out = ab;
     if (e.bench.anchorSwitchedOff()) std::printf("   anchor: %s\n", e.bench.anchorError().c_str());
     CellInfo ca = k.ci, cb = k.ci;
     ca.variant = "A";
@@ -191,8 +238,13 @@ void runCellInObject(Env& e, Cell& k) {
     cb.variant = "B";
     printCell(ca, ab.a, "A ");
     printCell(cb, ab.b, "B ");
-    std::printf("         B/A %.4f (p10 %.4f p90 %.4f, %d pairs ABBA in one object, order AB %.4f BA %.4f, %s) B bitwise == A\n", ab.ratio.st.median,
-                ab.ratio.st.p10, ab.ratio.st.p90, ab.pairs, ab.order_ab, ab.order_ba, ab.ratio.stop_reason.c_str());
+    std::printf("         B/A %.4f (p10 %.4f p90 %.4f, %d pairs ABBA in one object, order AB %.4f BA %.4f, %s) B %s A\n", ab.ratio.st.median,
+                ab.ratio.st.p10, ab.ratio.st.p90, ab.pairs, ab.order_ab, ab.order_ba, ab.ratio.stop_reason.c_str(), k.b_rule.c_str());
+    dq4s::GeoCi gci;
+    if (k.geo) {
+        gci = dq4s::geoCi(ab.ratio.samples);
+        std::printf("         %s %s\n", k.ci.cell.c_str(), dq4s::geoLine(gci).c_str());
+    }
     if (!ab.ratio.ok()) {
         Result r;
         r.name = "bench in-object A/B timing " + k.kernel_b + " " + k.ci.cell + ": " + ab.ratio.error;
@@ -221,6 +273,18 @@ void runCellInObject(Env& e, Cell& k) {
     rr.extra.push_back({"b_bitwise", "true"});
     rr.extra.push_back({"a_kernel", wb::json_string(k.kernel)});
     rr.extra.push_back({"in_object", "true"});
+    if (k.geo) {
+        char g[64];
+        auto num = [&g](double v) {
+            std::snprintf(g, sizeof(g), "%.6g", v);
+            return std::string(g);
+        };
+        rr.extra.push_back({"ratio_gmean", num(gci.g)});
+        rr.extra.push_back({"ratio_ci95_lo", num(gci.lo)});
+        rr.extra.push_back({"ratio_ci95_hi", num(gci.hi)});
+        rr.extra.push_back({"ratio_n", std::to_string(gci.n)});
+    }
+    for (const auto& x : k.ab_extra) rr.extra.push_back(x);
     e.write(rr);
 }
 
@@ -262,10 +326,12 @@ void runCell(Env& e, Cell& k) {
         std::printf("   --ab %s: not in the candidate code object, A timed alone\n", k.kernel.c_str());
     }
     e.bench.beforeCell();
+    if (k.pre_time) k.pre_time();
     k.ci.started = wb::iso_now();
     const BlockFn ba = hipBlock(c, [&k, f = k.fa](std::uint64_t r) { k.call(f, r); });
     if (!fb) {
         const CellStats cs = e.bench.run(ba);
+        if (k.cs_out) *k.cs_out = cs;
         printCell(k.ci, cs);
         if (e.bench.anchorSwitchedOff() && !e.anchor_off_noted) {
             std::printf("   anchor: %s (later cells: no drift control)\n", e.bench.anchorError().c_str());
@@ -470,7 +536,7 @@ void benchGemv(Env& e) {
 
 // ---------------------------------------------------------------- ggemv (feat026-ggemv)
 // The balance verify GEMV on the 8060S: the production gemvq_nt<N>r2_mxfp4 (16 rows per block, 8 K-waves) and the
-// gfx1151 gemvk variants v1..v9 (gemv_gk.hip), N = every width WHIRL_GEMV_K can select (kt::ggemvBenchNts() = 2..
+// gfx1151 gemvk variants v1..v10 (gemv_gk.hip; v10 = v7 with the LDS activation panel, v0252-gemvlds), N = every width WHIRL_GEMV_K can select (kt::ggemvBenchNts() = 2..
 // kernels::kGemvkMaxNt; v0251-a6bench: the A6 first round timed 2 / 4 only, Swift's MTP verify runs 2..9 rows with the
 // 8060S auto drafts 1..8 and Ornith's n-gram verifies 4..16), on the Swift and Ornith dense MXFP4 shapes. Output
 // check: the production kernel vs the CPU (tolerance), each gemvk variant BITWISE vs the production kernel's output (the checkGemvBitwise contract). bytes = weight bytes + N x ncols int8 activations.
@@ -1026,6 +1092,110 @@ void benchMoe(Env& e) {
     }
 }
 
+// ---------------------------------------------------------------- silu (v0252-silu, gfx1201 fp8 MoE prefill activation)
+// In-object A/B on the real Ornith f16 g / u (kt::siluRealGu: the 11-10 R9700 routing dumps rt_code2k / 8k / 32k, last
+// full forward (2054 / 2048 / 2048 tokens x top-8 rows), layer 20 weights, gemm8r_moeh / gemm8r_moe32h by the plan's tile):
+//   A = silu_mul_x8h (grid rows x 256 threads, the shipped fp8 MoE prefill activation)
+//   B = silu_mul_x8w (ceil(rows / 8) x 256) or silu_mul_x8w4 (ceil(rows / 4) x 128)
+// B bitwise == A on every fp8 byte and row scale first (bitwise_b), then ABBA pairs (Bench::runAB) -> ab_ratio B / A.
+// The kt job's KEEP rule is in scratch\v0252_silu\silu_kt.ps1 (registered before data).
+void benchSilu(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "silu";
+    if (!c.k.silu_mul_x8w || !c.k.silu_mul_x8w4 || !c.k.silu_mul_x8h) {
+        c.rep.skip("silu", "bench silu_mul_x8w", "kernel not in this code object");
+        return;
+    }
+    const int layer = 20;
+    for (const std::string& path : siluDumpPaths()) {
+        SiluGu gu;
+        std::string why;
+        if (!siluRealGu(c, path, layer, gu, why)) {
+            Result r;
+            r.family = "silu";
+            r.name = "bench silu real g, u " + path + ": " + why;
+            r.pass = false;
+            c.rep.add(r);
+            continue;
+        }
+        const int pairs = gu.pairs, F = gu.F;
+        auto hg = std::make_shared<Buf>(gu.g), hu = std::make_shared<Buf>(gu.u);
+        auto qa = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * F), sxa = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * 4);
+        auto qb = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * F), sxb = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * 4);
+        const std::size_t sl = path.find_last_of("\\/");
+        std::string base = sl == std::string::npos ? path : path.substr(sl + 1);
+        if (base.size() > 4) base.resize(base.size() - 4);  // rt_code2k
+        struct V {
+            const char* name;
+            hip::Function f;
+            int wpb;
+        };
+        const V vs[] = {{"silu_mul_x8w", c.k.silu_mul_x8w, wk::siluWRowsPerBlock(false)}, {"silu_mul_x8w4", c.k.silu_mul_x8w4, wk::siluWRowsPerBlock(true)}};
+        for (const V& v : vs) {
+            Cell k;
+            k.ci = e.info("silu", "silu_mul_x8h", "ornith." + base + ".fwd" + std::to_string(gu.fwd) + ".l" + std::to_string(layer) + "." + v.name,
+                          "F" + std::to_string(F) + "_rows" + std::to_string(pairs) + "_n" + std::to_string(gu.n));
+            k.ci.settings = e.settings(hg->bytes() + hu->bytes(), 1) + ";routing=" + base + ";forward=" + std::to_string(gu.fwd) + ";layer=" + std::to_string(layer) +
+                            ";tile_bn=" + std::to_string(gu.bn);
+            k.kernel = k.ci.kernel;
+            k.fa = c.k.silu_mul_x8h;
+            k.call = [&c, hg, hu, qa, sxa, pairs, F](hip::Function fn, std::uint64_t) {
+                hip::launch(fn, {static_cast<unsigned>(pairs), 1, 1}, {256, 1, 1}, 0, c.s, hg->p(), hu->p(), qa->p(), sxa->p(), F);
+            };
+            k.run = [&c, &k, qa, sxa, pairs, F](hip::Function fn) {
+                qa->fill(0x5a);
+                sxa->fill(0x5a);
+                k.call(fn, 0);
+                c.sync();
+                const auto s = sxa->down<float>(static_cast<std::size_t>(pairs));
+                std::vector<float> o(s.begin(), s.end());
+                const auto q = qa->down<std::uint8_t>(static_cast<std::size_t>(pairs) * F);
+                for (std::size_t i = 0; i < q.size(); i += 61) o.push_back(static_cast<float>(q[i]));
+                return o;
+            };
+            k.verify = [pairs](const std::vector<float>& got) {
+                // A is the shipped kernel (kt silu / moemx check its values); here: every row scale written (none left at
+                // the 0x5a fill), finite and positive for these real activations
+                std::size_t bad = 0;
+                for (int p = 0; p < pairs && p < static_cast<int>(got.size()); ++p)
+                    bad += !std::isfinite(got[static_cast<std::size_t>(p)]) || got[static_cast<std::size_t>(p)] <= 0.f || got[static_cast<std::size_t>(p)] > 1e30f;
+                Result r;
+                r.kind = Kind::invariant;
+                r.n = static_cast<std::size_t>(pairs);
+                r.mismatches = bad;
+                r.pass = bad == 0;
+                r.name = "A row scales written, finite and positive";
+                return r;
+            };
+            k.kernel_b = v.name;
+            const hip::Function fb = v.f;
+            const int wpb = v.wpb;
+            k.call_b = [&c, fb, wpb, hg, hu, qb, sxb, pairs, F](std::uint64_t) {
+                hip::launch(fb, {cdiv(static_cast<std::uint64_t>(pairs), static_cast<std::uint64_t>(wpb)), 1, 1}, {static_cast<unsigned>(32 * wpb), 1, 1}, 0, c.s,
+                            hg->p(), hu->p(), qb->p(), sxb->p(), F, pairs);
+            };
+            k.bitwise_b = [&c, &k, qa, sxa, qb, sxb, pairs, F]() -> std::pair<std::size_t, std::size_t> {
+                qa->fill(0x5a);
+                sxa->fill(0x5a);
+                qb->fill(0xa5);
+                sxb->fill(0xa5);
+                k.call(k.fa, 0);
+                k.call_b(0);
+                c.sync();
+                const auto a1 = qa->down<std::uint8_t>(static_cast<std::size_t>(pairs) * F), b1 = qb->down<std::uint8_t>(static_cast<std::size_t>(pairs) * F);
+                const auto a2 = sxa->down<std::uint32_t>(static_cast<std::size_t>(pairs)), b2 = sxb->down<std::uint32_t>(static_cast<std::size_t>(pairs));
+                std::size_t bad = 0;
+                for (int p = 0; p < pairs; ++p) {
+                    bad += std::memcmp(&a1[static_cast<std::size_t>(p) * F], &b1[static_cast<std::size_t>(p) * F], static_cast<std::size_t>(F)) != 0;
+                    bad += a2[static_cast<std::size_t>(p)] != b2[static_cast<std::size_t>(p)];
+                }
+                return {2 * static_cast<std::size_t>(pairs), bad};
+            };
+            runCell(e, k);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- gdn (decode step + gated norm)
 void benchGdn(Env& e) {
     Ctx& c = e.c;
@@ -1451,9 +1621,1674 @@ void benchWs4r(Env& e) {
     }
 }
 
+// ---------------------------------------------------------------- lsplit (v0252-l2split, PLAN V1-88)
+// In-object A/B (gfx1201) of the decode / verify attention SPLIT COUNT: the same shipped kernel (q8: attn_ws4r1b_q8 /
+// attn_ws4r2b_q8, f16: attn_ws4r1 / attn_ws4r2 - the device profile's attn_ws4r rows) followed by attn_combine, A = today's
+// grid (64 splits, kFdMaxSplits) and combine over 64 partials, B = the machine-fill grid of `blocks` blocks: split =
+// min(64, max(2, blocks / n_kv)) (ops::lsplitCount, kept in step by hand: the kernel test does not link ops) and combine over
+// that many. Shapes: Swift 24 / 4 heads q8 and f16, Ornith 16 / 2 heads f16 (hd 256); one group of R rows at consecutive
+// positions ending at L - 1 (rows: Swift 1 / 4 = draft row / 4-row verify, Ornith 1 / 2), page tables rotated over disjoint
+// pool regions. Check before timing (another split = another f32 combine order, never bitwise): every combined output value
+// |B - A| <= 1e-2 * rms(A) + 1e-4 (the attn family's CPU tolerance is 1e-2 of the term sum + 1e-4; B and A each carry it)
+// - a failing cell writes no timing row and is a FAIL. bytes = the KV bytes read once (L x n_kv x hd x 2, + q8 scales).
+// Env: WHIRL_KT_LSPLIT_L (default 2048 8192 32768 131072; --quick 2048 32768), WHIRL_KT_LSPLIT_BLOCKS (default 32 64 128),
+// WHIRL_KT_LSPLIT_SHAPES (default swq8,orf16 - the product cells: Swift balance q8h, Ornith balance f16; swf16 on request).
+// WHIRL_KT_LSPLIT_MUT=1: the check's B run combines only the first half of its splits (a planted wrong combine): every cell
+// must FAIL its tolerance row (proves the check is not vacuous; the kt job's case "mut").
+void benchLsplit(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "lsplit";
+    if (!c.fnOpt("attn_ws4r1b_q8") || !c.fnOpt("attn_ws4r1") || !c.k.attn_combine) {
+        c.rep.skip("lsplit", "bench attn_ws4r split count", "kernel not in this code object");
+        return;
+    }
+    const std::vector<int> lens = ws4rEnvList("WHIRL_KT_LSPLIT_L", c.quick ? std::vector<int>{2048, 32768} : std::vector<int>{2048, 8192, 32768, 131072});
+    const std::vector<int> blocks = ws4rEnvList("WHIRL_KT_LSPLIT_BLOCKS", {32, 64, 128});
+    std::string shapes = "swq8,orf16";
+    if (const char* s = std::getenv("WHIRL_KT_LSPLIT_SHAPES")) shapes = s;
+    const bool mut = std::getenv("WHIRL_KT_LSPLIT_MUT") != nullptr;
+    constexpr int hd = 256, ns_a = wk::kFdMaxSplits;
+    struct Shape {
+        const char* tag;
+        const char* model;
+        int heads, nkv;
+        bool q8;
+        std::vector<int> rowsets;
+    };
+    const Shape all[] = {{"swq8", "swift", 24, 4, true, {1, 4}}, {"swf16", "swift", 24, 4, false, {1, 4}}, {"orf16", "ornith", 16, 2, false, {1, 2}}};
+    for (const Shape& sh : all) {
+        if (shapes.find(sh.tag) == std::string::npos) continue;
+        const int heads = sh.heads, nkv = sh.nkv, row = nkv * hd, qstride = 2 * hd, grp = heads / nkv;
+        const bool q8 = sh.q8;
+        const std::size_t ebytes = q8 ? 1 : 2;
+        std::uint64_t max_pages = 0;
+        for (int L : lens) {
+            const std::uint64_t pg = static_cast<std::uint64_t>(cdiv(L, wk::kKvPage));
+            const int R = rotationCopies(pg * wk::kKvPage * row * ebytes * 2, e.target, e.o.rot_cap);
+            max_pages = std::max<std::uint64_t>(max_pages, pg * static_cast<std::uint64_t>(R));
+        }
+        const std::size_t pool_el = static_cast<std::size_t>(max_pages) * wk::kKvPage * row;
+        constexpr std::size_t kChunk = std::size_t{1} << 22;
+        Buf pk(pool_el * ebytes), pv(pool_el * ebytes), psk(q8 ? pool_el / 32 * 2 : 2), psv(q8 ? pool_el / 32 * 2 : 2);
+        {
+            std::vector<std::uint8_t> ck(kChunk * ebytes), cv(kChunk * ebytes);
+            if (q8) {
+                for (auto* v : {&ck, &cv})
+                    for (auto& b : *v) {
+                        const std::uint8_t y = static_cast<std::uint8_t>(c.rng());
+                        b = y == 0x80 ? 0x81 : y;
+                    }
+            } else {
+                const auto a = c.randn(kChunk), b = c.randn(kChunk);
+                for (std::size_t i = 0; i < kChunk; ++i) {
+                    const std::uint16_t x = f2h(a[i]), y = f2h(b[i]);
+                    std::memcpy(&ck[i * 2], &x, 2);
+                    std::memcpy(&cv[i * 2], &y, 2);
+                }
+            }
+            for (std::size_t off = 0; off < pool_el; off += kChunk) {
+                const std::size_t nn = std::min(kChunk, pool_el - off);
+                hip::upload(pk.p() + off * ebytes, ck.data(), nn * ebytes);
+                hip::upload(pv.p() + off * ebytes, cv.data(), nn * ebytes);
+            }
+            if (q8) {
+                std::vector<std::uint16_t> s(kChunk / 32);
+                for (auto& y : s) {
+                    const std::uint32_t r = static_cast<std::uint32_t>(c.rng());
+                    y = static_cast<std::uint16_t>(((6 + r % 4) << 10) | ((r >> 8) & 0x3ffu));
+                }
+                for (std::size_t off = 0; off < pool_el / 32; off += kChunk / 32) {
+                    const std::size_t nn = std::min(kChunk / 32, pool_el / 32 - off);
+                    hip::upload(psk.p() + off * 2, s.data(), nn * 2);
+                    hip::upload(psv.p() + off * 2, s.data(), nn * 2);
+                }
+            }
+            hip::sync();
+        }
+        const std::vector<float> q = c.randn(static_cast<std::size_t>(8) * heads * qstride);
+        auto dq = std::make_shared<Buf>(q);
+        for (const int L : lens) {
+            const int pages = static_cast<int>(cdiv(L, wk::kKvPage));
+            const std::uint64_t region_bytes = static_cast<std::uint64_t>(pages) * wk::kKvPage * row * ebytes * 2;
+            const int RC = rotationCopies(region_bytes, e.target, e.o.rot_cap);
+            std::vector<int> ptab(static_cast<std::size_t>(RC) * pages);
+            for (int r = 0; r < RC; ++r) {
+                std::vector<int> perm(static_cast<std::size_t>(pages));
+                std::iota(perm.begin(), perm.end(), r * pages);
+                std::shuffle(perm.begin(), perm.end(), c.rng);
+                std::copy(perm.begin(), perm.end(), ptab.begin() + static_cast<std::ptrdiff_t>(r) * pages);
+            }
+            auto dpt = std::make_shared<Buf>(ptab);
+            const int ns_today = std::min(ns_a, static_cast<int>(cdiv(L, wk::kFdChunk)));
+            for (const int R : sh.rowsets) {
+                if (R < 1 || R * grp > 32 || R > L) continue;
+                std::vector<int> pos;
+                for (int r = L - R; r < L; ++r) pos.push_back(r);
+                auto dpos = std::make_shared<Buf>(pos);
+                auto ml = std::make_shared<Buf>(static_cast<std::size_t>(R) * ns_a * heads * 2 * 4);
+                auto acc = std::make_shared<Buf>(static_cast<std::size_t>(R) * ns_a * heads * hd * 4);
+                auto out = std::make_shared<Buf>(static_cast<std::size_t>(R) * heads * hd * 4);
+                const bool two = R * grp > 16;
+                const std::string kn_ = std::string(two ? "attn_ws4r2" : "attn_ws4r1") + (q8 ? "b_q8" : "");
+                const hip::Function fk = c.fnOpt(kn_);
+                if (!fk) continue;
+                const hip::Function fc = c.k.attn_combine;
+                const DevPtr kp = pk.p(), vp = pv.p(), skp = q8 ? psk.p() : DevPtr{0}, svp = q8 ? psv.p() : DevPtr{0}, qp = dq->p();
+                // one decode / verify attention call: the kernel over `ns` splits, then the combine over `nsc` (= ns; the planted
+                // mutant of WHIRL_KT_LSPLIT_MUT passes ns / 2)
+                auto launch = [&c, dpt, dpos, ml, acc, out, kp, vp, skp, svp, qp, fc, pages, R, heads, nkv, qstride](hip::Function f, int ns, std::uint64_t r,
+                                                                                                                     int nsc) {
+                    wk::KvArgs a{};
+                    a.k = kp;
+                    a.v = vp;
+                    a.ks = skp;
+                    a.vs = svp;
+                    a.ptab = dpt->p() + (r % (dpt->bytes() / 4 / static_cast<std::size_t>(pages))) * static_cast<std::uint64_t>(pages) * 4;
+                    wk::AwGroups g{};
+                    g.first[0] = 0;
+                    g.count[0] = R;
+                    hip::launch(f, {static_cast<unsigned>(nkv), static_cast<unsigned>(ns), 1}, {128, 1, 1}, 0, c.s, qp, a, ml->p(), acc->p(), heads, nkv,
+                                qstride, dpos->p(), at::scale, DevPtr{0}, g);
+                    const int hdim = hd;
+                    hip::launch(fc, {static_cast<unsigned>(heads), static_cast<unsigned>(R), 1}, {256, 1, 1}, 0, c.s, ml->p(), acc->p(), qp, out->p(), heads,
+                                hdim, qstride, nsc);
+                };
+                for (const int B : blocks) {
+                    const int ns_b = std::min(ns_today, std::max(2, B / nkv));
+                    Cell k;
+                    const std::string cell = std::string(sh.model) + "." + (q8 ? "q8" : "f16") + "kv.L" + std::to_string(L) + ".rows" + std::to_string(R) +
+                                             ".blocks" + std::to_string(B);
+                    k.ci = e.info("lsplit", kn_, cell,
+                                  "heads" + std::to_string(heads) + "_kv" + std::to_string(nkv) + "_hd256_L" + std::to_string(L) + "_rows" + std::to_string(R) +
+                                      "_splits" + std::to_string(ns_today) + "to" + std::to_string(ns_b));
+                    k.ci.settings = e.settings(region_bytes * static_cast<std::uint64_t>(RC), RC) + (q8 ? ";kv=q8;kv_values=random_int8" : ";kv=f16;kv_values=randn") +
+                                    ";split_a=" + std::to_string(ns_today) + ";split_b=" + std::to_string(ns_b) + ";blocks=" + std::to_string(B);
+                    k.ci.bytes = static_cast<double>(L) * row * static_cast<double>(ebytes) * 2 + (q8 ? static_cast<double>(L) * row / 32 * 2 * 2 : 0.0);
+                    k.ci.launches_per_call = 2;
+                    k.kernel = kn_ + "_s" + std::to_string(ns_today);  // kernel + attn_combine over ns_today splits
+                    k.fa = fk;
+                    k.kernel_b = kn_ + "_s" + std::to_string(ns_b);  // kernel + attn_combine over ns_b splits
+                    k.b_rule = "within 1e-2 rms + 1e-4 of";
+                    k.call = [launch, ns_today](hip::Function f, std::uint64_t r) { launch(f, ns_today, r, ns_today); };
+                    k.call_b = [launch, fk, ns_b](std::uint64_t r) { launch(fk, ns_b, r, ns_b); };
+                    k.bitwise_b = [&c, launch, fk, out, ns_today, ns_b, R, heads, mut]() {
+                        const std::size_t n = static_cast<std::size_t>(R) * heads * hd;
+                        auto once = [&](int ns, int nsc) {
+                            out->fill(0x7f);
+                            launch(fk, ns, 0, nsc);
+                            c.sync();
+                            return out->down<float>(n);
+                        };
+                        const auto a = once(ns_today, ns_today), b = once(ns_b, mut ? ns_b / 2 : ns_b);
+                        double ss = 0;
+                        for (const float x : a) ss += static_cast<double>(x) * x;
+                        const double bound = 1e-2 * std::sqrt(ss / static_cast<double>(n)) + 1e-4;
+                        std::size_t bad = 0;
+                        for (std::size_t i = 0; i < n; ++i) bad += !(std::fabs(static_cast<double>(b[i]) - a[i]) <= bound);  // NaN counts as bad
+                        return std::make_pair(n, bad);
+                    };
+                    runCellInObject(e, k);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- argmax (v0252-f1arg): verify argmax, one block per row vs
+// multi-block. In-object A/B on the gfx1201 code object (runCellInObject): A = argmax_rows_to / argmax_rank_rows_to (one
+// 1024-thread block per row, kernels/shared/sample_pick_set_tokens.h), B = argmax_rows_to_mb / argmax_rank_rows_to_mb
+// (grid ceil(n / 4096) x rows, 256 threads, kernels/sample_argmax_mb.hip). Rows: the R9700 verify rows of the int0252
+// RGP captures (q7 9522: plain decode 1, Ornith precise / balance MTP 2, Ornith fast MTP 3, Swift MTP 4) and 8 (np 2
+// batched verify), at the vocabulary of both product models (248320, Swift-1.5 27B and Ornith-1.5-35B-A3B). The rank cells
+// give every row but the last (the bonus row) an MTP draft in the control area (the F1 layout of verifyEnqueueEx).
+// Two input states per shape: "hot" (one copy, read again every launch: in decode the LM head GEMV has just written the
+// logits, so they sit in L2 / Infinity Cache) and "cold" (copies rotated past the 64 MB Infinity Cache, kt rotation).
+// Output check: A vs the legacy CPU scan + the F1 rank rule (exact), then B bitwise == A (control words + stats) before
+// any timing, and once more after the timed pairs (workspace still zeroed; v0252-f1arg2). Rows kern.argmax.<kernel> (A / B)
+// and kern.argmax.<kernel>_mb.ab_ratio (B / A).
+void benchArgmax(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "argmax";
+    const hip::Function fm = c.fnOpt("argmax_rows_to_mb"), fr = c.fnOpt("argmax_rank_rows_to_mb");
+    if (!fm || !fr || !c.k.argmax_rank_rows_to) {
+        Result r;
+        r.name = "bench argmax: argmax_rows_to_mb / argmax_rank_rows_to_mb / argmax_rank_rows_to not in this code object";
+        r.pass = false;  // the family exists to time them (gfx1201): a missing kernel is a failure, never a silent skip
+        c.rep.add(r);
+        std::printf("   argmax: kernels missing (FAIL)\n");
+        return;
+    }
+    using amb::n;
+    using amb::stride;
+    using amb::words;
+    const unsigned tiles = static_cast<unsigned>(AM_TILES(n));  // the launchers' grid and block size: kernels/argmax_key.h
+    auto ws = std::make_shared<Buf>(static_cast<std::size_t>(AM_WS_BYTES));
+    ws->zero();
+    auto ctl = std::make_shared<Buf>(static_cast<std::size_t>(words) * 4);
+    auto st = std::make_shared<Buf>(static_cast<std::size_t>(3 * stride) * 4);
+    for (const int rows : {1, 2, 3, 4, 8}) {
+        const std::vector<float> x = c.randn(static_cast<std::size_t>(rows) * n, 3.f);
+        std::vector<std::uint8_t> raw(x.size() * 4);
+        std::memcpy(raw.data(), x.data(), raw.size());
+        DevCopies hot;
+        hot.b.emplace_back(raw);
+        const DevCopies cold = upload(e, raw);
+        // control area: argmax words [0, rows), draft words [64, 64 + rows - 1) (never overlapping: the kernels' contract)
+        std::vector<int> ctl0(static_cast<std::size_t>(words), -7);
+        wk::RowIdx dst, src;
+        for (int r = 0; r < 32; ++r) dst.v[r] = -1, src.v[r] = -1;
+        std::vector<int> drafts(static_cast<std::size_t>(rows), -1);
+        for (int r = 0; r < rows; ++r) {
+            dst.v[r] = r;
+            if (r + 1 < rows) {
+                drafts[static_cast<std::size_t>(r)] = (r * 7919 + 13) % n;  // any token: the scan reads every element either way
+                src.v[r] = 64 + r;
+                ctl0[static_cast<std::size_t>(64 + r)] = drafts[static_cast<std::size_t>(r)];
+            }
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            // the plain kernels never read the draft words: their cells keep no src (A and B write the same words)
+            const wk::RowIdx srcr = rank ? src : dst;
+            for (int cs = 0; cs < 2; ++cs) {
+                const DevCopies& xs = cs ? cold : hot;
+                const std::string ka = rank ? "argmax_rank_rows_to" : "argmax_rows_to";
+                Cell k;
+                k.ci = e.info("argmax", ka, std::string(cs ? "cold" : "hot") + ".rows" + std::to_string(rows) + ".n" + std::to_string(n),
+                              shapeStr(rows, n));
+                k.ci.settings = e.settings(static_cast<std::uint64_t>(xs.n()) * raw.size(), xs.n()) + ";input=" + (cs ? "cold" : "hot");
+                k.ci.bytes = static_cast<double>(raw.size());
+                k.kernel = ka;
+                k.kernel_b = ka + "_mb";
+                k.fa = rank ? c.k.argmax_rank_rows_to : c.k.argmax_rows_to;
+                k.call = [&c, &xs, ctl, st, dst, srcr, rows, rank](hip::Function f, std::uint64_t r) {
+                    if (rank)
+                        hip::launch(f, {static_cast<unsigned>(rows), 1, 1}, {1024, 1, 1}, 0, c.s, xs.at(r), amb::n, ctl->p(), dst, srcr, st->p(),
+                                    amb::stride);
+                    else
+                        hip::launch(f, {static_cast<unsigned>(rows), 1, 1}, {1024, 1, 1}, 0, c.s, xs.at(r), amb::n, ctl->p(), dst);
+                };
+                k.call_b = [&c, &xs, ctl, st, ws, dst, srcr, rows, rank, fm, fr, tiles](std::uint64_t r) {
+                    if (rank)
+                        hip::launch(fr, {tiles, static_cast<unsigned>(rows), 1}, {AM_THREADS, 1, 1}, 0, c.s, xs.at(r), amb::n, ctl->p(), dst, srcr,
+                                    st->p(), amb::stride, ws->p());
+                    else
+                        hip::launch(fm, {tiles, static_cast<unsigned>(rows), 1}, {AM_THREADS, 1, 1}, 0, c.s, xs.at(r), amb::n, ctl->p(), dst, ws->p());
+                };
+                // one clean call: control words + stats as bit copies in a float vector (exact compares only)
+                auto outBits = [&c, ctl, st]() {
+                    c.sync();
+                    std::vector<int> all = ctl->down<int>(static_cast<std::size_t>(amb::words));
+                    const auto sv = st->down<int>(static_cast<std::size_t>(3 * amb::stride));
+                    all.insert(all.end(), sv.begin(), sv.end());
+                    std::vector<float> f(all.size());
+                    std::memcpy(f.data(), all.data(), all.size() * 4);
+                    return f;
+                };
+                k.run = [&k, ctl, st, ctl0, outBits](hip::Function f) {
+                    ctl->up(ctl0);
+                    st->fill(0x55);
+                    k.call(f, 0);
+                    return outBits();
+                };
+                k.verify = [&x, drafts, rows, rank](const std::vector<float>& got) {
+                    std::vector<int> g(got.size());
+                    std::memcpy(g.data(), got.data(), got.size() * 4);
+                    std::size_t bad = 0;
+                    for (int r = 0; r < rows; ++r) {
+                        const float* row = x.data() + static_cast<std::size_t>(r) * n;
+                        float best = -std::numeric_limits<float>::infinity();
+                        int idx = 0;
+                        for (int i = 0; i < n; ++i)
+                            if (row[i] > best) best = row[i], idx = i;
+                        bad += g[static_cast<std::size_t>(r)] != idx;
+                        if (!rank) continue;
+                        const int d = drafts[static_cast<std::size_t>(r)];
+                        int rk = std::numeric_limits<int>::max();
+                        float ld = -std::numeric_limits<float>::infinity();
+                        if (d >= 0) {
+                            rk = 0;
+                            ld = row[d];
+                            for (int i = 0; i < n; ++i) rk += (row[i] > ld || (row[i] == ld && i < d)) ? 1 : 0;  // the F1 rule written out
+                        }
+                        int mb, lb;
+                        std::memcpy(&mb, &best, 4);
+                        std::memcpy(&lb, &ld, 4);
+                        bad += g[static_cast<std::size_t>(words + r)] != rk;
+                        bad += g[static_cast<std::size_t>(words + stride + r)] != mb;
+                        bad += g[static_cast<std::size_t>(words + 2 * stride + r)] != lb;
+                    }
+                    Result res;
+                    res.name = "vs the legacy CPU scan" + std::string(rank ? " + the F1 rank rule" : "") + " (" + std::to_string(rows) + " rows)";
+                    res.n = static_cast<std::size_t>(rows);
+                    res.mismatches = bad;
+                    res.pass = bad == 0;
+                    return res;
+                };
+                k.bitwise_b = [&k, ctl, st, ctl0, outBits, ws]() -> std::pair<std::size_t, std::size_t> {
+                    // the same starting words for A and B (control area ctl0 = -7 / drafts, stats 0x55555555): every word
+                    // either kernel writes holds a token / rank / logit that is not the fill, every other word must stay
+                    ctl->up(ctl0);
+                    st->fill(0x55);
+                    k.call(k.fa, 0);
+                    const std::vector<float> ya = outBits();
+                    ctl->up(ctl0);
+                    st->fill(0x55);
+                    k.call_b(0);
+                    const std::vector<float> yb = outBits();
+                    std::size_t bad = 0;
+                    for (std::size_t i = 0; i < ya.size(); ++i) bad += std::memcmp(&ya[i], &yb[i], 4) != 0;
+                    // the workspace must be zeroed again after B (the next launch relies on it)
+                    const auto w = ws->down<std::uint8_t>(static_cast<std::size_t>(AM_WS_BYTES));
+                    for (const std::uint8_t b : w) bad += b != 0;
+                    return {ya.size() + static_cast<std::size_t>(AM_WS_BYTES), bad};
+                };
+                runCell(e, k);
+                // REVIEW-v0252-f1arg B2 (v0252-f1arg2): after the timed ABBA pairs (A and B launched back to back with no
+                // host sync between them, B on one workspace) the workspace is zeroed and B still gives A's bits
+                {
+                    c.sync();
+                    const auto w = ws->down<std::uint8_t>(static_cast<std::size_t>(AM_WS_BYTES));
+                    std::size_t dirty = 0;
+                    for (const std::uint8_t b : w) dirty += b != 0;
+                    const auto [nb2, mb2] = k.bitwise_b();
+                    Result rp;
+                    rp.kind = Kind::invariant;
+                    rp.n = nb2 + static_cast<std::size_t>(AM_WS_BYTES);
+                    rp.mismatches = dirty + mb2;
+                    rp.pass = nb2 > 0 && rp.mismatches == 0;
+                    rp.name = "bench " + k.kernel_b + " " + k.ci.cell + ": after the timed pairs workspace zero and B output == A output";
+                    c.rep.add(rp);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- moepc (v0252-8sdet, PLAN V1-140, gfx1151 fast)
+// In-object A/B of the MoE prefill down projection + combine on the Ornith down experts
+// (--moemx; layer 0), Zipf(1.0) routing, n = 2048 / 4096 tokens (the 8060S MoE forward sizes), the default down variant
+// (kMoepDefault.dn) and m128w8n128k64 (lever D); every side is the WHOLE replaced sequence:
+//   COMB 5 = moe_combine4 (K = 0: x += sg * ysh) + gemm_moepda_<v> (f32 atomic scatter into x)
+//   COMB 1 = gemm_moepdn_<v> (moe_yd f32) + moe_combine4 (K = 8)
+//   COMB 6 = moe_fix_zero (sums + counters) + gemm_moepdi_<v> (i32 fixed-point sums, last arriver converts + adds ysh into x)
+// Cells: B = COMB 6 against A = COMB 5 and against A = COMB 1. Check before timing (b_rule): B within K * 2^-15 + 2^-14 |A|
+// of A on the full x from the same x0 (A and B are different numeric forms: fast may change output), AND B run twice from
+// x0 bitwise identical (order independence). Then ABBA pairs in one object (Bench::runAB) -> ab_ratio B / A.
+namespace {
+std::vector<int> moepcZipf(std::mt19937_64& rng, int n, int K, int R) {
+    std::vector<int> rank(static_cast<std::size_t>(R));
+    std::iota(rank.begin(), rank.end(), 0);
+    std::shuffle(rank.begin(), rank.end(), rng);
+    std::vector<double> cdf(static_cast<std::size_t>(R));
+    double acc = 0;
+    for (int e = 0; e < R; ++e) cdf[static_cast<std::size_t>(e)] = acc += 1.0 / (rank[static_cast<std::size_t>(e)] + 1.0);
+    std::uniform_real_distribution<double> u(0.0, acc);
+    std::vector<int> ids(static_cast<std::size_t>(n) * K);
+    for (int t = 0; t < n; ++t)
+        for (int got = 0; got < K;) {
+            const int e = std::min(static_cast<int>(std::lower_bound(cdf.begin(), cdf.end(), u(rng)) - cdf.begin()), R - 1);
+            bool dup = false;
+            for (int j = 0; j < got; ++j) dup = dup || ids[static_cast<std::size_t>(t) * K + j] == e;
+            if (!dup) ids[static_cast<std::size_t>(t) * K + got++] = e;
+        }
+    return ids;
+}
 }  // namespace
 
-const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r"};
+void benchMoepc(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "moepc";
+    const int dv0 = wk::kMoepDefault.dn;
+    if (!c.k.moe_fix_zero || !c.k.moep_di[dv0] || !c.k.moep_da[dv0] || !c.k.moep_dn[dv0] || !c.k.moe_combine4 || !c.k.moe_route) {
+        c.rep.skip("moepc", "bench gemm_moepdi", "kernel not in this code object");
+        return;
+    }
+    const whirl::gguf::File* f = c.open(c.models.moemx);
+    const int layer = 0;  // Ornith layer 0 down experts (the kt moemx layer)
+    const std::string tn = "blk." + std::to_string(layer) + ".ffn_down_exps.weight";
+    if (!f || !f->tensor(tn) || f->tensor(tn)->type != whirl::gguf::GgmlType::mxfp4) {
+        c.rep.skip("moepc", "bench gemm_moepdi", "needs --moemx (Ornith MXFP4) with " + tn);
+        return;
+    }
+    const HostMat down = loadMat(*f, tn);
+    const int R = static_cast<int>(f->getUintOr("qwen35moe.expert_count", 256));
+    const int K = static_cast<int>(f->getUintOr("qwen35moe.expert_used_count", 8));
+    const int F = down.ncols, E = down.nrows / R;
+    auto ddown = std::make_shared<Buf>(down.data);
+    const std::uint64_t drb = down.row_bytes;
+    const float lim = moep::fxLimit(K);
+    for (const int n : {2048, 4096}) {
+        const int pairs = n * K;
+        const std::vector<int> ids = moepcZipf(c.rng, n, K, R);
+        std::vector<float> wv = c.randu(static_cast<std::size_t>(pairs), 0.f, 0.3f), sgv = c.randu(static_cast<std::size_t>(n), 0.f, 1.f);
+        const std::vector<float> x0 = c.randn(static_cast<std::size_t>(n) * E), ysh = c.randn(static_cast<std::size_t>(n) * E);
+        std::vector<std::uint16_t> act(static_cast<std::size_t>(pairs) * F);
+        {
+            const std::vector<float> a = c.randn(act.size(), 0.5f);
+            for (std::size_t i = 0; i < act.size(); ++i) act[i] = f2h(a[i]);
+        }
+        auto dids = std::make_shared<Buf>(ids), dw = std::make_shared<Buf>(wv), dsg = std::make_shared<Buf>(sgv), dysh = std::make_shared<Buf>(ysh),
+             dact = std::make_shared<Buf>(act);
+        auto xa = std::make_shared<Buf>(static_cast<std::size_t>(n) * E * 4), xb = std::make_shared<Buf>(static_cast<std::size_t>(n) * E * 4);
+        auto perm = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * 4), inv = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * 4);
+        auto yd = std::make_shared<Buf>(static_cast<std::size_t>(pairs) * E * 4);
+        const std::string rt = "zipf";
+        for (const int dv : {dv0, 3}) {  // 3 = m128w8n128k64 (lever D, same token tile)
+            if (dv >= wk::kMoepDnN || !c.k.moep_di[dv] || !c.k.moep_da[dv] || !c.k.moep_dn[dv] || wk::kMoepDn[dv].bn != wk::kMoepDn[dv0].bn) continue;
+            const wk::MoepDnVariant& vd = wk::kMoepDn[dv];
+            const int bn = vd.bn, mt = (pairs + bn - 1) / bn + R, nrb = (E + vd.bm - 1) / vd.bm;
+            const unsigned grid = static_cast<unsigned>(mt) * static_cast<unsigned>(nrb);
+            auto tiles = std::make_shared<Buf>(static_cast<std::size_t>(mt) * 16), ntl = std::make_shared<Buf>(16);
+            hip::launch(c.k.moe_route, {1, 1, 1}, {1024, 1, 1}, 0, c.s, dids->p(), pairs, R, bn, perm->p(), inv->p(), tiles->p(), ntl->p());
+            c.sync();
+            const std::size_t words = static_cast<std::size_t>(n) * E + static_cast<std::size_t>(n) * nrb, words4 = (words + 3) / 4;
+            auto fx = std::make_shared<Buf>(words4 * 16);
+            const DevPtr cnt = fx->p() + static_cast<std::uint64_t>(n) * E * 4;
+            const unsigned zgrid = static_cast<unsigned>(std::min<std::size_t>((words4 + 255) / 256, 1024));
+            const int w4 = static_cast<int>(words4);
+            // v0252-8sdet round 3: fqs = the fused-dequant twins (the shipping fast plan: WHIRL_MOEP_FQ on): gemm_moepfqda_ /
+            // gemm_moepfqdn_ / gemm_moepfqdi_ (cells "...fq.comb6_vs_*"); else the base kernels
+            for (const bool fqs : {true, false}) {
+            const hip::Function fda = fqs ? c.k.moep_fq_da[dv] : c.k.moep_da[dv], fdn = fqs ? c.k.moep_fq_dn[dv] : c.k.moep_dn[dv],
+                                fdi = fqs ? c.k.moep_fq_di[dv] : c.k.moep_di[dv], fc4 = c.k.moe_combine4, fz = c.k.moe_fix_zero;
+            if (!fda || !fdn || !fdi || (fqs && (E % 256 != 0 || F % 256 != 0))) continue;  // fq: ops::moepFqShapeOk
+            const std::string pre = fqs ? "gemm_moepfq" : "gemm_moep", vtag = fqs ? ".fq" : "";
+            const unsigned c4x = static_cast<unsigned>((E + 1023) / 1024);
+            const std::string vn = vd.name;
+            auto seqB = [&c, ddown, dact, fx, xb, tiles, ntl, perm, inv, dw, dsg, dysh, fz, fdi, zgrid, w4, grid, drb, E, F, K, lim, cnt](std::uint64_t) {
+                hip::launch(fz, {zgrid, 1, 1}, {256, 1, 1}, 0, c.s, fx->p(), w4);
+                hip::launch(fdi, {grid, 1, 1}, {256, 1, 1}, 0, c.s, ddown->p(), drb, E, dact->p(), fx->p(), F, tiles->p(), ntl->p(), perm->p(), inv->p(),
+                            dw->p(), dsg->p(), dysh->p(), xb->p(), cnt, K, lim);
+            };
+            struct ASide {
+                const char* comb;
+                hip::Function main;
+            };
+            for (const ASide& as : {ASide{"comb5", fda}, ASide{"comb1", fdn}}) {
+                const bool c5 = std::string(as.comb) == "comb5";
+                const std::string kname = c5 ? "moe_combine4_k0+" + pre + "da_" + vn : pre + "dn_" + vn + "+moe_combine4";
+                Cell k;
+                k.ci = e.info("moepc", kname, "ornith.l" + std::to_string(layer) + ".n" + std::to_string(n) + "." + rt + "." + vn + vtag + ".comb6_vs_" + as.comb,
+                              "E" + std::to_string(E) + "_F" + std::to_string(F) + "_R" + std::to_string(R) + "_K" + std::to_string(K));
+                k.ci.settings = e.settings(static_cast<std::uint64_t>(down.data.size()), 1) + ";routing=" + rt + ";layer=" + std::to_string(layer) +
+                                ";dn=" + vn + ";fq=" + (fqs ? "1" : "0") + ";a=" + as.comb + ";b=comb6";
+                k.ci.bytes = static_cast<double>(down.data.size()) + 12.0 * n * E;
+                k.kernel = kname;
+                k.fa = as.main;
+                k.call = [&c, c5, ddown, dact, xa, yd, tiles, ntl, perm, inv, dw, dsg, dysh, fc4, grid, c4x, drb, E, F, K, n](hip::Function fn, std::uint64_t) {
+                    if (c5) {
+                        hip::launch(fc4, {c4x, static_cast<unsigned>(n), 1}, {256, 1, 1}, 0, c.s, xa->p(), dysh->p(), dsg->p(), yd->p(), inv->p(), dw->p(), E, 0);
+                        hip::launch(fn, {grid, 1, 1}, {256, 1, 1}, 0, c.s, ddown->p(), drb, E, dact->p(), F, tiles->p(), ntl->p(), perm->p(), dw->p(), xa->p(), K);
+                    } else {
+                        hip::launch(fn, {grid, 1, 1}, {256, 1, 1}, 0, c.s, ddown->p(), drb, E, dact->p(), yd->p(), F, tiles->p(), ntl->p());
+                        hip::launch(fc4, {c4x, static_cast<unsigned>(n), 1}, {256, 1, 1}, 0, c.s, xa->p(), dysh->p(), dsg->p(), yd->p(), inv->p(), dw->p(), E, K);
+                    }
+                };
+                k.run = [&c, &k, xa, &x0](hip::Function fn) {
+                    xa->up(x0);
+                    k.call(fn, 0);
+                    c.sync();
+                    return xa->down<float>(x0.size());
+                };
+                k.verify = [](const std::vector<float>& got) {
+                    Result r;
+                    r.kind = Kind::invariant;
+                    r.n = got.size();
+                    r.mismatches = static_cast<std::size_t>(std::count_if(got.begin(), got.end(), [](float v) { return !std::isfinite(v); }));
+                    r.pass = r.mismatches == 0;
+                    r.name = "A x finite (kt moemx checks A's values)";
+                    return r;
+                };
+                k.kernel_b = "moe_fix_zero+" + pre + "di_" + vn;
+                k.b_rule = "within K * 2^-15 + 2^-14 |A| of (and B run 2 bitwise == run 1)";
+                k.call_b = seqB;
+                k.bitwise_b = [&c, &k, xa, xb, &x0, K]() -> std::pair<std::size_t, std::size_t> {
+                    xa->up(x0);
+                    k.call(k.fa, 0);
+                    xb->up(x0);
+                    k.call_b(0);
+                    c.sync();
+                    const auto a = xa->down<float>(x0.size()), b1 = xb->down<float>(x0.size());
+                    xb->up(x0);
+                    k.call_b(0);
+                    c.sync();
+                    const auto b2 = xb->down<float>(x0.size());
+                    std::size_t bad = 0;
+                    const double abs_tol = K * std::ldexp(1.0, -(moep::kFxShift + 1));
+                    for (std::size_t i = 0; i < a.size(); ++i) {
+                        bad += !(std::fabs(static_cast<double>(b1[i]) - a[i]) <= abs_tol + std::ldexp(std::fabs(static_cast<double>(a[i])), -14));
+                        bad += std::memcmp(&b1[i], &b2[i], 4) != 0;
+                    }
+                    return {2 * a.size(), bad};
+                };
+                runCell(e, k);
+            }
+            }  // fqs
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dq4s (v0252-8sq5, PLAN V1-109, gfx1151 fast)
+// In-object A/B of the q4-KV decode / verify attention SPLIT COUNT: the shipped kernel (attn_dq4o on gfx1151 - the profile
+// row attn_dq4_row_order; attn_dq4 where the object has no attn_dq4o) + attn_combine, A = the grid the fast plan launches
+// today, S_ship = ops::dq4Splits(row_pos, win, 256) (the same host function and arguments as ops::chooseAttnDecode with
+// dq4_dyn on), B = grid.y S. The cell table (models, keys, row sets, S, names, which grids the kernel takes) is
+// kt_dq4s.h (CPU-tested in whirl-kt-bench-tests). Launch = the engine's (src/model/qwen35/forward/attn.cpp:124-138):
+// grid {n_kv, S, rows}, 256 threads, every row its own group, then attn_combine {heads, rows} over S partials.
+// Data: a q4 KV pool of random 4-bit codes (random bytes, two codes each) and f16 scales of random sign and magnitude
+// 0.12..0.25 per 32 values (the kt attndq4 distribution), Q randn; page tables rotated over disjoint pool regions past the
+// last-level cache (kt rotation), rows at positions L - R .. L - 1. Check before timing (another split = another f32
+// combine order, never bitwise): every combined value |B - A| <= 1e-2 rms(A) + 1e-4 (the attn family's tolerance, as lsplit)
+// - a failing cell writes no timing row and is a FAIL. Then ABBA pairs in one object (Bench::runAB), the B/A median line and
+// the judge line "B/A geometric mean g, 95% interval [lo, hi]" (B < 1: S faster than S_ship).
+// Env: WHIRL_KT_DQ4S_MODELS / _L / _ROWS / _S / _AA (kt_dq4s.h); WHIRL_KT_DQ4S_MUT=1: the check's B run combines only the
+// first half of its splits (a planted wrong combine): every cell must FAIL its tolerance row (the check is not vacuous).
+void benchDq4s(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "dq4s";
+    hip::Function fk = c.fnOpt("attn_dq4o");
+    std::string kn = "attn_dq4o";
+    if (!fk) {
+        fk = c.fnOpt("attn_dq4");
+        kn = "attn_dq4";
+    }
+    if (!fk || !c.k.attn_combine || !c.k.caps.kv_q4) {
+        c.rep.skip("dq4s", "bench attn_dq4o split count", "kernel not in this code object (or no q4 KV)");
+        return;
+    }
+    std::string err;
+    const dq4s::Opts opts = dq4s::optsFromEnv([](const char* n) { return std::getenv(n); }, &err);
+    if (!err.empty()) {
+        Result r;
+        r.name = "bench dq4s: bad environment: " + err;
+        r.pass = false;
+        c.rep.add(r);
+        return;
+    }
+    const std::vector<dq4s::Cell> cells = dq4s::cells(opts);
+    const bool mut = std::getenv("WHIRL_KT_DQ4S_MUT") != nullptr;
+    std::printf("   dq4s: %zu cells, kernel %s%s\n", cells.size(), kn.c_str(), mut ? ", planted wrong combine (WHIRL_KT_DQ4S_MUT)" : "");
+    constexpr int hd = dq4s::kHd;
+    for (const dq4s::Shape& sh : dq4s::kShapes) {
+        std::vector<const dq4s::Cell*> mine;
+        for (const dq4s::Cell& x : cells)
+            if (x.model == sh.model) mine.push_back(&x);
+        if (mine.empty()) continue;
+        const int heads = sh.heads, nkv = sh.nkv, row = nkv * hd, qstride = 2 * hd;
+        // q4 bytes per KV row position (K or V): row / 2 codes + row / 32 f16 scales
+        auto regionBytes = [row](int L) {
+            return static_cast<std::uint64_t>(cdiv(L, wk::kKvPage)) * wk::kKvPage * (static_cast<std::uint64_t>(row) / 2 + static_cast<std::uint64_t>(row) / 32 * 2) * 2;
+        };
+        std::uint64_t max_pages = 0;
+        for (const dq4s::Cell* x : mine) {
+            const std::uint64_t pg = static_cast<std::uint64_t>(cdiv(x->keys, wk::kKvPage));
+            max_pages = std::max<std::uint64_t>(max_pages, pg * static_cast<std::uint64_t>(rotationCopies(regionBytes(x->keys), e.target, e.o.rot_cap)));
+        }
+        const std::size_t pool_el = static_cast<std::size_t>(max_pages) * wk::kKvPage * row;
+        Buf pk(pool_el / 2), pv(pool_el / 2), psk(pool_el / 32 * 2), psv(pool_el / 32 * 2);
+        {
+            constexpr std::size_t kChunk = std::size_t{1} << 22;  // elements per uploaded chunk (repeated over the pool)
+            std::vector<std::uint8_t> ck(kChunk / 2), cv(kChunk / 2);
+            for (auto* v : {&ck, &cv})
+                for (auto& b : *v) b = static_cast<std::uint8_t>(c.rng());
+            std::vector<std::uint16_t> sk(kChunk / 32), sv(kChunk / 32);
+            std::uniform_real_distribution<float> sc(0.12f, 0.25f);
+            for (auto* v : {&sk, &sv})
+                for (auto& y : *v) y = f2h((c.rng() & 1 ? 1.f : -1.f) * sc(c.rng));
+            for (std::size_t off = 0; off < pool_el; off += kChunk) {
+                const std::size_t nn = std::min(kChunk, pool_el - off);
+                hip::upload(pk.p() + off / 2, ck.data(), nn / 2);
+                hip::upload(pv.p() + off / 2, cv.data(), nn / 2);
+                hip::upload(psk.p() + off / 32 * 2, sk.data(), nn / 32 * 2);
+                hip::upload(psv.p() + off / 32 * 2, sv.data(), nn / 32 * 2);
+            }
+            hip::sync();
+        }
+        const std::vector<float> q = c.randn(static_cast<std::size_t>(dq4s::kMaxRows) * heads * qstride);
+        auto dq = std::make_shared<Buf>(q);
+        int cur_L = -1, pages = 0, RC = 1;
+        std::shared_ptr<Buf> dpt;
+        for (const dq4s::Cell* x : mine) {
+            if (x->keys != cur_L) {  // one rotated page-table set per key count
+                cur_L = x->keys;
+                pages = static_cast<int>(cdiv(cur_L, wk::kKvPage));
+                RC = rotationCopies(regionBytes(cur_L), e.target, e.o.rot_cap);
+                std::vector<int> ptab(static_cast<std::size_t>(RC) * pages);
+                for (int r = 0; r < RC; ++r) {
+                    std::vector<int> perm(static_cast<std::size_t>(pages));
+                    std::iota(perm.begin(), perm.end(), r * pages);
+                    std::shuffle(perm.begin(), perm.end(), c.rng);
+                    std::copy(perm.begin(), perm.end(), ptab.begin() + static_cast<std::ptrdiff_t>(r) * pages);
+                }
+                dpt = std::make_shared<Buf>(ptab);
+            }
+            const int R = x->rows, s_a = x->s_ship, s_b = x->s, win = x->win;
+            const int ns_max = std::max(s_a, s_b);
+            auto dpos = std::make_shared<Buf>(x->pos);
+            auto ml = std::make_shared<Buf>(static_cast<std::size_t>(R) * ns_max * heads * 2 * 4);
+            auto acc = std::make_shared<Buf>(static_cast<std::size_t>(R) * ns_max * heads * hd * 4);
+            auto out = std::make_shared<Buf>(static_cast<std::size_t>(R) * heads * hd * 4);
+            const hip::Function fc = c.k.attn_combine;
+            const DevPtr kp = pk.p(), vp = pv.p(), skp = psk.p(), svp = psv.p(), qp = dq->p();
+            // one decode / verify attention call: the kernel over `ns` splits, then the combine over `nsc` (= ns; the planted
+            // mutant passes ns / 2)
+            auto launch = [&c, dpt, dpos, ml, acc, out, kp, vp, skp, svp, qp, fc, pages, RC, R, heads, nkv, qstride, win](hip::Function f, int ns,
+                                                                                                                       std::uint64_t r, int nsc) {
+                wk::KvArgs a{};
+                a.k = kp;
+                a.v = vp;
+                a.ks = skp;
+                a.vs = svp;
+                a.ptab = dpt->p() + (r % static_cast<std::uint64_t>(RC)) * static_cast<std::uint64_t>(pages) * 4;
+                a.win = win;
+                wk::AwGroups g{};
+                for (int i = 0; i < R; ++i) {
+                    g.first[i] = i;
+                    g.count[i] = 1;
+                }
+                hip::launch(f, {static_cast<unsigned>(nkv), static_cast<unsigned>(ns), static_cast<unsigned>(R)}, {256, 1, 1}, 0, c.s, qp, a, ml->p(),
+                            acc->p(), heads, nkv, qstride, dpos->p(), at::scale, DevPtr{0}, g);
+                const int hdim = hd;
+                hip::launch(fc, {static_cast<unsigned>(heads), static_cast<unsigned>(R), 1}, {256, 1, 1}, 0, c.s, ml->p(), acc->p(), qp, out->p(), heads,
+                            hdim, qstride, nsc);
+            };
+            Cell k;
+            k.ci = e.info("dq4s", kn, x->name,
+                          "heads" + std::to_string(heads) + "_kv" + std::to_string(nkv) + "_hd256_L" + std::to_string(x->keys) + "_rows" + x->rows_tag + "_splits" +
+                              std::to_string(s_a) + "to" + std::to_string(s_b));
+            k.ci.settings = e.settings(regionBytes(x->keys) * static_cast<std::uint64_t>(RC), RC) +
+                            ";kv=q4;kv_values=random_codes_f16_scales_0.12-0.25;split_a=" + std::to_string(s_a) + ";split_b=" + std::to_string(s_b) +
+                            ";rows=" + x->rows_tag + ";win=" + std::to_string(win) + ";same_partition=" + (x->same_partition ? "1" : "0");
+            k.ci.bytes = static_cast<double>(regionBytes(x->keys)) * x->keys / (static_cast<double>(cdiv(x->keys, wk::kKvPage)) * wk::kKvPage);
+            k.ci.launches_per_call = 2;
+            k.kernel = kn + "_s" + std::to_string(s_a);  // kernel + attn_combine over S_ship splits
+            k.fa = fk;
+            k.kernel_b = kn + "_s" + std::to_string(s_b);  // kernel + attn_combine over S splits
+            k.b_rule = "within 1e-2 rms + 1e-4 of";
+            k.geo = true;
+            k.ab_extra = {{"split_a", std::to_string(s_a)},     {"split_b", std::to_string(s_b)}, {"keys", std::to_string(x->keys)},
+                          {"rows", wb::json_string(x->rows_tag)}, {"model", wb::json_string(x->model)}, {"same_partition", x->same_partition ? "true" : "false"}};
+            k.call = [launch, s_a](hip::Function f, std::uint64_t r) { launch(f, s_a, r, s_a); };
+            k.call_b = [launch, fk, s_b](std::uint64_t r) { launch(fk, s_b, r, s_b); };
+            k.bitwise_b = [&c, launch, fk, out, s_a, s_b, R, heads, mut]() {
+                const std::size_t n = static_cast<std::size_t>(R) * heads * hd;
+                auto once = [&](int ns, int nsc) {
+                    out->fill(0x7f);
+                    launch(fk, ns, 0, nsc);
+                    c.sync();
+                    return out->down<float>(n);
+                };
+                const auto a = once(s_a, s_a), b = once(s_b, mut ? std::max(1, s_b / 2) : s_b);
+                double ss = 0;
+                for (const float v : a) ss += static_cast<double>(v) * v;
+                const double bound = 1e-2 * std::sqrt(ss / static_cast<double>(n)) + 1e-4;
+                std::size_t bad = 0;
+                for (std::size_t i = 0; i < n; ++i) bad += !(std::fabs(static_cast<double>(b[i]) - a[i]) <= bound);  // NaN counts as bad
+                return std::make_pair(n, bad);
+            };
+            runCellInObject(e, k);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ws4s (v0252-8sws, PLAN V1-88 on gfx1151: balance q8h / f16 control)
+// In-object A/B of the gfx1151 decode / verify attention SPLIT COUNT on the ws4 path: A = the shipping kernel (attn_ws4[_q8] for one
+// row, attn_ws4g<CG>[_q8] for a verify group) with today's launch (ws4s::plan(.., 64) == ops::chooseAttnDecode, pinned by
+// whirl-kt-bench-tests) + attn_combine over 64 partials; B = the bench-only entry <A>_ns<S> (the same impl with the split constant
+// S, kernels/gfx1151/attn_ws4.hip) with grid.y S + attn_combine over S. The cell table is kt_ws4s.h. Launch = the engine's
+// (src/model/qwen35/forward/attn.cpp): grid / block / groups of the plan, then attn_combine {heads, rows}.
+// Data: q8h = random int8 codes (-127..127) with f16 scales of random sign and magnitude 0.008..0.016 per 32 values (dequantized
+// values up to about +-2), f16 = randn; Q randn (the Hadamard rotation of q8h is in attn_prep, not in this kernel: the layout and
+// the instructions are the same as for any int8 data); page tables rotated over disjoint pool regions past the last-level cache
+// (kt rotation), rows at L - R .. L - 1. Check before timing (another split = another f32 combine order, never bitwise): every
+// combined value |B - A| <= 1e-2 rms(A) + 1e-4 (the attn family's tolerance, as lsplit / dq4s) - a failing cell writes no timing
+// row and is a FAIL. Then ABBA pairs in one object (Bench::runAB), the B/A median line and the judge line "B/A geometric mean g,
+// 95% interval [lo, hi]" (B < 1: S faster than 64).
+// Round 2 (v0252-8sws): q8 at S 8 / 16 pairs the PRODUCT entries attn_ws4[g<cg>]_q8_sp<S> (the balance / fast default on
+// gfx1151); WHIRL_KT_WS4S_TABLE=1 times the count the product rule picks (ops::ws4SplitCount) against 64, cells "<name>.table".
+// Env: WHIRL_KT_WS4S_MODELS / _KV / _L / _ROWS / _S / _AA / _TABLE (kt_ws4s.h); WHIRL_KT_WS4S_MUT=1: the check's B run combines only the
+// first half of its splits (a planted wrong combine): every cell must FAIL its tolerance row (the check is not vacuous).
+void benchWs4s(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "ws4s";
+    if (!c.fnOpt("attn_ws4") || !c.fnOpt("attn_ws4_q8") || !c.k.attn_combine) {
+        c.rep.skip("ws4s", "bench attn_ws4 split count", "kernel not in this code object (gfx1151 only)");
+        return;
+    }
+    std::string err;
+    const ws4s::Opts opts = ws4s::optsFromEnv([](const char* n) { return std::getenv(n); }, &err);
+    if (!err.empty()) {
+        Result r;
+        r.name = "bench ws4s: bad environment: " + err;
+        r.pass = false;
+        c.rep.add(r);
+        return;
+    }
+    const std::vector<ws4s::Cell> cells = ws4s::cells(opts);
+    const bool mut = std::getenv("WHIRL_KT_WS4S_MUT") != nullptr;
+    std::printf("   ws4s: %zu cells%s\n", cells.size(), mut ? ", planted wrong combine (WHIRL_KT_WS4S_MUT)" : "");
+    constexpr int hd = ws4s::kHd;
+    for (const ws4s::Shape& sh : ws4s::kShapes)
+        for (const char* kvk : ws4s::kKvKinds) {
+            const std::string kv = kvk;
+            std::vector<const ws4s::Cell*> mine;
+            for (const ws4s::Cell& x : cells)
+                if (x.model == sh.model && x.kv == kv) mine.push_back(&x);
+            if (mine.empty()) continue;
+            const bool q8 = kv == "q8h";
+            const int heads = sh.heads, nkv = sh.nkv, row = nkv * hd, qstride = 2 * hd;
+            const std::size_t ebytes = q8 ? 1 : 2;
+            // K + V bytes of one rotation region of L keys (whole pages), with the q8 scales
+            auto regionBytes = [row, q8, ebytes](int L) {
+                const std::uint64_t per_pos = static_cast<std::uint64_t>(row) * ebytes + (q8 ? static_cast<std::uint64_t>(row) / 32 * 2 : 0);
+                return static_cast<std::uint64_t>(cdiv(L, wk::kKvPage)) * wk::kKvPage * per_pos * 2;
+            };
+            std::uint64_t max_pages = 0;
+            for (const ws4s::Cell* x : mine) {
+                const std::uint64_t pg = static_cast<std::uint64_t>(cdiv(x->keys, wk::kKvPage));
+                max_pages = std::max<std::uint64_t>(max_pages, pg * static_cast<std::uint64_t>(rotationCopies(regionBytes(x->keys), e.target, e.o.rot_cap)));
+            }
+            const std::size_t pool_el = static_cast<std::size_t>(max_pages) * wk::kKvPage * row;
+            Buf pk(pool_el * ebytes), pv(pool_el * ebytes), psk(q8 ? pool_el / 32 * 2 : 2), psv(q8 ? pool_el / 32 * 2 : 2);
+            {
+                constexpr std::size_t kChunk = std::size_t{1} << 22;  // elements per uploaded chunk (repeated over the pool)
+                std::vector<std::uint8_t> ck(kChunk * ebytes), cv(kChunk * ebytes);
+                if (q8) {
+                    for (auto* v : {&ck, &cv})
+                        for (auto& b : *v) {
+                            const std::uint8_t y = static_cast<std::uint8_t>(c.rng());
+                            b = y == 0x80 ? 0x81 : y;
+                        }
+                } else {
+                    const auto a = c.randn(kChunk), b = c.randn(kChunk);
+                    for (std::size_t i = 0; i < kChunk; ++i) {
+                        const std::uint16_t x = f2h(a[i]), y = f2h(b[i]);
+                        std::memcpy(&ck[i * 2], &x, 2);
+                        std::memcpy(&cv[i * 2], &y, 2);
+                    }
+                }
+                std::vector<std::uint16_t> sk(kChunk / 32), sv(kChunk / 32);
+                std::uniform_real_distribution<float> sc(0.008f, 0.016f);
+                for (auto* v : {&sk, &sv})
+                    for (auto& y : *v) y = f2h((c.rng() & 1 ? 1.f : -1.f) * sc(c.rng));
+                for (std::size_t off = 0; off < pool_el; off += kChunk) {
+                    const std::size_t nn = std::min(kChunk, pool_el - off);
+                    hip::upload(pk.p() + off * ebytes, ck.data(), nn * ebytes);
+                    hip::upload(pv.p() + off * ebytes, cv.data(), nn * ebytes);
+                    if (q8) {
+                        hip::upload(psk.p() + off / 32 * 2, sk.data(), nn / 32 * 2);
+                        hip::upload(psv.p() + off / 32 * 2, sv.data(), nn / 32 * 2);
+                    }
+                }
+                hip::sync();
+            }
+            const std::vector<float> q = c.randn(static_cast<std::size_t>(ws4s::kMaxRows) * heads * qstride);
+            auto dq = std::make_shared<Buf>(q);
+            int cur_L = -1, pages = 0, RC = 1;
+            std::shared_ptr<Buf> dpt;
+            for (const ws4s::Cell* x : mine) {
+                if (x->keys != cur_L) {  // one rotated page-table set per key count
+                    cur_L = x->keys;
+                    pages = static_cast<int>(cdiv(cur_L, wk::kKvPage));
+                    RC = rotationCopies(regionBytes(cur_L), e.target, e.o.rot_cap);
+                    std::vector<int> ptab(static_cast<std::size_t>(RC) * pages);
+                    for (int r = 0; r < RC; ++r) {
+                        std::vector<int> perm(static_cast<std::size_t>(pages));
+                        std::iota(perm.begin(), perm.end(), r * pages);
+                        std::shuffle(perm.begin(), perm.end(), c.rng);
+                        std::copy(perm.begin(), perm.end(), ptab.begin() + static_cast<std::ptrdiff_t>(r) * pages);
+                    }
+                    dpt = std::make_shared<Buf>(ptab);
+                }
+                const hip::Function fa = c.fnOpt(x->kernel_a), fb = c.fnOpt(x->kernel_b);
+                if (!fa || !fb) {
+                    Result r;
+                    r.name = "bench ws4s " + x->name + ": kernel " + (!fa ? x->kernel_a : x->kernel_b) + " not in this code object";
+                    r.pass = false;
+                    c.rep.add(r);
+                    continue;
+                }
+                const int R = x->rows, s_a = x->s_ship, s_b = x->s, win = x->win;
+                const int ns_max = std::max(s_a, s_b);
+                auto dpos = std::make_shared<Buf>(x->pos);
+                auto ml = std::make_shared<Buf>(static_cast<std::size_t>(R) * ns_max * heads * 2 * 4);
+                auto acc = std::make_shared<Buf>(static_cast<std::size_t>(R) * ns_max * heads * hd * 4);
+                auto out = std::make_shared<Buf>(static_cast<std::size_t>(R) * heads * hd * 4);
+                const hip::Function fc = c.k.attn_combine;
+                const DevPtr kp = pk.p(), vp = pv.p(), skp = q8 ? psk.p() : DevPtr{0}, svp = q8 ? psv.p() : DevPtr{0}, qp = dq->p();
+                // one decode / verify attention call: kernel f with plan p, then the combine over `nsc` (= p.gy; the planted mutant
+                // passes p.gy / 2)
+                auto launch = [&c, dpt, dpos, ml, acc, out, kp, vp, skp, svp, qp, fc, pages, RC, R, heads, nkv, qstride, win](hip::Function f, const ws4s::Plan& p,
+                                                                                                                       std::uint64_t r, int nsc) {
+                    wk::KvArgs a{};
+                    a.k = kp;
+                    a.v = vp;
+                    a.ks = skp;
+                    a.vs = svp;
+                    a.ptab = dpt->p() + (r % static_cast<std::uint64_t>(RC)) * static_cast<std::uint64_t>(pages) * 4;
+                    a.win = win;
+                    wk::AwGroups g{};
+                    for (std::size_t i = 0; i < p.groups.size(); ++i) {
+                        g.first[i] = p.groups[i][0];
+                        g.count[i] = p.groups[i][1];
+                    }
+                    hip::launch(f, {p.gx, p.gy, p.gz}, {p.block, 1, 1}, 0, c.s, qp, a, ml->p(), acc->p(), heads, nkv, qstride, dpos->p(), at::scale,
+                                DevPtr{0}, g);
+                    const int hdim = hd;
+                    hip::launch(fc, {static_cast<unsigned>(heads), static_cast<unsigned>(R), 1}, {256, 1, 1}, 0, c.s, ml->p(), acc->p(), qp, out->p(), heads,
+                                hdim, qstride, nsc);
+                };
+                Cell k;
+                k.ci = e.info("ws4s", x->kernel_a, x->name,
+                              "heads" + std::to_string(heads) + "_kv" + std::to_string(nkv) + "_hd256_L" + std::to_string(x->keys) + "_rows" + x->rows_tag +
+                                  "_splits" + std::to_string(s_a) + "to" + std::to_string(s_b));
+                k.ci.settings = e.settings(regionBytes(x->keys) * static_cast<std::uint64_t>(RC), RC) +
+                                (q8 ? ";kv=q8h;kv_values=random_int8_f16_scales_0.008-0.016" : ";kv=f16;kv_values=randn") + ";split_a=" + std::to_string(s_a) +
+                                ";split_b=" + std::to_string(s_b) + ";rows=" + x->rows_tag + ";win=" + std::to_string(win) +
+                                ";same_partition=" + (x->same_partition ? "1" : "0");
+                k.ci.bytes = static_cast<double>(regionBytes(x->keys)) * x->keys / (static_cast<double>(cdiv(x->keys, wk::kKvPage)) * wk::kKvPage);
+                k.ci.launches_per_call = 2;
+                k.kernel = x->kernel_a + "_s" + std::to_string(s_a);    // shipping kernel + attn_combine over 64 splits
+                k.fa = fa;
+                k.kernel_b = x->kernel_b + "_s" + std::to_string(s_b);  // bench entry + attn_combine over S splits
+                k.b_rule = "within 1e-2 rms + 1e-4 of";
+                k.geo = true;
+                k.ab_extra = {{"split_a", std::to_string(s_a)},     {"split_b", std::to_string(s_b)}, {"keys", std::to_string(x->keys)},
+                              {"rows", wb::json_string(x->rows_tag)}, {"model", wb::json_string(x->model)}, {"kv", wb::json_string(x->kv)},
+                              {"same_partition", x->same_partition ? "true" : "false"}};
+                const ws4s::Plan pa = x->pa, pb = x->pb;
+                k.call = [launch, pa](hip::Function f, std::uint64_t r) { launch(f, pa, r, static_cast<int>(pa.gy)); };
+                k.call_b = [launch, fb, pb](std::uint64_t r) { launch(fb, pb, r, static_cast<int>(pb.gy)); };
+                k.bitwise_b = [&c, launch, fa, fb, pa, pb, out, R, heads, mut]() {
+                    const std::size_t n = static_cast<std::size_t>(R) * heads * hd;
+                    auto once = [&](hip::Function f, const ws4s::Plan& p, int nsc) {
+                        out->fill(0x7f);
+                        launch(f, p, 0, nsc);
+                        c.sync();
+                        return out->down<float>(n);
+                    };
+                    const auto a = once(fa, pa, static_cast<int>(pa.gy)), b = once(fb, pb, mut ? std::max(1, static_cast<int>(pb.gy) / 2) : static_cast<int>(pb.gy));
+                    double ss = 0;
+                    for (const float v : a) ss += static_cast<double>(v) * v;
+                    const double bound = 1e-2 * std::sqrt(ss / static_cast<double>(n)) + 1e-4;
+                    std::size_t bad = 0;
+                    for (std::size_t i = 0; i < n; ++i) bad += !(std::fabs(static_cast<double>(b[i]) - a[i]) <= bound);  // NaN counts as bad
+                    return std::make_pair(n, bad);
+                };
+                runCellInObject(e, k);
+            }
+        }
+}
+
+// ---------------------------------------------------------------- w4a4p (v0252-w4a4, PLAN V1-144 kill-screen K1, gfx1151)
+// SPEED PROBE of a W4A4 prefill GEMM (bench-only entries of kernels/gfx1151/gemm_w4a4p.hip; CPU side kt_w4a4p.h). Three parts,
+// all in one process so every ratio is same-run:
+//   reg   in-object A/B of register-only WMMA rate probes: A = w4a4p_reg_f16, B = iu8 / iu8 + per-32 fold / iu4 / iu4 + fold
+//         (P1a's probe set re-run; TOPS from flops = kt_w4a4p.h regOps())
+//   gemm  per Swift dense shape (kt_w4a4p.h kSwift, real blk.0 / blk.3 tensors with --mx, else synthetic MXFP4) and token count:
+//         A = the shipped gemmfq_t2_mxfp4 (f16 activations, MXFP4 decoded in the loop; checked vs the CPU f16 product), B = each
+//         w4a4p_gemm_* (int4 weights = the MXFP4 codes re-quantized by the LUT form, int4 activations per 32 from the same f16 X);
+//         B checked against its own CPU reference (i4: exact int dot; i4f / i4fb: within 8 f32 ulps of the exact fold), then
+//         ABBA pairs; the ab_ratio row carries the geometric mean and its 95 % interval
+//   quant the activation producer w4a4p_quant_x (f16 -> int4 + f32 scale per 32) at K 5120 / 6144 / 17408, codes and scales
+//         bitwise == the CPU quantizer
+// and, when WHIRL_KT_W4A4P_SHARE gives the measured GEMM share per token count, one projection line per GEMM variant
+// (kt_w4a4p.h project(): R = A-time-weighted B / A over the 7 shapes x launches per forward, producer share, saved fraction and
+// pp gain with the interval from the pairs' own noise; verdict GAIN / LOSS / OPEN from the interval alone, ADR-0019).
+// Env: WHIRL_KT_W4A4P_N (token counts, default 2048), _SHAPES (kSwift names), _GEMMS (kGemms names), _REG=0 / _QUANT=0 (skip a
+// part), _HEAT_S (seconds of untimed A launches right before each A/B: the sustained state; default 0 = burst), _SHARE
+// ("2048:0.864,8192:0.851"), _MUT=1 (the B check compares against the NEXT token's reference: every gemm cell must FAIL - the
+// check is not vacuous).
+std::vector<std::string> w4pEnvNames(const char* name) {
+    std::vector<std::string> v;
+    if (const char* s = std::getenv(name)) {
+        std::string cur;
+        for (const char* p = s;; ++p) {
+            if (*p == ',' || *p == '\0') {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+                if (*p == '\0') break;
+            } else {
+                cur += *p;
+            }
+        }
+    }
+    return v;
+}
+bool w4pPick(const std::vector<std::string>& sel, const std::string& n) { return sel.empty() || std::find(sel.begin(), sel.end(), n) != sel.end(); }
+
+void benchW4a4p(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "w4a4p";
+    if (c.mod.arch() != hip::Arch::gfx1151 || !c.fnOpt("w4a4p_gemm_i4")) {
+        c.rep.skip("w4a4p", "bench w4a4p", "the W4A4 probe entries exist only in the gfx1151 code object");
+        return;
+    }
+    const std::vector<int> ns = ws4rEnvList("WHIRL_KT_W4A4P_N", {2048});
+    const std::vector<std::string> shapes = w4pEnvNames("WHIRL_KT_W4A4P_SHAPES"), gemms = w4pEnvNames("WHIRL_KT_W4A4P_GEMMS");
+    const char* heat_env = std::getenv("WHIRL_KT_W4A4P_HEAT_S");
+    const double heat_s = heat_env ? std::atof(heat_env) : 0.0;
+    const bool mut = std::getenv("WHIRL_KT_W4A4P_MUT") && std::string(std::getenv("WHIRL_KT_W4A4P_MUT")) == "1";
+    const bool do_reg = !(std::getenv("WHIRL_KT_W4A4P_REG") && std::string(std::getenv("WHIRL_KT_W4A4P_REG")) == "0");
+    const bool do_quant = !(std::getenv("WHIRL_KT_W4A4P_QUANT") && std::string(std::getenv("WHIRL_KT_W4A4P_QUANT")) == "0");
+    std::vector<std::pair<int, double>> shares;
+    for (const std::string& s : w4pEnvNames("WHIRL_KT_W4A4P_SHARE")) {
+        const std::size_t p = s.find(':');
+        if (p != std::string::npos) shares.push_back({std::atoi(s.substr(0, p).c_str()), std::atof(s.substr(p + 1).c_str())});
+    }
+    const std::string st = heat_s > 0 ? "sustained" : "burst";
+    std::printf("   w4a4p: SPEED PROBE (bench-only entries, no product path); state %s%s; tokens", st.c_str(),
+                heat_s > 0 ? (" (" + std::to_string(heat_s) + " s of A before each pair)").c_str() : "");
+    for (const int n : ns) std::printf(" %d", n);
+    std::printf("%s\n", mut ? "; WHIRL_KT_W4A4P_MUT: planted wrong B reference (every gemm cell must FAIL)" : "");
+    // sustained state: untimed A launches for heat_s seconds right before the timed pairs
+    auto heater = [&c, heat_s](std::function<void(std::uint64_t)> call) -> std::function<void()> {
+        if (heat_s <= 0) return {};
+        return [&c, heat_s, call]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::uint64_t r = 0;
+            while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < heat_s) {
+                for (int i = 0; i < 8; ++i) call(r++);
+                c.sync();
+            }
+        };
+    };
+
+    // ---- part 1: register-rate probes
+    if (do_reg) {
+        const hip::Function fa = c.fnOpt(w4a4p::kRegA);
+        std::vector<std::uint16_t> hsrc(128 * 16);
+        {
+            const std::vector<float> r = c.randn(hsrc.size(), 0.5f);
+            for (std::size_t i = 0; i < hsrc.size(); ++i) hsrc[i] = f2h(r[i]);
+        }
+        std::vector<std::int32_t> isrc(128 * 4);
+        {
+            const std::vector<float> r = c.randn(isrc.size() * 4, 40.0f);
+            for (std::size_t i = 0; i < isrc.size(); ++i) {
+                std::uint32_t u = 0;
+                for (int b = 0; b < 4; ++b) u |= (static_cast<std::uint32_t>(static_cast<int>(std::fmax(-127.f, std::fmin(127.f, r[i * 4 + b])))) & 255u) << (8 * b);
+                isrc[i] = static_cast<std::int32_t>(u);
+            }
+        }
+        std::vector<float> scs(128);
+        for (std::size_t i = 0; i < scs.size(); ++i) scs[i] = 0.5f + static_cast<float>(i) / 128.f;
+        Buf srch(hsrc), srci(isrc), scb(scs), out(static_cast<std::size_t>(w4a4p::kRegBlocks) * 256 * 4);
+        const std::size_t nout = static_cast<std::size_t>(w4a4p::kRegBlocks) * 256;
+        auto finite = [](const std::vector<float>& y) {
+            std::size_t bad = 0;
+            for (const float v : y) bad += !std::isfinite(v);
+            return bad;
+        };
+        for (const char* bn : w4a4p::kRegB) {
+            const hip::Function fb = c.fnOpt(bn);
+            if (!fa || !fb) {
+                Result r;
+                r.name = std::string("bench w4a4p: ") + (!fa ? w4a4p::kRegA : bn) + " not in this code object";
+                r.pass = false;
+                c.rep.add(r);
+                continue;
+            }
+            Cell k;
+            k.ci = e.info("w4a4p", w4a4p::kRegA, std::string("reg.") + (bn + 10) + "." + st, "reg" + std::to_string(w4a4p::kRegBlocks) + "x256");
+            k.ci.settings = e.settings0 + ";reg_blocks=" + std::to_string(w4a4p::kRegBlocks) + ";reg_iters=" + std::to_string(w4a4p::kRegIters) +
+                            ";heat_s=" + std::to_string(heat_s);
+            k.ci.flops = w4a4p::regOps();
+            k.kernel = w4a4p::kRegA;
+            k.kernel_b = bn;
+            k.fa = fa;
+            k.call = [&c, &srch, &out](hip::Function f, std::uint64_t) {
+                hip::launch(f, {static_cast<unsigned>(w4a4p::kRegBlocks), 1, 1}, {256, 1, 1}, 0, c.s, srch.p(), out.p(), w4a4p::kRegIters);
+            };
+            k.call_b = [&c, &srci, &scb, &out, fb](std::uint64_t) {
+                hip::launch(fb, {static_cast<unsigned>(w4a4p::kRegBlocks), 1, 1}, {256, 1, 1}, 0, c.s, srci.p(), scb.p(), out.p(), w4a4p::kRegIters);
+            };
+            k.run = [&c, &k, &out, nout](hip::Function f) {
+                out.fill(0xff);
+                k.call(f, 0);
+                c.sync();
+                return out.down<float>(nout);
+            };
+            k.verify = [finite](const std::vector<float>& y) {
+                Result r;
+                r.kind = Kind::invariant;
+                r.n = y.size();
+                r.mismatches = finite(y);
+                r.pass = r.n > 0 && r.mismatches == 0;
+                r.name = "register rate probe: output finite (no reference: a rate probe)";
+                return r;
+            };
+            k.bitwise_b = [&c, &k, &out, nout, finite]() -> std::pair<std::size_t, std::size_t> {
+                out.fill(0xff);
+                k.call_b(0);
+                c.sync();
+                return {nout, finite(out.down<float>(nout))};
+            };
+            k.b_rule = "finite (rate probe)";
+            k.geo = true;
+            k.pre_time = heater([&k, fa](std::uint64_t r) { k.call(fa, r); });
+            runCell(e, k);
+        }
+    }
+
+    // ---- part 3 first in the data, timed last: producer medians per (K, n) for the projection
+    std::map<std::pair<int, int>, double> prod_us;
+    // ---- part 2: GEMM cells
+    std::map<std::pair<std::string, int>, std::vector<w4a4p::CellR>> proj;  // (variant, n) -> cells
+    const hip::Function fq = c.fnOpt("gemmfq_t2_mxfp4");
+    std::size_t t2 = 0;
+    for (std::size_t i = 0; i < wk::kGemmFqNames.size(); ++i)
+        if (std::string(wk::kGemmFqNames[i]) == "t2") t2 = i;
+    const wk::GemmCfg ga = wk::kGemmFqCfgs[t2];
+    if (!fq) {
+        Result r;
+        r.name = "bench w4a4p: gemmfq_t2_mxfp4 (the shipped f16 GEMM, side A) not in this code object";
+        r.pass = false;
+        c.rep.add(r);
+    }
+    const whirl::gguf::File* gf = c.open(c.models.mx);
+    for (const w4a4p::Shape& sh : w4a4p::kSwift) {
+        if (!fq || !w4pPick(shapes, sh.name)) continue;
+        HostMat m;
+        std::string label = "synthetic";
+        if (gf && gf->tensor(sh.tensor)) {
+            m = loadMat(*gf, sh.tensor);
+            label = "swift";
+            if (m.type != QType::mxfp4 || m.nrows != sh.rows || m.ncols != sh.k) {
+                std::printf("   w4a4p: %s is not MXFP4 %d x %d in this model: synthetic MXFP4 of the shape instead\n", sh.tensor, sh.rows, sh.k);
+                label = "synthetic";
+            }
+        }
+        if (label == "synthetic") m = randomMat(c, QType::mxfp4, sh.rows, sh.k);
+        const int rows = sh.rows, K = sh.k;
+        const std::size_t wq_bytes = static_cast<std::size_t>(rows) * K / 2, nsc = static_cast<std::size_t>(K) / 32;
+        std::vector<std::uint8_t> wcat(wq_bytes + static_cast<std::size_t>(rows) * nsc * 4);
+        std::vector<float> wsc(static_cast<std::size_t>(rows) * nsc);
+        for (int r = 0; r < rows; ++r)
+            w4a4p::mxRowToI4(m.data.data() + static_cast<std::size_t>(r) * m.row_bytes, K, wcat.data() + static_cast<std::size_t>(r) * (K / 2),
+                             wsc.data() + static_cast<std::size_t>(r) * nsc);
+        std::memcpy(wcat.data() + wq_bytes, wsc.data(), wsc.size() * 4);
+        const DevCopies wa = upload(e, m.data), wb4 = upload(e, wcat);
+        const std::uint64_t rb = m.row_bytes;
+        const int cr = 64, ct = 8;  // A check (as fdq)
+        for (const int n : ns) {
+            if (!w4a4p::shapeOk(rows, K, n)) {
+                c.rep.skip("w4a4p", std::string("bench w4a4p ") + sh.name + " n" + std::to_string(n), "shape does not divide the probe tile");
+                continue;
+            }
+            const std::vector<float> x = c.randn(static_cast<std::size_t>(n) * K);
+            std::vector<std::uint16_t> xh(x.size());
+            std::vector<float> xf(x.size());
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                xh[i] = f2h(x[i]);
+                xf[i] = h2f(xh[i]);
+            }
+            std::vector<std::uint8_t> xq(static_cast<std::size_t>(n) * K / 2);
+            std::vector<float> xs(static_cast<std::size_t>(n) * nsc);
+            for (int t = 0; t < n; ++t)
+                w4a4p::quantRow(xf.data() + static_cast<std::size_t>(t) * K, K, xq.data() + static_cast<std::size_t>(t) * (K / 2),
+                                xs.data() + static_cast<std::size_t>(t) * nsc);
+            Buf x16(xh), xqd(xq), xsd(xs), y(static_cast<std::size_t>(n) * rows * 4);
+            // checked outputs of B: the first and the last 128 rows x the first and the last 16 tokens (first / last tiles, all of K)
+            std::vector<int> crow, ctok;
+            for (int r = 0; r < 128; ++r) crow.push_back(r);
+            for (int r = rows - 128; r < rows; ++r) crow.push_back(r);
+            for (int t = 0; t < 16; ++t) ctok.push_back(t);
+            for (int t = n - 16; t < n; ++t) ctok.push_back(t);
+            for (const w4a4p::Gemm& gv : w4a4p::kGemms) {
+                if (!w4pPick(gemms, gv.name)) continue;
+                const hip::Function fb = c.fnOpt(gv.name);
+                if (!fb) {
+                    Result r;
+                    r.name = std::string("bench w4a4p: ") + gv.name + " not in this code object";
+                    r.pass = false;
+                    c.rep.add(r);
+                    continue;
+                }
+                Cell k;
+                k.ci = e.info("w4a4p", "gemmfq_t2_mxfp4", label + "." + sh.name + ".n" + std::to_string(n) + "." + (gv.name + 6) + "." + st,
+                              shapeStr(rows, K));
+                k.ci.settings = e.settings(static_cast<std::uint64_t>(wa.n()) * m.data.size(), wa.n()) + ";b_rot_copies=" + std::to_string(wb4.n()) +
+                                ";heat_s=" + std::to_string(heat_s);
+                k.ci.flops = 2.0 * n * rows * K;
+                k.kernel = "gemmfq_t2_mxfp4";
+                k.kernel_b = gv.name;
+                k.fa = fq;
+                k.call = [&c, &wa, &x16, &y, ga, rb, K, rows, n](hip::Function f, std::uint64_t r) {
+                    hip::launch(f, {cdiv(n, ga.bn), cdiv(rows, ga.bm), 1}, {static_cast<unsigned>(ga.nth), 1, 1}, 0, c.s, wa.at(r), rb, x16.p(), y.p(), K,
+                                rows, n, 0);
+                };
+                const DevPtr wsoff = static_cast<DevPtr>(wq_bytes);
+                const unsigned gx = static_cast<unsigned>(n / gv.bn), gy = static_cast<unsigned>(rows / gv.bm);
+                k.call_b = [&c, &wb4, &xqd, &xsd, &y, fb, wsoff, gx, gy, K, rows, n](std::uint64_t r) {
+                    const DevPtr w = wb4.at(r);
+                    hip::launch(fb, {gx, gy, 1}, {256, 1, 1}, 0, c.s, w, static_cast<DevPtr>(w + wsoff), xqd.p(), xsd.p(), y.p(), K, rows, n);
+                };
+                k.run = [&c, &k, &y, n, rows, cr, ct](hip::Function f) {
+                    y.fill(0xff);
+                    k.call(f, 0);
+                    c.sync();
+                    const auto all = y.down<float>(static_cast<std::size_t>(n) * rows);
+                    std::vector<float> got;
+                    for (int t = 0; t < ct && t < n; ++t)
+                        got.insert(got.end(), all.begin() + static_cast<std::ptrdiff_t>(t) * rows, all.begin() + static_cast<std::ptrdiff_t>(t) * rows + cr);
+                    return got;
+                };
+                k.verify = [&m, &xh, cr, ct, K, n](const std::vector<float>& got) {
+                    const int tt = std::min(ct, n);
+                    std::vector<float> wf(static_cast<std::size_t>(cr) * K);
+                    std::vector<std::uint16_t> wh(static_cast<std::size_t>(K));
+                    for (int r = 0; r < cr; ++r) {
+                        ref::dequantRowF16(m.type, m.data.data() + static_cast<std::size_t>(r) * m.row_bytes, K, wh.data());
+                        for (int q = 0; q < K; ++q) wf[static_cast<std::size_t>(r) * K + q] = h2f(wh[static_cast<std::size_t>(q)]);
+                    }
+                    std::vector<float> xa(static_cast<std::size_t>(tt) * K);
+                    for (std::size_t i = 0; i < xa.size(); ++i) xa[i] = h2f(xh[i]);
+                    std::vector<double> ry, rs;
+                    ref::gemvF64(wf, cr, K, xa.data(), tt, K, ry, rs);
+                    return cmpTol("vs CPU (" + std::to_string(cr) + " rows x " + std::to_string(tt) + " tokens)", got, ry, rs, 1e-4, 1e-6);
+                };
+                const bool fold = gv.fold;
+                k.bitwise_b = [&c, &k, &y, &wcat, &wsc, &xq, &xs, &crow, &ctok, fold, mut, n, rows, K, nsc, gv]() -> std::pair<std::size_t, std::size_t> {
+                    y.fill(0x7f);
+                    k.call_b(0);
+                    c.sync();
+                    const std::vector<float> all = y.down<float>(static_cast<std::size_t>(n) * rows);
+                    std::size_t cnt = 0, bad = 0, notbits = 0;
+                    for (const int t0 : ctok) {
+                        const int t = mut ? (t0 + 1) % n : t0;  // planted: the next token's reference
+                        const std::uint8_t* xr = xq.data() + static_cast<std::size_t>(t) * (K / 2);
+                        const float* xsr = xs.data() + static_cast<std::size_t>(t) * nsc;
+                        for (const int r : crow) {
+                            const std::uint8_t* wr = wcat.data() + static_cast<std::size_t>(r) * (K / 2);
+                            const float* wsr = wsc.data() + static_cast<std::size_t>(r) * nsc;
+                            const float got = all[static_cast<std::size_t>(t0) * rows + r];
+                            ++cnt;
+                            if (!fold) {
+                                bad += !(got == static_cast<float>(w4a4p::refI4(wr, xr, K)));
+                            } else {
+                                double yd, sc;
+                                w4a4p::refFoldF64(wr, wsr, xr, xsr, K, yd, sc, gv.fg);
+                                bad += !(std::fabs(static_cast<double>(got) - yd) <= 8.0 * 1.1920929e-7 * sc + 1e-30);
+                                const float f32 = w4a4p::refFoldF32(wr, wsr, xr, xsr, K, gv.fg);
+                                notbits += std::memcmp(&f32, &got, 4) != 0;
+                            }
+                        }
+                    }
+                    if (fold) std::printf("   %s: %zu of %zu checked outputs differ in bits from the CPU f32 emulation of the fold (information)\n", gv.name, notbits, cnt);
+                    return {cnt, bad};
+                };
+                k.b_rule = fold ? (gv.fg == 4 ? "within 8 f32 ulps of the term scale of the exact per-128 fold (CPU, int4 W x int4 X)" : "within 8 f32 ulps of the term scale of the exact per-32 fold (CPU, int4 W x int4 X)") : "== the exact int4 x int4 dot (CPU)";
+                k.geo = true;
+                AbStats ab;
+                k.ab_out = &ab;
+                k.ab_extra.push_back({"probe", wb::json_string("w4a4p")});
+                k.ab_extra.push_back({"launches_per_forward", std::to_string(sh.n)});
+                k.ab_extra.push_back({"state", wb::json_string(st)});
+                k.pre_time = heater([&k, fq](std::uint64_t r) { k.call(fq, r); });
+                runCell(e, k);
+                if (ab.pairs > 0 && ab.ratio.ok()) {
+                    const dq4s::GeoCi g = dq4s::geoCi(ab.ratio.samples);
+                    proj[{gv.name, n}].push_back({ab.a.st.median, g.g, 0.5 * (g.hi - g.lo), sh.n});
+                }
+            }
+        }
+    }
+
+    // ---- part 3: the activation producer
+    if (do_quant) {
+        const hip::Function fp = c.fnOpt("w4a4p_quant_x");
+        for (const w4a4p::ProdShape& ps : w4a4p::kProd) {
+            for (const int n : ns) {
+                if (!fp) break;
+                const int K = ps.k;
+                const std::size_t nblk = static_cast<std::size_t>(n) * K / 32;
+                const std::vector<float> x = c.randn(static_cast<std::size_t>(n) * K);
+                std::vector<std::uint16_t> xh(x.size());
+                std::vector<float> xf(x.size());
+                for (std::size_t i = 0; i < x.size(); ++i) {
+                    xh[i] = f2h(x[i]);
+                    xf[i] = h2f(xh[i]);
+                }
+                std::vector<std::uint8_t> qref(nblk * 16);
+                std::vector<float> sref(nblk);
+                w4a4p::quantRow(xf.data(), static_cast<int>(static_cast<std::size_t>(n) * K), qref.data(), sref.data());  // rows are whole blocks
+                Buf x16(xh), xqd(nblk * 16), xsd(nblk * 4);
+                Cell k;
+                k.ci = e.info("w4a4p", "w4a4p_quant_x", "quant.k" + std::to_string(K) + ".n" + std::to_string(n) + "." + st, shapeStr(n, K));
+                k.ci.settings = e.settings0 + ";heat_s=" + std::to_string(heat_s);
+                k.ci.bytes = static_cast<double>(n) * K * 2 + static_cast<double>(nblk) * 20;
+                k.kernel = "w4a4p_quant_x";
+                k.fa = fp;
+                const int nb = static_cast<int>(nblk);
+                k.call = [&c, &x16, &xqd, &xsd, nb](hip::Function f, std::uint64_t) {
+                    hip::launch(f, {cdiv(nb, 256), 1, 1}, {256, 1, 1}, 0, c.s, x16.p(), xqd.p(), xsd.p(), nb);
+                };
+                k.run = [&c, &k, &xqd, &xsd, nblk](hip::Function f) {
+                    xqd.fill(0xee);
+                    xsd.fill(0xff);
+                    k.call(f, 0);
+                    c.sync();
+                    std::vector<float> o = xsd.down<float>(nblk);
+                    const std::vector<std::uint8_t> q = xqd.down<std::uint8_t>(nblk * 16);
+                    for (const std::uint8_t b : q) o.push_back(static_cast<float>(b));
+                    return o;
+                };
+                k.verify = [&qref, &sref, nblk](const std::vector<float>& o) {
+                    Result r;
+                    r.kind = Kind::exact;
+                    r.n = o.size();
+                    std::size_t bad = o.size() == nblk * 17 ? 0 : o.size() + 1;
+                    for (std::size_t i = 0; i < nblk && bad == 0; ++i) bad += std::memcmp(&o[i], &sref[i], 4) != 0;
+                    for (std::size_t i = 0; i < nblk * 16 && o.size() == nblk * 17; ++i) bad += o[nblk + i] != static_cast<float>(qref[i]);
+                    r.mismatches = bad;
+                    r.pass = bad == 0;
+                    r.name = "codes and scales bitwise == the CPU quantizer (amax / 7, rint, clamp -7..7)";
+                    return r;
+                };
+                CellStats cs;
+                k.cs_out = &cs;
+                runCell(e, k);
+                if (cs.ok()) prod_us[{K, n}] = cs.st.median;
+            }
+        }
+    }
+
+    // ---- projection (needs the measured GEMM share per token count)
+    for (const auto& [key, cells] : proj) {
+        const int n = key.second;
+        double f = 0;
+        for (const auto& s : shares)
+            if (s.first == n) f = s.second;
+        double pu = 0;
+        bool have_p = true;
+        for (const w4a4p::ProdShape& ps : w4a4p::kProd) {
+            const auto it = prod_us.find({ps.k, n});
+            if (it == prod_us.end()) have_p = false;
+            else pu += ps.n * it->second;
+        }
+        const int nshape = static_cast<int>(cells.size());
+        const int want = static_cast<int>(sizeof(w4a4p::kSwift) / sizeof(w4a4p::kSwift[0]));
+        if (f <= 0 || nshape != want) {
+            std::printf("   w4a4p projection %s n%d: not computed (%s)\n", key.first.c_str(), n,
+                        f <= 0 ? "no WHIRL_KT_W4A4P_SHARE for this token count" : (std::to_string(nshape) + " of 7 shapes timed").c_str());
+            continue;
+        }
+        const w4a4p::Projection p = w4a4p::project(cells, have_p ? pu : 0.0, f);
+        std::printf("   w4a4p projection %s n%d %s: R (B/A, A-time weighted, 7 shapes) %.4f +- %.4f; producer %s%.4f of GEMM time; GEMM share %.3f -> "
+                    "prefill time saved %+.2f %% [%+.2f, %+.2f], pp gain %+.2f %% [%+.2f, %+.2f] -> %s\n",
+                    key.first.c_str(), n, st.c_str(), p.R, p.R_half, have_p ? "" : "(not timed: 0) ", p.P, f, 100 * p.saved, 100 * p.saved_lo,
+                    100 * p.saved_hi, 100 * p.gain, 100 * p.gain_lo, 100 * p.gain_hi, w4a4p::verdict(p).c_str());
+        wb::Row r;
+        r.tool = "whirl-kernel-test";
+        r.tool_ver = e.o.tool_ver;
+        r.component = "K-w4a4p";
+        r.cell = "projection." + key.first + ".n" + std::to_string(n) + "." + st;
+        r.metric = "kern.w4a4p.projection_gain";
+        r.unit = "ratio";
+        r.value = p.gain;
+        r.code_hash = e.o.code_hash;
+        r.gpu_arch = e.o.gpu_arch;
+        r.gpu_pci = e.o.gpu_pci;
+        r.settings = e.settings0 + ";share=" + std::to_string(f);
+        char b[64];
+        auto num = [&b](double v) {
+            std::snprintf(b, sizeof(b), "%.6g", v);
+            return std::string(b);
+        };
+        for (const auto& kv : std::vector<std::pair<const char*, double>>{{"R", p.R}, {"R_half95", p.R_half}, {"producer_share_of_gemm", p.P}, {"gemm_share", f},
+                                                                         {"saved", p.saved}, {"saved_lo", p.saved_lo}, {"saved_hi", p.saved_hi},
+                                                                         {"gain_lo", p.gain_lo}, {"gain_hi", p.gain_hi}})
+            r.extra.push_back({kv.first, num(kv.second)});
+        r.extra.push_back({"verdict", wb::json_string(w4a4p::verdict(p))});
+        r.extra.push_back({"producer_timed", have_p ? "true" : "false"});
+        e.write(r);
+    }
+}
+
+// ---------------------------------------------------------------- w4q (v0252-w4a4p round 2, gfx1151)
+// In-object A/B of the two WEIGHT FORMS of the product W4A4 iu4 GEMM on the same matrix and input: A = w4q_gemm on round 1's
+// converted copy (w4q_wconv_mxfp4: packed int4 + f32 scale per 32, made once outside the timing; WHIRL_W4A4=1), B = w4q_gemm_m
+// on the MXFP4 bytes (the LUT form, no copy; WHIRL_W4A4=2 / 3). Each side's own activation packing (w4q_quant_x / _xm) is
+// made once outside the timing. Check before timing: the f16 outputs of B == A BITWISE (the claim WHIRL_W4A4=2 / 3 rest on);
+// a mismatch writes no timing row and is a FAIL. Synthetic MXFP4 (E8M0 118..125, random codes), gain 0.9375, f16 output.
+// A kernel-level probe for the main session's screen arm choice; the screen (w4a4p-pp2) is the speed verdict.
+// Env: WHIRL_KT_W4Q_SHAPES (gate, down, q, k, o, r6144, r10240; default gate,down), WHIRL_KT_W4Q_N (tokens, default 2048).
+// round 3 (v0252-w4a4r3): one more cell per shape, A = w4q_gemm_m (WHIRL_W4A4=3) vs B = w4q_gemm_m8 (192 VGPRs, WHIRL_W4A4=5),
+// both on the MXFP4 bytes, bitwise check first (cell suffix .m8).
+// v0252-w4a4lut: three more cells per shape against A = w4q_gemm_m: .mp (w4q_gemm_mp, WHIRL_W4A4=6, bitwise first), .mpipe and
+// .mnolut (the kt-bench-only probes w4q_kt_probe_m_pipe (bitwise first) / _m_nolut (wrong numbers by design, timing only)).
+void benchW4q(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "w4q";
+    const hip::Function fwc = c.fnOpt("w4q_wconv_mxfp4"), fqx = c.fnOpt("w4q_quant_x"), fga = c.fnOpt("w4q_gemm");
+    const hip::Function fxm = c.fnOpt("w4q_quant_xm"), fgb = c.fnOpt("w4q_gemm_m");
+    if (!fwc || !fqx || !fga || !fxm || !fgb) {
+        c.rep.skip("w4q", "bench w4q", "the w4q_* kernels exist only in the gfx1151 code object");
+        return;
+    }
+    struct Sh {
+        const char* name;
+        int nr, nc;
+    };
+    const Sh all[] = {{"gate", 17408, 5120}, {"down", 5120, 17408}, {"q", 12288, 5120}, {"k", 1024, 5120},
+                      {"o", 5120, 6144},     {"r6144", 6144, 5120}, {"r10240", 10240, 5120}};
+    const char* es = std::getenv("WHIRL_KT_W4Q_SHAPES");
+    const std::string want = es && *es ? es : "gate,down";
+    const char* en = std::getenv("WHIRL_KT_W4Q_N");
+    const int n = en && *en ? std::atoi(en) : 2048;
+    for (const Sh& sh : all) {
+        if (("," + want + ",").find(std::string(",") + sh.name + ",") == std::string::npos) continue;
+        const int nr = sh.nr, nc = sh.nc;
+        const std::uint64_t rb = static_cast<std::uint64_t>(nc) / 256 * 136;
+        std::vector<std::uint8_t> mx(static_cast<std::size_t>(rb) * nr);
+        std::uniform_int_distribution<int> ub(0, 255), ue(118, 125);
+        for (std::size_t b = 0; b < mx.size(); b += 136) {
+            for (int i = 0; i < 8; ++i) mx[b + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(ue(c.rng));
+            for (int i = 8; i < 136; ++i) mx[b + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(ub(c.rng));
+        }
+        auto w = std::make_shared<Buf>(mx);
+        auto gain = std::make_shared<Buf>(std::vector<float>(static_cast<std::size_t>(nr), 0.9375f));
+        auto wq = std::make_shared<Buf>(static_cast<std::size_t>(nr) * nc / 2), ws = std::make_shared<Buf>(static_cast<std::size_t>(nr) * nc / 32 * 4);
+        const std::uint64_t total = static_cast<std::uint64_t>(nr) * (nc / 32);
+        hip::launch(fwc, {static_cast<unsigned>(std::min<std::uint64_t>(cdiv(total, 256), 65535)), 1, 1}, {256, 1, 1}, 0, c.s, w->p(), rb, wq->p(), ws->p(), nc, nr,
+                    gain->p());
+        const std::vector<float> xf = c.randn(static_cast<std::size_t>(n) * nc);
+        std::vector<std::uint16_t> xh(xf.size());
+        for (std::size_t i = 0; i < xf.size(); ++i) xh[i] = f2h(xf[i]);
+        const std::uint64_t nblk = xh.size() / 32;
+        auto x = std::make_shared<Buf>(xh);
+        auto xq = std::make_shared<Buf>(xh.size() / 2), xs = std::make_shared<Buf>(nblk * 4), xqm = std::make_shared<Buf>(xh.size() / 2),
+             xsm = std::make_shared<Buf>(nblk * 4);
+        const unsigned qg = static_cast<unsigned>(std::min<std::uint64_t>(cdiv(nblk, 256), 65535));
+        hip::launch(fqx, {qg, 1, 1}, {256, 1, 1}, 0, c.s, x->p(), xq->p(), xs->p(), nblk);
+        hip::launch(fxm, {qg, 1, 1}, {256, 1, 1}, 0, c.s, x->p(), xqm->p(), xsm->p(), nblk);
+        c.sync();
+        auto ya = std::make_shared<Buf>(static_cast<std::size_t>(n) * nr * 2), yb = std::make_shared<Buf>(static_cast<std::size_t>(n) * nr * 2);
+        const hip::Dim3 grid{cdiv(n, 128), static_cast<unsigned>(nr / 128), 1};
+        Cell k;
+        const std::string cell = std::string("swift.") + sh.name + ".n" + std::to_string(n);
+        k.ci = e.info("w4q", "w4q_gemm", cell, std::to_string(nr) + "x" + std::to_string(nc) + "_n" + std::to_string(n));
+        k.ci.settings = e.settings(wq->bytes() + ws->bytes(), 1) + ";a=converted_copy;b=mxfp4_lut;gain=0.9375;out=f16";
+        k.ci.bytes = static_cast<double>(wq->bytes() + ws->bytes()) + static_cast<double>(xq->bytes() + xs->bytes()) + static_cast<double>(ya->bytes());
+        k.kernel = "w4q_gemm";
+        k.fa = fga;
+        k.call = [&c, wq, ws, xq, xs, ya, grid, nc, nr, n](hip::Function f, std::uint64_t) {
+            hip::launch(f, grid, {256, 1, 1}, 0, c.s, wq->p(), ws->p(), xq->p(), xs->p(), ya->p(), nc, nr, n, 0, 1);
+        };
+        k.run = [&c, &k, ya, n, nr](hip::Function f) {
+            k.call(f, 0);
+            c.sync();
+            const auto h = ya->down<std::uint16_t>(static_cast<std::size_t>(n) * nr);
+            std::vector<float> o;
+            for (std::size_t i = 0; i < h.size(); i += 997) o.push_back(static_cast<float>(h[i]));
+            return o;
+        };
+        k.verify = [](const std::vector<float>& got) {
+            Result r;  // A's values are pinned by kt w4s (w4q_gemm == host fold BITWISE); here: the run produced output
+            r.kind = Kind::invariant;
+            r.n = got.size();
+            r.mismatches = got.empty() ? 1 : 0;
+            r.pass = !got.empty();
+            r.name = "A w4q_gemm ran (values pinned by kt --only w4s)";
+            return r;
+        };
+        k.kernel_b = "w4q_gemm_m";
+        k.call_b = [&c, fgb, w, rb, gain, xqm, xsm, yb, grid, nc, nr, n](std::uint64_t) {
+            hip::launch(fgb, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), yb->p(), nc, nr, n, 0, 1);
+        };
+        k.bitwise_b = [&c, &k, ya, yb, n, nr]() -> std::pair<std::size_t, std::size_t> {
+            ya->fill(0x5a);
+            yb->fill(0xa5);
+            k.call(k.fa, 0);
+            k.call_b(0);
+            c.sync();
+            const std::size_t cnt = static_cast<std::size_t>(n) * nr;
+            const auto a = ya->down<std::uint16_t>(cnt), b = yb->down<std::uint16_t>(cnt);
+            std::size_t bad = 0;
+            for (std::size_t i = 0; i < cnt; ++i) bad += a[i] != b[i];
+            return {cnt, bad};
+        };
+        k.geo = true;
+        runCell(e, k);
+        // round 3 (v0252-w4a4r3): A = w4q_gemm_m (the current copy-free kernel), B = w4q_gemm_m8 (the same tile at 192 VGPRs)
+        if (const hip::Function fg8 = c.fnOpt("w4q_gemm_m8")) {
+            Cell k8;
+            k8.ci = e.info("w4q", "w4q_gemm_m", cell + ".m8", std::to_string(nr) + "x" + std::to_string(nc) + "_n" + std::to_string(n));
+            k8.ci.settings = e.settings(w->bytes(), 1) + ";a=mxfp4_lut;b=mxfp4_lut_vgpr192;gain=0.9375;out=f16";
+            k8.ci.bytes = static_cast<double>(w->bytes()) + static_cast<double>(xqm->bytes() + xsm->bytes()) + static_cast<double>(ya->bytes());
+            k8.kernel = "w4q_gemm_m";
+            k8.fa = fgb;
+            k8.call = [&c, w, rb, gain, xqm, xsm, ya, grid, nc, nr, n](hip::Function f, std::uint64_t) {
+                hip::launch(f, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), ya->p(), nc, nr, n, 0, 1);
+            };
+            k8.run = [&c, &k8, ya, n, nr](hip::Function f) {
+                k8.call(f, 0);
+                c.sync();
+                const auto h = ya->down<std::uint16_t>(static_cast<std::size_t>(n) * nr);
+                std::vector<float> o;
+                for (std::size_t i = 0; i < h.size(); i += 997) o.push_back(static_cast<float>(h[i]));
+                return o;
+            };
+            k8.verify = [](const std::vector<float>& got) {
+                Result r;  // A's values are pinned by kt w4s (w4q_gemm_m == host fold BITWISE); here: the run produced output
+                r.kind = Kind::invariant;
+                r.n = got.size();
+                r.mismatches = got.empty() ? 1 : 0;
+                r.pass = !got.empty();
+                r.name = "A w4q_gemm_m ran (values pinned by kt --only w4s)";
+                return r;
+            };
+            k8.kernel_b = "w4q_gemm_m8";
+            k8.call_b = [&c, fg8, w, rb, gain, xqm, xsm, yb, grid, nc, nr, n](std::uint64_t) {
+                hip::launch(fg8, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), yb->p(), nc, nr, n, 0, 1);
+            };
+            k8.bitwise_b = [&c, &k8, ya, yb, n, nr]() -> std::pair<std::size_t, std::size_t> {
+                ya->fill(0x5a);
+                yb->fill(0xa5);
+                k8.call(k8.fa, 0);
+                k8.call_b(0);
+                c.sync();
+                const std::size_t cnt = static_cast<std::size_t>(n) * nr;
+                const auto a = ya->down<std::uint16_t>(cnt), b = yb->down<std::uint16_t>(cnt);
+                std::size_t bad = 0;
+                for (std::size_t i = 0; i < cnt; ++i) bad += a[i] != b[i];
+                return {cnt, bad};
+            };
+            k8.geo = true;
+            runCell(e, k8);
+        }
+        // v0252-w4a4lut: A = w4q_gemm_m (=3) vs B = w4q_gemm_mp (=6, the remap in the compute phase; bitwise first) and the two
+        // kt-bench-only probes: w4q_kt_probe_m_pipe (the remap as a fenced lump at the end of the compute phase; bitwise first)
+        // and w4q_kt_probe_m_nolut (no remap: WRONG numbers by design, timed after a "B ran" check, never a bits claim).
+        // Cell suffixes .mp / .mpipe / .mnolut. With the base cell (copy vs m) and .m8 one object times all six kernels.
+        struct Bv {
+            const char *kernel, *suffix, *tag;
+            bool bits;
+        };
+        const Bv bvs[] = {{"w4q_gemm_mp", ".mp", "mxfp4_lut_remap_compute", true},
+                          {"w4q_kt_probe_m_pipe", ".mpipe", "probe_remap_tail_lump", true},
+                          {"w4q_kt_probe_m_nolut", ".mnolut", "probe_no_remap_wrong_numbers", false}};
+        for (const Bv& bv : bvs) {
+            const hip::Function fbv = c.fnOpt(bv.kernel);
+            if (!fbv) continue;
+            Cell kv;
+            kv.ci = e.info("w4q", "w4q_gemm_m", cell + bv.suffix, std::to_string(nr) + "x" + std::to_string(nc) + "_n" + std::to_string(n));
+            kv.ci.settings = e.settings(w->bytes(), 1) + ";a=mxfp4_lut;b=" + bv.tag + ";gain=0.9375;out=f16";
+            kv.ci.bytes = static_cast<double>(w->bytes()) + static_cast<double>(xqm->bytes() + xsm->bytes()) + static_cast<double>(ya->bytes());
+            kv.kernel = "w4q_gemm_m";
+            kv.fa = fgb;
+            kv.call = [&c, w, rb, gain, xqm, xsm, ya, grid, nc, nr, n](hip::Function f, std::uint64_t) {
+                hip::launch(f, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), ya->p(), nc, nr, n, 0, 1);
+            };
+            kv.run = [&c, &kv, ya, n, nr](hip::Function f) {
+                kv.call(f, 0);
+                c.sync();
+                const auto h = ya->down<std::uint16_t>(static_cast<std::size_t>(n) * nr);
+                std::vector<float> o;
+                for (std::size_t i = 0; i < h.size(); i += 997) o.push_back(static_cast<float>(h[i]));
+                return o;
+            };
+            kv.verify = [](const std::vector<float>& got) {
+                Result r;  // A's values are pinned by kt w4s (w4q_gemm_m == host fold BITWISE); here: the run produced output
+                r.kind = Kind::invariant;
+                r.n = got.size();
+                r.mismatches = got.empty() ? 1 : 0;
+                r.pass = !got.empty();
+                r.name = "A w4q_gemm_m ran (values pinned by kt --only w4s)";
+                return r;
+            };
+            kv.kernel_b = bv.kernel;
+            kv.call_b = [&c, fbv, w, rb, gain, xqm, xsm, yb, grid, nc, nr, n](std::uint64_t) {
+                hip::launch(fbv, grid, {256, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), yb->p(), nc, nr, n, 0, 1);
+            };
+            if (!bv.bits) kv.b_rule = "timing probe (wrong numbers by design) and B wrote every output of";
+            kv.bitwise_b = [&c, &kv, ya, yb, n, nr, bits = bv.bits]() -> std::pair<std::size_t, std::size_t> {
+                ya->fill(0x5a);
+                yb->fill(bits ? 0xa5 : 0xff);  // probe nolut: 0xffff = f16 NaN, which finite int4 x finite scale never gives
+                kv.call(kv.fa, 0);
+                kv.call_b(0);
+                c.sync();
+                const std::size_t cnt = static_cast<std::size_t>(n) * nr;
+                const auto a = ya->down<std::uint16_t>(cnt), b = yb->down<std::uint16_t>(cnt);
+                std::size_t bad = 0;
+                // probe nolut: a value still 0xffff = an output B never wrote (the tile / grid is wrong, not the numbers)
+                for (std::size_t i = 0; i < cnt; ++i) bad += bits ? a[i] != b[i] : b[i] == 0xffff;
+                return {cnt, bad};
+            };
+            kv.geo = true;
+            runCell(e, kv);
+        }
+        // round 2b: B = w4q_gemm_m2 (512 threads x 256 tokens, WHIRL_W4A4=4) against the same A
+        const hip::Function fg2 = c.fnOpt("w4q_gemm_m2");
+        if (!fg2) continue;
+        Cell k2 = k;
+        k2.ci = e.info("w4q", "w4q_gemm", cell + ".m2", std::to_string(nr) + "x" + std::to_string(nc) + "_n" + std::to_string(n));
+        k2.ci.settings = e.settings(wq->bytes() + ws->bytes(), 1) + ";a=converted_copy;b=mxfp4_lut_bn256;gain=0.9375;out=f16";
+        k2.ci.bytes = k.ci.bytes;
+        k2.kernel_b = "w4q_gemm_m2";
+        const hip::Dim3 grid2{cdiv(n, 256), static_cast<unsigned>(nr / 128), 1};
+        k2.call_b = [&c, fg2, w, rb, gain, xqm, xsm, yb, grid2, nc, nr, n](std::uint64_t) {
+            hip::launch(fg2, grid2, {512, 1, 1}, 0, c.s, w->p(), rb, gain->p(), xqm->p(), xsm->p(), yb->p(), nc, nr, n, 0, 1);
+        };
+        k2.bitwise_b = [&c, &k2, ya, yb, n, nr]() -> std::pair<std::size_t, std::size_t> {
+            ya->fill(0x5a);
+            yb->fill(0xa5);
+            k2.call(k2.fa, 0);
+            k2.call_b(0);
+            c.sync();
+            const std::size_t cnt = static_cast<std::size_t>(n) * nr;
+            const auto a = ya->down<std::uint16_t>(cnt), b = yb->down<std::uint16_t>(cnt);
+            std::size_t bad = 0;
+            for (std::size_t i = 0; i < cnt; ++i) bad += a[i] != b[i];
+            return {cnt, bad};
+        };
+        k2.run = [&c, &k2, ya, n, nr](hip::Function f) {
+            k2.call(f, 0);
+            c.sync();
+            const auto h = ya->down<std::uint16_t>(static_cast<std::size_t>(n) * nr);
+            std::vector<float> o;
+            for (std::size_t i = 0; i < h.size(); i += 997) o.push_back(static_cast<float>(h[i]));
+            return o;
+        };
+        runCell(e, k2);
+    }
+}
+
+// ---------------------------------------------------------------- headq (v0252-headq, PLAN V1-143)
+// In-object A/B of the decode / verify output head at the verify widths 4 / 5 / 6 (the 8060S fast cycle verifies 1 + 3..5
+// drafts): A = the Q6_K head through the entry the decode takes today, B = its Q4_K copy (requant_q6k_q4k, as the fast
+// plan with WHIRL_HEADQ=1 builds it at load) through the q4_k entry. Both picked by ops::chooseGemvTile with this card's
+// gemv_r row (device::Profile) and the default variant tables (config.cpp defaultGemvW / defaultGemvWHead; restated
+// here - a change there must change kHeadqW / kHeadqWh). Weights: Swift-1.5 27B MXFP4-A output.weight (--mx; no model:
+// a synthetic Q6_K head of the same shape). Checks before timing: A vs the CPU on the Q6_K rows, B vs the CPU on its own
+// Q4_K rows (the int8 GEMV rule, 1e-4 / 1e-6; B is NOT compared with A: a 4-bit head changes the logits by design, the
+// fast mode is judged by task accuracy). bytes = A's weight bytes + nt x ncols (B reads 144 / 210 of the weight bytes:
+// its printed GB/s uses A's bytes; the judged number is the paired ratio B / A).
+void benchHeadq(Env& e) {
+    namespace ops = whirl::ops;
+    using whirl::gguf::GgmlType;
+    Ctx& c = e.c;
+    c.rep.family = "headq";
+    if (!c.k.requant_q6k_q4k) {
+        c.rep.skip("headq", "bench headq", "requant_q6k_q4k not in this code object");
+        return;
+    }
+    HostMat m;
+    std::string label = "swift";
+    if (const whirl::gguf::File* f = c.open(c.models.mx); f && f->tensor("output.weight")) m = loadMat(*f, "output.weight");
+    if (m.type != QType::q6_k || m.ncols % 256 != 0) {
+        label = "synthetic";
+        m = randomMat(c, QType::q6_k, c.quick ? 8192 : 248320, 5120);
+    }
+    const int nrows = m.nrows, ncols = m.ncols, nsb = ncols / 256;
+    const std::uint64_t rb6 = m.row_bytes, rb4 = static_cast<std::uint64_t>(nsb) * 144;
+    const DevCopies w6 = upload(e, m.data);
+    std::vector<Buf> w4;
+    for (int i = 0; i < w6.n(); ++i) {
+        w4.emplace_back(static_cast<std::size_t>(nrows) * rb4);
+        hip::launch(c.k.requant_q6k_q4k, {static_cast<unsigned>(nrows), static_cast<unsigned>(nsb), 1}, {256, 1, 1}, 0, c.s, w6.at(static_cast<std::uint64_t>(i)),
+                    rb6, w4.back().p(), rb4);
+    }
+    c.sync();
+    const int crows = std::min(nrows, c.quick ? 64 : 256);
+    HostMat m4;
+    m4.type = QType::q4_k;
+    m4.ncols = ncols;
+    m4.nrows = crows;
+    m4.row_bytes = rb4;
+    m4.data = w4[0].down<std::uint8_t>(static_cast<std::size_t>(crows) * rb4);
+    const std::vector<float> wf6 = ref::dequantRows(m, 0, crows), wf4 = ref::dequantRows(m4, 0, crows);
+    // the decode's tables: gemv_r of this card, the default q4_k / q6_k-head variant rows (config.cpp)
+    const whirl::device::Profile& prof = whirl::device::profile(c.mod.arch());
+    ops::GemvR r = prof.gemv_r;
+    std::array<ops::GemvR, wk::kNTypes> w{};
+    ops::GemvR wh{};
+    for (std::uint32_t n = 2; n <= static_cast<std::uint32_t>(wk::kMaxSmallBatch); ++n) {
+        w[static_cast<std::size_t>(GgmlType::q4_k) % wk::kNTypes][n] = static_cast<std::uint8_t>(n >= 8 ? 5 : n >= 4 ? 6 : n >= 3 ? 1 : 0);  // kHeadqW
+        wh[n] = static_cast<std::uint8_t>(n >= 6 ? 2 : 0);  // kHeadqWh
+    }
+    const ops::GemvTune tn{&r, &w, &wh, 0, nullptr};
+    ops::MatShape s6, s4;
+    s6.ty = GgmlType::q6_k;
+    s4.ty = GgmlType::q4_k;
+    s6.nrows = s4.nrows = static_cast<std::uint32_t>(nrows);
+    s6.ncols = s4.ncols = static_cast<std::uint32_t>(ncols);
+    s6.row_bytes = rb6;
+    s4.row_bytes = rb4;
+    s6.head = s4.head = true;
+    const std::vector<int> nts = {4, 5, 6};
+    for (const int nt : nts) {
+        const ops::GemvPlan pa = ops::chooseGemvTile(&s6, 1, static_cast<std::uint32_t>(nt), c.k, tn);
+        const ops::GemvPlan pb = ops::chooseGemvTile(&s4, 1, static_cast<std::uint32_t>(nt), c.k, tn);
+        if (pa.f == nullptr || pb.f == nullptr || pa.grouped || pb.grouped) {
+            c.rep.skip("headq", "bench headq nt" + std::to_string(nt), "no plain q6_k / q4_k multi-token GEMV entry in this code object");
+            continue;
+        }
+        const std::vector<float> x = c.randn(static_cast<std::size_t>(nt) * ncols);
+        auto xq = std::make_shared<Buf>(static_cast<std::size_t>(nt) * ncols);
+        auto xd = std::make_shared<Buf>(static_cast<std::size_t>(nt) * ncols / 32 * 4);
+        auto ya = std::make_shared<Buf>(static_cast<std::size_t>(nt) * nrows * 4);
+        auto yb = std::make_shared<Buf>(static_cast<std::size_t>(nt) * nrows * 4);
+        {
+            Buf dx(x);
+            hip::launch(c.k.quantize_q8, {cdiv(static_cast<std::uint64_t>(nt) * ncols, 256), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), xq->p(), xd->p(),
+                        nt * ncols);
+            c.sync();
+        }
+        const auto hq = xq->down<std::int8_t>(static_cast<std::size_t>(nt) * ncols);
+        const auto hd = xd->down<float>(static_cast<std::size_t>(nt) * ncols / 32);
+        auto cpuCheck = [&, nt](const std::vector<float>& wf, const std::vector<float>& got, const std::string& what) {
+            std::vector<double> ry, rs;
+            ref::gemvQ8F64(wf, crows, ncols, hq.data(), hd.data(), nt, ry, rs);
+            std::vector<float> sub;
+            for (int t = 0; t < nt; ++t)
+                sub.insert(sub.end(), got.begin() + static_cast<std::ptrdiff_t>(t) * nrows, got.begin() + static_cast<std::ptrdiff_t>(t) * nrows + crows);
+            return cmpTol(what + " vs CPU (" + std::to_string(crows) + " rows)", sub, ry, rs, 1e-4, 1e-6);
+        };
+        const unsigned ga = cdiv(nrows, pa.rows_per_block), gb = cdiv(nrows, pb.rows_per_block);
+        const std::string na = "head_q6_k_nt" + std::to_string(nt) + "_rpb" + std::to_string(pa.rows_per_block);
+        const std::string nb = "head_q4_k_nt" + std::to_string(nt) + "_rpb" + std::to_string(pb.rows_per_block);
+        Cell k;
+        k.ci = e.info("headq", na, label + ".output.n" + std::to_string(nt), shapeStr(nrows, ncols));
+        k.ci.settings = e.settings(static_cast<std::uint64_t>(w6.n()) * m.data.size(), w6.n());
+        k.ci.bytes = static_cast<double>(m.data.size()) + static_cast<double>(nt) * ncols;
+        k.kernel = na;
+        k.fa = pa.f;
+        k.call = [&c, &w6, xq, xd, ya, ga, rb6, ncols, nrows](hip::Function f, std::uint64_t rr) {
+            hip::launch(f, {ga, 1, 1}, {256, 1, 1}, 0, c.s, w6.at(rr), rb6, xq->p(), xd->p(), ya->p(), ncols, nrows, 0, DevPtr{0});
+        };
+        k.run = [&k, &c, ya, nt, nrows](hip::Function f) {
+            ya->fill(0xff);
+            k.call(f, 0);
+            c.sync();
+            return ya->down<float>(static_cast<std::size_t>(nt) * nrows);
+        };
+        k.verify = [&wf6, cpuCheck](const std::vector<float>& got) { return cpuCheck(wf6, got, "Q6_K head"); };
+        k.kernel_b = nb;
+        const hip::Function fb = pb.f;
+        k.call_b = [&c, &w4, xq, xd, yb, gb, fb, rb4, ncols, nrows](std::uint64_t rr) {
+            hip::launch(fb, {gb, 1, 1}, {256, 1, 1}, 0, c.s, w4[static_cast<std::size_t>(rr % w4.size())].p(), rb4, xq->p(), xd->p(), yb->p(), ncols,
+                        nrows, 0, DevPtr{0});
+        };
+        k.bitwise_b = [&k, &c, &wf4, cpuCheck, yb, nt, nrows]() {
+            yb->fill(0xff);
+            k.call_b(0);
+            c.sync();
+            const Result rr = cpuCheck(wf4, yb->down<float>(static_cast<std::size_t>(nt) * nrows), "Q4_K head copy");
+            return std::pair<std::size_t, std::size_t>(rr.n, rr.pass ? 0 : std::max<std::size_t>(1, rr.mismatches));
+        };
+        k.b_rule = "== its own CPU reference (Q4_K copy; never compared with";
+        k.geo = true;  // the judge line: B / A geometric mean with its 95 % interval (kt_dq4s.h geoCi)
+        k.ab_extra.push_back({"b_head_bytes", std::to_string(static_cast<std::uint64_t>(nrows) * rb4)});
+        k.ab_extra.push_back({"a_head_bytes", std::to_string(m.data.size())});
+        runCell(e, k);
+    }
+}
+
+}  // namespace
+
+const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq"};
 
 bool benchFamilyKnown(const std::string& f) {
     for (const char* n : kBenchFamilies)
@@ -1504,7 +3339,9 @@ void runBench(Ctx& c, const BenchOpts& o) {
         void (*fn)(Env&);
     };
     const F fams[] = {{"gemv", benchGemv}, {"gemvh", benchGemvh}, {"gemm", benchGemm}, {"attn", benchAttnDecode}, {"moe", benchMoe}, {"gdn", benchGdn},
-                      {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}};
+                      {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}, {"silu", benchSilu}, {"lsplit", benchLsplit},
+                      {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s}, {"w4a4p", benchW4a4p}, {"w4q", benchW4q},
+                      {"headq", benchHeadq}};
     for (const F& f : fams) {
         if (!o.families.count(f.name)) continue;
         std::printf("== bench %s\n", f.name);

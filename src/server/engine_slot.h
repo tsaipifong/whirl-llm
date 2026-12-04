@@ -71,6 +71,27 @@ struct SlotData : SlotPrefix, SlotTier {
     std::uint32_t pend_pos = 0;
     std::uint32_t last_acc = 0;
     std::uint32_t last_row = 0;
+    // v0252-e1p1b (E1, WHIRL_E1): > 0 = the slot's last decode cycle left the next cycle's inputs on the device (the accept
+    // kernel's control words, the replay count, the hidden rows of all e1_rows = nd + 1 verify rows): an E1 cycle may take
+    // them (MSeg::e1_rows, VSeg::dev); 0 = host inputs (set by acceptSlot, cleared by the prefill of a request)
+    std::uint32_t e1_rows = 0;
+    // v0252-e1len (PLAN V1-93): true = this request has already been told, in one log line, that it grew past the
+    // length-aware default's boundary (EngineOptions::e1_ctx_max) and its cycles now run the ordinary way. Keeps the
+    // transition to one line per request instead of one per cycle; cleared by the prefill of a request, so the next
+    // request on this slot says it again.
+    bool e1_len_off = false;
+    // v0252-swe1 (PLAN V1-93 / V1-136, V1-150): this request's decode cycles and their summed wall ms by draft count (the
+    // per-request "spec: cycles by drafts" line: spec::rules::cyclesByDrafts), its lookahead cycles clamped to the in-flight
+    // cycle's draft count and its growth drains, and the clamp debt of spec::rules::aheadDrafts (a fraction of a cycle)
+    std::array<std::uint32_t, qwen35::max_ng_drafts + 1> cyc_nd{};
+    std::array<double, qwen35::max_ng_drafts + 1> ms_nd{};
+    std::uint32_t e1_clamped = 0, e1_grown = 0;
+    float e1_debt = 0;
+    // v0252-e1p1c (E1 lookahead): != 0 = the slot's last decode cycle was read through the lookahead ring. Its hidden rows
+    // are kept at this address (SampleBuffers::aheadHid; row r at + r * n_embd * 4) while the model's MTP-input and logits
+    // rows may already hold a later cycle: the gen-end checkpoint takes its hidden row from here and saves no logits row
+    // (SlotEnd::finishJob). 0 after a synchronous cycle and after a prefill
+    std::uint64_t e1_hid = 0;
     bool logits_ok = false;
     float acc_ema = 0;
     qwen35::DraftAccept dacc;

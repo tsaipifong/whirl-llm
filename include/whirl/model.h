@@ -96,6 +96,13 @@ struct LoadOptions {
     // Ignored when the code object lacks the DFlash2 kernels (Model::mtp_skipped stays false):
     // the caller then falls back to the MTP drafts.
     bool no_mtp = false;
+    // v0252-kvlong2 (O1): keys one sequence may reach, for the q8 / q8h / q4 prefill dequant copy (Model::allocScratch);
+    // 0 = max_ctx_req (the CLI). The server loads with max_ctx 0 and passes its per-request context here.
+    std::uint32_t dq_ctx = 0;
+    // v0252-w4a4vram (PLAN V1-144): GPU memory left after the model, the KV pool and every other load-time allocation, as the
+    // caller estimated it before the load (the server on an integrated GPU: carve-out minus its UMA estimate); nullopt =
+    // unknown (the CLI, discrete GPUs). Only the fast dense MXFP4 W4A4 default reads it (numerics::w4a4CopyPick).
+    std::optional<std::uint64_t> w4a4_copy_room;
     // The load's WHIRL_* environment (arch025-N1, src/config/env_snapshot.h). Null: Model::load reads one at its
     // start. Model::load keeps it (Model::env_snap) for loadOrTune, applyGemvEnv and the selftest checks.
     std::shared_ptr<const whirl::config::EnvSnapshot> env;
@@ -145,6 +152,8 @@ public:
     // (precise KV shrink) for the caller's log
     whirl::numerics::Request num_req;
     std::string load_note;
+    // v0252-w4a4vram: LoadOptions::w4a4_copy_room of this load (numericsTarget -> Target::w4a4_copy_room)
+    std::optional<std::uint64_t> w4a4_copy_room;
     // the load's environment (LoadOptions::env; null for a Model that did not come from Model::load)
     std::shared_ptr<const whirl::config::EnvSnapshot> env_snap;
     // the KV format and why (fixed at load: numerics::chooseKv)
@@ -203,6 +212,12 @@ public:
     void requantMtpQ4();
     enum class DraftHeadKind { q4, d2 };
     void buildDraftHeadEx(DraftHeadKind kind);
+    // v0252-headq (PLAN V1-143): the fast item headq (numerics plan) -> `output` becomes a Q4_K copy of the Q6_K head
+    // (ops::chooseHeadSrc, requant_q6k_q4k), read by the decode / verify / prompt-end logits; the Q6_K head is kept in
+    // head_q6_src until buildDraftHeadEx has built the draft head from it (the draft head stays what it was), then freed.
+    // Called by loadOrTune after the tune (CLI and server alike); a no-op unless the plan has headq on. Appends one load-log
+    // line. Returns true when the copy was made.
+    bool applyHeadq(std::string& log);
     // Keep only these rows (ascending token ids, see draftVocabIds) of the 2-bit draft head;
     // drafts map back to token ids, the trunk and its output head are untouched. False (and no
     // change) without the 2-bit head or the copy_rows_map kernel.
@@ -241,7 +256,9 @@ public:
 
 private:
     // Model::load's prefill / decode buffers (Scratch) and the sizing self-check (src/model/qwen35/scratch.cpp)
-    void allocScratch(std::uint32_t fd_splits_);
+    // dq_ctx (v0252-kvlong2, O1): keys one sequence may reach; q8 / q8h / q4 KV size their prefill dequant copy for it
+    // (qwen35::dqCopyPlan) when it fits, 0 = the FFN-sized copy as before
+    void allocScratch(std::uint32_t fd_splits_, std::uint32_t dq_ctx = 0);
     Mat requantQ4k(const Mat& w);
     std::vector<Mat*> tuneMats(Layer& L);
 };
@@ -270,7 +287,7 @@ void parseGemvWHead(Model& m, std::string_view list);
 void applyGemvEnv(Model& m);
 // v0251-a6port (feat026-ggemv): the gfx1151 MXFP4 gemvk table (TuneTable::gemv_k). defaultGemvK = the device
 // profile's row of the model class (gemvk_dense / gemvk_moe; all 0 off the 8060S), set by the load.
-// WHIRL_GEMV_K=nt:v,... REPLACES the table (v 1..9, 15 = auto by K through ops::gemvkAuto, "nt" alone = auto,
+// WHIRL_GEMV_K=nt:v,... REPLACES the table (v 1..10, 15 = auto by K through ops::gemvkAuto, "nt" alone = auto,
 // nt 2..kGemvkMaxNt); "off" or "0" = all 0 = the 0.2.5 path; "" = not set. Every variant is bitwise == the
 // gemvq path (checkGemvBitwise, kt gemvk), so the table moves speed only. applyGemvEnv reads it for the CLI.
 GemvR defaultGemvK(hip::Arch arch, bool moe);

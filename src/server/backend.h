@@ -25,6 +25,12 @@
 #include <string>
 #include <vector>
 
+// v0252-e1p1 (feat026-acc port): the device accept decision's argument and next-rows types (kernels/spec_accept.h, shared
+// with the kernel spec_accept_rows); only names here - the engine's decode cycle and the backends include the header
+struct SpecAccArgs;
+struct SpecNextTab;
+struct SpecRelaxArgs;  // v0252-e1fast (kernels/spec_accept_relax.h)
+
 namespace whirl::server {
 
 using device::DevPtr;
@@ -67,6 +73,7 @@ public:
 
     // ---- sequences
     virtual void selectSeq(std::uint32_t s) = 0;
+    // rows == qwen35::npend_dev (v0252-e1p1b, E1): the count is the sequence's ctl_npend control word (e1InputsOk models)
     virtual void setPending(std::uint32_t s, std::uint32_t rows) = 0;
     virtual void restoreSeqSnapshot(std::uint32_t s, std::uint32_t set) = 0;
     virtual void reset() = 0;
@@ -99,6 +106,39 @@ public:
     // verify row; sampling::RelaxRows rank layout). One-shot. false: not supported (the engine keeps topkRows).
     virtual bool setRelaxRank(DevPtr stats, std::uint32_t seg_mask, std::uint32_t stride) { (void)stats, (void)seg_mask, (void)stride; return false; }
     virtual void readCtl(std::span<std::int32_t> dst) = 0;
+    // ---- v0252-e1p1 (feat026-acc port; WHIRL_SPEC_ACC, kernels/spec_accept.h). readCtlPinned: dst is pinned host memory
+    // (an async copy on the model stream + a stream sync instead of the staged pageable copy). specAccept: the accept
+    // decision of the verify just enqueued, on the device, into the result words 50 .. 56 of each control area (and the
+    // next cycle's rows); host != null (pinned host memory, readCtl's layout): the verify's control areas are written there
+    // too, visible once the model stream is synced (device::Backend::streamSync(stream())). readSpecTab: the next cycle's
+    // rows of the last specAccept (blocking; WHIRL_SPEC_ACC=check and tests; t untouched when there is none).
+    // Defaults: no device accept (the engine keeps the host path; specAccept is never called when specAcceptOk() is false).
+    virtual void readCtlPinned(std::span<std::int32_t> dst) { readCtl(dst); }
+    virtual bool specAcceptOk() const { return false; }
+    // ---- v0252-e1p1b (E1, WHIRL_E1; PLAN V1-93 P1b): the next cycle's inputs from the control words the accept kernel
+    // wrote (qwen35::ctl_acc / ctl_chosen / ctl_npos / ctl_npend) instead of host values: VSeg::dev, MSeg::e1_rows,
+    // setPending(s, qwen35::npend_dev) and SpecAccArgs::pos < 0. e1InputsOk: the model supports it (the device-input
+    // kernels, the accept kernel, DeltaNet replay mode - or v0252-e1s8 snapshot mode with the select mode below). Default: no
+    // (the engine never takes the E1 path then).
+    virtual bool e1InputsOk() const { return false; }
+    // ---- v0252-e1s8 (E1 in DeltaNet snapshot mode, gfx1151; kernels/gdn_select.h): in snapshot mode (gdnReplay() false)
+    // setPending(s, qwen35::npend_dev) marks the sequence's NEXT verify as a select verify (its input state is chosen on the
+    // device by the NPEND word the accept of the verify before it writes; its outputs go to buffers other than that input).
+    // settleSelect(s, acc): the host has read that accept (acc accepted drafts, after the end-of-turn cut, = the device's
+    // words): rename the state buffers; until the next verify, dropPending(s) gives the sequence the state after that
+    // accepted cycle back (the select verify in flight is dropped). Called only for a model whose e1InputsOk() holds in
+    // snapshot mode. Default: nothing (no such model).
+    virtual void settleSelect(std::uint32_t s, std::uint32_t acc) { (void)s, (void)acc; }
+    virtual void specAccept(const SpecAccArgs& /*a*/, std::int32_t* /*host*/) {}
+    // ---- v0252-e1fast (PLAN V1-93 P3; kernels/spec_accept_relax.h): the relaxacc accept decision on the device, so a fast
+    // cycle can be submitted one cycle ahead. specRelaxOk: the model has the kernel (spec_accept_relax_rows) and every greedy
+    // relaxacc verify gets the one-pass rank words (setRelaxRank holds). setSpecRelax: one-shot arguments of the NEXT
+    // specAccept, which then decides the sequences with r.on by the relaxed rule: rank = the stats buffer given to setRelaxRank
+    // for that verify, hist = the per-slot history rings (pinned host memory, WHIRL_SR_HIST words per slot), rhost = pinned
+    // host memory for a copy of the rank words (may be null). Defaults: no such kernel (fast cycles keep the host decision).
+    virtual bool specRelaxOk() const { return false; }
+    virtual void setSpecRelax(const SpecRelaxArgs& /*r*/, DevPtr /*rank*/, std::int32_t* /*hist*/, std::int32_t* /*rhost*/) {}
+    virtual void readSpecTab(SpecNextTab& /*t*/) {}
     // speculative sampling of MTP drafts (numerics item specsample): per sequence, set before the
     // draft steps of a cycle. Race coupling (whirl/spec_sample.h): the device draws draft r as
     // argmin E/q and the host draws the target as argmin E/p with the same E, accepting on an exact

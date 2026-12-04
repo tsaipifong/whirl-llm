@@ -79,7 +79,7 @@ struct GemvTune {
     const GemvR* gemv_w_head = nullptr;                             // gemvw variant for the q6_k head per n
     std::uint32_t gv_nmax_override = 0;                             // WHIRL_GV_NMAX (0: per type, 13 mxfp4 / 11)
     // feat026-ggemv (WHIRL_GEMV_K): gfx1151 MXFP4 gemvk variant per n; 0 = off (default, the gemvq_mr / gemvw
-    // path), 1..9 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
+    // path), 1..10 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
     const GemvR* gemv_k = nullptr;
 };
 inline constexpr std::uint8_t kGemvkAuto = 15;
@@ -106,10 +106,29 @@ enum class GemvWide : std::uint8_t { gemvx, head_split, pieces };
 GemvWide chooseGemvWide(const MatShape& w0, std::size_t n_mats, const kernels::MatmulKernels& k, bool head_gemvx);
 // smallest batch that takes gemmh_f16 instead of the tuned f16 GEMM (= tune.cpp's candidate rule)
 inline constexpr std::uint32_t gemmh_min = 512;
+// token tile of gemmh_f16 / gemmhh_f16 / gemmhq_<T> (kernels/shared/gemmh_impl.h BN): grid x = (n + gemmh_bn - 1) / gemmh_bn
+inline constexpr std::uint32_t gemmh_bn = 256;
 
 // grid of the wide kernels for one matrix (rows of a head chunk for head_split)
 Dim3 gemvxGrid(std::uint32_t nrows);
 Dim3 headSplitGrid(std::uint32_t chunk_rows);
+
+// ---- v0252-headq (PLAN V1-143): the output head the main decode / verify / prompt-end logits read. The model's own head, or
+// (the fast item headq on) a Q4_K copy requantized from a Q6_K head at load (requant_q6k_q4k on the device; same fit as
+// WHIRL_DRAFT_HEAD=q4). The copy is an ordinary q4_k head for the GEMV choice: chooseGemvTile gives it the q4_k tuned table
+// (gemv_w[q4_k]); gemv_w_head stays the q6_k head's. The draft head never reads the copy (Model::buildDraftHeadEx builds it
+// from the Q6_K source).
+enum class HeadSrc : std::uint8_t { model, q4k_copy };
+struct HeadqProblem {
+    bool on = false;                  // numerics::Plan::on(Item::headq)
+    GgmlType head_ty = GgmlType::f32;  // the model's output head
+    std::uint32_t ncols = 0;
+    bool k_requant = false;   // KernelTable::requant_q6k_q4k
+    bool k_gemv_q4k = false;  // the q4_k decode GEMV (gemvq[q4_k])
+};
+HeadSrc chooseHeadSrc(const HeadqProblem& p);
+// bytes of a Q4_K copy of nrows x ncols (ncols / 256 superblocks of 144 bytes per row)
+std::uint64_t headQ4kBytes(std::uint32_t nrows, std::uint32_t ncols);
 
 
 // ---- f16 GEMM (MatmulPath::gemm_f16; K-2): precise decode / verify rows and prefill. Every choice computes the
@@ -142,6 +161,18 @@ struct GemmFlags {
     // tile, grid and bits) when the object has it. Context::gemmFlags: device::Profile::fq_grp_dense / fq_grp_moe
     std::uint8_t fq_grp = 0;
     std::uint32_t gv_max = 16;
+    // v0252-pp2k2 (F1): the token-tail split of planGemmF16. Context::gemmFlags: device::Profile::gemm_tail unless
+    // WHIRL_GEMM_TAIL sets it (config::gemmTailEnv at the load: "0" off, other values on)
+    bool gemm_tail = false;
+    // v0252-w4a4k2 (PLAN V1-144 K2): the W4A4 fake-quant arm's weight half. An MXFP4 matrix (whole superblocks) then always runs
+    // as MatmulKernels::w4s_dq (per-32 int4 re-quantized grid) into the f16 weight scratch + the tuned slot's f16 GEMM, never a
+    // kernel that decodes the original MXFP4 values, and without the token-tail split. Off unless Context::matmul sets it
+    // (numerics flag w4a4_sim, fast, gfx1151 dense); no effect where the table has no w4s_dq.
+    // round 2: 0 = off, g + 1 = weight grid g (MatmulKernels::w4s_dq[g]: 0 w, 1 w1, 2 w1e, 3 w1d, 4 wb)
+    std::uint8_t w4s_w = 0;
+    // round 3: 0 = no gain, 1 = one gain per tensor (g), 2 = one per row (r): the dequant becomes MatmulKernels::w4s_dqg[grid]
+    // (GemmPlan::dq_gain; the caller passes the gain array); without that entry the arm is off
+    std::uint8_t w4s_gain = 0;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {
@@ -152,17 +183,75 @@ struct GemmPlan {
     Function dq = nullptr;
     Dim3 dq_grid{};
     BitClass bits = BitClass::f16_gemm;
+    // v0252-pp2k2: the kernel writes f16 outputs (an h16 twin: gemmhh_f16 / gemm_ch / gemmhqh / gemmsh); set for the
+    // gemmh / gemmhq / gemms plans (the kinds planGemmF16 splits or launches as a tail), false otherwise
+    bool y_h16 = false;
+    // v0252-w4a4k2 round 3: dq is a w4s gain entry: the dequant launch takes one more argument (const float* gain per row)
+    bool dq_gain = false;
 };
+// v0252-w4a4k2 round 3: the least-squares gains of the W4A4 fake-quant weight grids from the per-row terms num_r = <w_r, w_hat_r>,
+// den_r = <w_hat_r, w_hat_r> (the w4s_gain_terms kernel): mode 1 (tensor) = every row gets sum num / sum den (rows in order),
+// mode 2 (row) = num_r / den_r; den 0 or a non-finite ratio -> 1. out: nrows f32 gains.
+void w4sGains(const double* num, const double* den, std::uint32_t nrows, int mode, float* out);
+// v0252-w4a4p (PLAN V1-144 round 1): whether the PRODUCT W4A4 iu4 GEMM (MatmulKernels::w4q_*) runs matrix w: iu4 = the plan's
+// w4a4_iu4 bit (WHIRL_W4A4=1; fast, gfx1151, dense MXFP4), an MXFP4 trunk matrix (not the head) with ncols % 256 == 0 and
+// nrows % 128 == 0, and all of w4q_wc / w4q_qx / w4q_gemm / w4s_gterms present. false: the sim path of the same value runs
+bool w4a4Takes(const MatShape& w, bool iu4, const kernels::MatmulKernels& k);
+// v0252-w4a4p round 2: whether the LUT form (MatmulKernels::w4q_qxm / w4q_gemm_m: reads the MXFP4 matrix in the loop, no
+// converted copy; WHIRL_W4A4=2 / 3 -> lut) runs matrix w: w4a4Takes(w, true, k), both round-2 kernels present and row_bytes % 8 == 0
+// (the kernel's 8-byte sub-block loads). false: the round-1 product path runs it (bitwise the same numbers)
+bool w4a4LutTakes(const MatShape& w, bool lut, const kernels::MatmulKernels& k);
+// round 2b: whether the LUT GEMM runs matrix w on the 256-token tile (MatmulKernels::w4q_gemm_m2; WHIRL_W4A4=4 -> wide):
+// w4a4LutTakes(w, true, k) and w4q_gemm_m2 present. false: w4q_gemm_m (bitwise the same numbers)
+bool w4a4WideTakes(const MatShape& w, bool wide, const kernels::MatmulKernels& k);
+// round 3 (v0252-w4a4r3): whether the LUT GEMM runs matrix w as w4q_gemm_m8 (192 VGPRs; WHIRL_W4A4=5 -> occ8):
+// w4a4LutTakes(w, true, k) and w4q_gemm_m8 present. false: w4q_gemm_m (bitwise the same numbers)
+bool w4a4Occ8Takes(const MatShape& w, bool occ8, const kernels::MatmulKernels& k);
+// v0252-w4a4lut: whether the LUT GEMM runs matrix w as w4q_gemm_mp (the level remap in the compute phase; WHIRL_W4A4=6 ->
+// rpipe): w4a4LutTakes(w, true, k) and w4q_gemm_mp present. false: w4q_gemm_m (bitwise the same numbers)
+bool w4a4RpipeTakes(const MatShape& w, bool rpipe, const kernels::MatmulKernels& k);
 // the tuned choice code for n rows: [0, G) fused gemm_c on the quantized bytes, [G, 2G) dequant + f16 gemm_c,
 // [2G, 2G + S) gemms slot (G = kGemmCfgs.size(), S = kGemmsCfgs.size())
 std::uint32_t precChoice(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);
 // w.row_bytes is read (an f16 matrix whose rows are padded is not gemmh's layout)
 GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);
+// v0252-pp2k2 (PLAN V1-139, F1 GEMM tail split): the launches of an f16 GEMM of n token rows, in order. One piece = the
+// chooseGemmF16 plan over all rows. Two pieces when f.gemm_tail is on, the plan is gemmh / gemmhq (256-token tile) and the
+// r = n mod gemmh_bn rows past the last full tile fit a gemms token tile: rows [0, n - r) with that plan on (n - r) / 256
+// tiles, then rows [n - r, n) with precChoice's gemms slot for r rows (the narrowest tile that holds r; WHIRL_PREC_GS's
+// slot when it holds r) on the raw quantized weights, the gemmsh twin when the main kernel writes f16 (y_h16). No split
+// when that slot or twin is missing, no gemms tile holds r, or r == 0. A piece's rows are rows [row0, row0 + rows) of x
+// and y (row-major per token: x + row0 * ncols f16, y + row0 * nrows outputs). Bits: every plan is class f16_gemm and a
+// token split changes no output element's k order, so the pieces give the one-launch bits (checkPrefillInvariance).
+struct GemmPiece {
+    std::uint32_t row0 = 0, rows = 0;
+    GemmPlan plan;
+};
+struct GemmPieces {
+    std::array<GemmPiece, 2> p{};
+    std::size_t n = 0;
+};
+GemmPieces planGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);
 // v0252-c3port (feat026-moedec L1): the f32-input twin of a gemvh plan p of weight type ty - gemvhf_<T> for gemvh_<T>,
 // gemvhf2_<T> for gemvh2_<T> - when enabled (Flags::gemvh_f32, WHIRL_GEMVH_F32), the grid is one block per 16 rows
 // (no gemvh_cap) and the code object has the kernel (gfx1201 only); else null = f32_to_f16 + p.f (the 0.2.5.1 path).
 // Same bits: the B load rounds each f32 element with (_Float16)v, as f32_to_f16 does.
 Function gemvhF32(const GemmPlan& p, GgmlType ty, bool enabled, const GemmFlags& f, const kernels::MatmulKernels& k);
+// v0252-8sdec (PLAN V1-142; prior art progress/v0252-8sdec.PRIOR_ART.md): the precise grouped gemvh of 2..3 matrices that
+// share one input (Context::matmulGroup). Grouped when enabled (Flags::gemvh_grp, WHIRL_GEMVH_GRP), every matrix has the
+// first one's type and ncols, each would run alone as MatmulPath::gemm_f16 -> chooseGemmF16 kind gemvh with the table's
+// gemvh_<T> (precise rows, n <= 16, no f16 outputs) and the code object has gemvhg_<T> (gfx1151 only). Tiles of 16 rows
+// are numbered matrix by matrix: b1 / b2 = the first tile of matrix 1 / 2 (0x7fffffff = absent, the GvArgs rule), tiles =
+// the total; grid = kernels::gemvhGridCap(tiles * 16, f.gemvh_cap) when the device caps it, else one block per tile.
+// Same bits as one gemvh_<T> per matrix (the kernel runs gemvh_<T>'s per-tile body). f = null: not grouped.
+struct GemvhGroupPlan {
+    Function f = nullptr;
+    Dim3 grid{}, block{32, 1, 1};
+    std::int32_t b1 = 0x7fffffff, b2 = 0x7fffffff;
+    std::uint32_t tiles = 0;
+};
+GemvhGroupPlan chooseGemvhGroup(const MatShape* ws, std::size_t n_mats, std::uint32_t n, bool enabled, const MatmulFlags& mf, const GemmFlags& f,
+                                const kernels::MatmulKernels& k);
 
 // ---- MXFP4 x fp8 GEMM (MatmulPath::gemm_fp8; K-2), class fp8_gemm
 struct Gemm8Plan {

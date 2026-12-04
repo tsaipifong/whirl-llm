@@ -8,6 +8,8 @@
 // (moe_f32_row, the precise class: precise rows up to max_verify_rows always get it); balance / fast decode
 // experts take int8 activations (moe_q8_row, every row its own one-token decode); the prefill grouped GEMMs are
 // bit-identical within a numerics class (moe_f16_gemm: fused / gemmr / generic; moe_fp8_gemm).
+// moeskip (fast, v0252-f5 from feat027): MoePlan::skip - the block's routing drops slots (id -1, kept weights renormalized)
+// and every kernel of its path is a skip entry point; the per-row arithmetic class of the kept pairs is the plan's bits.
 
 #pragma once
 
@@ -50,6 +52,21 @@ struct MoeFlags {
     // combine; fast candidate: 5 = atomic scatter into x (f32 order varies run to run)
     int moep_gu = -1, moep_dn = -1;
     std::uint32_t moep_comb = 0;
+    // v0252-8smoe (PLAN V1-147; numerics::Flags::moep_guw, WHIRL_MOEP_GUW): index into kMoepGu of the routing-aware wide gate +
+    // up variant (-1 = off). A moep forward whose experts average at least its token tile (n * K >= bn * R) runs it instead
+    // of moep_gu (llama.cpp mmq.cu:197-201 picks its MoE tile against the average tokens per expert on RDNA3 / 3.5 / 4).
+    // Every moep gate + up variant stores the same bits (kt moemx), so the plan's bit class is unchanged.
+    int moep_guw = -1;
+    // v0252-8smoe2 (PLAN V1-147; numerics::Flags moep_dhs / moep_dna / moep_fq, WHIRL_MOEP_DHS / _DNA / _FQ; all opt-in):
+    //   moep_dhs (C): a plan with f16 expert outputs (ydh: moep COMB 3, or the fused_gu kind below the row floor) stores them
+    //     with gemm_moepdhs_<v> (the coalesced f16 epilogue) instead of gemm_moepdh_<v> - same bits;
+    //   moep_dna (D): index into kMoepDn of the down variant of the atomic scatter (COMB 5) when it has the plan's token
+    //     tile (-1 = the plan's moep_dn) - fast only, as COMB 5 (f32 add order varies run to run either way);
+    //   moep_fq (E): the moep GEMMs on their fused-dequant twins gemm_moepfq*_<v> where the code object has the twin and
+    //     the shapes are whole MXFP4 super-blocks (gate ncols and down ncols % 256) - same bits as the base kernels.
+    bool moep_dhs = false;
+    int moep_dna = -1;
+    bool moep_fq = false;
     // v0251-a7pol (B26-41): the combine classes the numerics MODE allows (moepCombFor; qwen35::Context::moeBlock sets it
     // from the plan's mode). Not prec_dec: WHIRL_Q8DEC=1 clears prec_dec in precise. Default: bitwise only.
     enum class MoepComb : std::uint8_t {
@@ -60,6 +77,10 @@ struct MoeFlags {
     // v0251-a11port / v0252-c5port (feat026-router, numerics::Flags::moe_rfuse: the MoE default, WHIRL_MOE_RFUSE=0 off): router
     // logits + top-k + shared gate in one launch (bit-identical to moe_logits_f32 + moe_topk) when the kernel exists
     bool moe_rfuse = false;
+    // v0252-f5 (moeskip, numerics::Flags::moe_skip_thr / moe_skip_min: fast only): > 0 = drop the routed slots whose
+    // renormalized weight is below it (the top moe_skip_min kept) in a block whose path has every skip entry point
+    float moe_skip_thr = 0.f;
+    std::uint32_t moe_skip_min = 1;
 };
 // v0251-a7pol: precise -> bitwise, balance -> f16, fast -> atomic (owner mode standard 2026-10-26)
 inline MoeFlags::MoepComb moepCombFor(bool precise, bool fast) {
@@ -73,6 +94,10 @@ inline MoeFlags::MoepComb moepCombFor(bool precise, bool fast) {
 // prefill, moep vs 0.2.5): 4 tokens / expert (pp128) -3.4 % balance / -2.0 % precise, 16 (pp512) -1.0 / -0.5 %,
 // 32 (pp1024) +1.5 / +1.3 %, 64 (pp2048) +2.4 / +2.7 %. The same rule form as moeTile and llama.cpp's RDNA MoE tile
 // choice (mmq.cu ncols_opt = tokens per expert).
+// v0252-combfix (PLAN V1-119): the floor decides the TILING only. The caller's COMB 3 (f16 expert outputs, not bitwise
+// equal to the f32 ones) is kept below it - the fused_gu plan then takes the f16-output down twin on the 32-token tile
+// (gemm_moepdh_m128w4n32k64) and moe_combine4h - so a prefill row's MoE numeric class is the same in a forward of any
+// size (the 8060S gate step seq_moe_balance failed 2 of 7 chunk schedules when COMB 3 stopped at this floor, V1-94).
 inline constexpr std::uint32_t kMoepMinTokensPerExpert = 32;
 inline constexpr bool moepWide(std::uint32_t n, std::uint32_t K, std::uint32_t R) {
     return static_cast<std::uint64_t>(n) * K >= static_cast<std::uint64_t>(kMoepMinTokensPerExpert) * R;
@@ -93,6 +118,23 @@ inline void setMoep(MoeFlags& f, std::uint32_t plan_gu, std::uint32_t plan_dn, s
     f.moep_dn = static_cast<int>(plan_dn) - 1;
     f.moep_comb = plan_comb;
 }
+// v0252-8smoe: numerics::Flags::moep_guw (variant index + 1, 0 = off) -> MoeFlags::moep_guw (index, -1 = off)
+inline void setMoepGuw(MoeFlags& f, std::uint32_t plan_guw) { f.moep_guw = static_cast<int>(plan_guw) - 1; }
+// v0252-8smoe2: numerics::Flags moep_dhs / moep_dna (variant index + 1, 0 = off) / moep_fq -> MoeFlags (moep_dna -1 = off)
+inline void setMoep2(MoeFlags& f, bool plan_dhs, std::uint32_t plan_dna, bool plan_fq) {
+    f.moep_dhs = plan_dhs;
+    f.moep_dna = static_cast<int>(plan_dna) - 1;
+    f.moep_fq = plan_fq;
+}
+// v0252-8smoe2 (E): the fused-dequant twin of a moep / moepdh kernel the plan chose (the same variant's entry), or fn itself
+// when the twin is missing or fn is no moep kernel. Callers check the shape rule (moepFqShapeOk).
+Function moepFqTwin(Function fn, const kernels::MoeKernels& k);
+inline constexpr bool moepFqShapeOk(std::uint32_t gate_ncols, std::uint32_t down_ncols) {
+    return gate_ncols > 0 && down_ncols > 0 && gate_ncols % 256 == 0 && down_ncols % 256 == 0;
+}
+// v0252-8smoe: the gate + up variant a moep forward of n rows runs - the wide one when it is set, in the code object and the
+// experts average at least its token tile (n * K >= bn * R), else moep_gu. Callers have checked moep_gu (moepOk).
+int moepGuFor(std::uint32_t n, std::uint32_t K, std::uint32_t R, const MoeFlags& f, const kernels::MoeKernels& k);
 enum class MoePrefillKind : std::uint8_t { fp8, fused_gu, gemmr, generic, moep };
 struct MoePlan {
     bool small = false;      // decode experts (else the grouped prefill GEMMs)
@@ -122,13 +164,36 @@ struct MoePlan {
     bool comb_fused = false;         // moep: fdn is the gemm_moepdc_* twin; no moe_combine launch
     bool comb4 = false;              // moe_combine4 instead of moe_combine (any prefill kind)
     bool ydh = false;                // moep, balance / fast: expert outputs stored f16 (moe_combine4h or the fused f16 twin);
+                                     // v0252-combfix: also the fused_gu kind below the moep row floor with COMB 3 (fdn = a gemm_moepdh twin);
                                      // v0252-moedf16: also the fp8 kind with COMB 3 (fdn = gemm8r_moeh / _moe32h, W2 = null)
     bool comb_atomic = false;        // moep, fast candidate: fdn = gemm_moepda_* (x += w * y), shared expert first by
                                      // moe_combine4 with K = 0; no combine launch after
+    // v0252-8sdet (PLAN V1-140): COMB 6, fast only, opt-in - fdn = gemm_moepdi_* (i32 fixed-point sums of w * y by integer
+    // atomics in moe_yd's first n * E words, the last arriver of each (token, row block) adds the converted sum + sg * ysh
+    // into x: the same output from identical runs); before it moe_fix_zero(moe_yd, fix_words4) on fix_zero_grid clears the
+    // sums and the counters at byte fix_cnt_off of moe_yd; fix_lim = the per-addend clamp (kernels/moep_map.h fxLimit(K)).
+    // No combine launch (comb4 false).
+    bool comb_fix = false;
+    // v0252-8sdet round 3: the moep down projection is launched by the combine step (fused / atomic / fixed-point forms,
+    // each with its own argument list), not by the grouped-GEMM step with the plain (W .. Y, tiles) list. The one
+    // predicate qwen35::Context::moeBlock uses (a plan that launched COMB 6's 17-argument kernel with the 8 plain
+    // arguments crashed in hipModuleLaunchKernel on the 8060S, 2026-11-24).
+    bool downInCombine() const { return comb_fused || comb_atomic || comb_fix; }
+    std::uint64_t fix_cnt_off = 0;
+    std::uint32_t fix_words4 = 0;
+    float fix_lim = 0.f;
+    Dim3 fix_zero_grid{};
     Dim3 comb_grid{};
+    // v0252-f5 (moeskip): this block drops slots. The routing writes id -1 / weight 0 for them (moe_topk_skip, or
+    // moe_skip_apply after the fused router), gu / down are the skip entry points (decode), and the prefill launches take
+    // moe_route_skip / moe_tiles_skip / moe_combine_skip / moe_combine4_skip (never comb_fused or ydh). false: moe_topk and
+    // the plan above, no id is -1 (precise and balance always; fast where an entry point of the path is missing)
+    bool skip = false;
 };
 // silu_mul_x8h: the fp8 path's activation kernel (MiscKernels; null: no fp8 path). v0251-a7pol: the moep flags apply only
-// when moepWide(n, K, R) (else as moep_gu = moep_dn = -1, moep_comb = 0); COMB 3 / 4 need moep_comb_ok >= f16, COMB 5 atomic
+// when moepWide(n, K, R) (else as moep_gu = moep_dn = -1, moep_comb = 0 - except COMB 3, which v0252-combfix keeps at every
+// prefill n: MoePlan::ydh on the fused_gu kind); COMB 3 / 4 need moep_comb_ok >= f16, COMB 5 atomic.
+// v0252-f5: moe_skip_thr > 0 (and not prec_dec) -> MoePlan::skip where the path has every skip entry point (moeSkipOk)
 MoePlan chooseMoe(const MoeProblem& p, const MoeFlags& f, const kernels::MoeKernels& k, Function silu_mul_x8h);
 // v0252-c3port (feat026-moedec L1 + L3, port of feat026-moedec-p25 0ae5530 to gfx1201 only): the fused precise decode
 // launch moe_gus*_f_mxfp4 (kernels/moe_fused.hip) - routed gate/up + SwiGLU and the shared expert's gate/up gemvh tiles

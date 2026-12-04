@@ -64,6 +64,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"MOE_RFUSE", &S::moe_rfuse},
     {"MOE_FUSE", &S::moe_fuse},    // v0252-c3port (feat026-moedec)
     {"GEMVH_F32", &S::gemvh_f32},  // v0252-c3port (feat026-moedec)
+    {"GEMVH_GRP", &S::gemvh_grp},  // v0252-8sdec (PLAN V1-142)
     {"GEMV_R", &S::gemv_r},
     {"GEMV_W", &S::gemv_w},
     {"GEMV_WH", &S::gemv_wh},
@@ -79,6 +80,27 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"GEMV_K", &S::gemv_k},
     {"ATTN_KGVAR", &S::attn_kgvar},
     {"ATTN_WS4R", &S::attn_ws4r},  // v0252-ws4r97b
+    {"ATTN_LSPLIT", &S::attn_lsplit},  // v0252-l2split (PLAN V1-88)
+    {"MOESKIP", &S::moeskip},  // v0252-f5
+    {"ARGMAX_MB", &S::argmax_mb},  // v0252-f1arg3
+    {"ATTN_SX", &S::attn_sx},  // v0252-strixc2
+    {"ATTN_I4QK", &S::attn_i4qk},  // v0252-8sfp
+    {"W4A4_SIM", &S::w4a4_sim},  // v0252-w4a4k2
+    {"W4A4", &S::w4a4},  // v0252-w4a4p
+    {"ATTN_I4PF", &S::attn_i4pf},  // v0252-8sattn3
+    {"ATTN_PFX", &S::attn_pfx},    // v0252-attnlat
+    {"ATTN_SXN", &S::attn_sxn},    // v0252-attnsx
+    {"DQ_FULL", &S::dq_full},  // v0252-kvlong2 (WHIRL_DQ_FULL)
+    {"GEMM_TAIL", &S::gemm_tail},  // v0252-pp2k2
+    {"MOEP_GUW", &S::moep_guw},  // v0252-8smoe
+    {"MOEP_DHS", &S::moep_dhs},  // v0252-8smoe2 (C)
+    {"MOEP_DNA", &S::moep_dna},  // v0252-8smoe2 (D)
+    {"MOEP_FQ", &S::moep_fq},    // v0252-8smoe2 (E)
+    {"DQ4_ORDER", &S::dq4_order},  // v0252-8sq4 (F8 order)
+    {"DQ4_MINKEYS", &S::dq4_min_keys},  // v0252-8sq4 (F8 split)
+    {"DQ4_SPLITS", &S::dq4_splits},  // v0252-8sq5 (measured split table)
+    {"FAST_KVQ8H", &S::fast_kvq8h},  // v0252-8sq4 (fallback, Model::load)
+    {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

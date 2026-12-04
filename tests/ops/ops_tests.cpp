@@ -232,10 +232,29 @@ int main() {
     testOpsGemm();
     testOpsGemmFq();  // v0251-a3port
     testGemvhF32();   // v0252-c3port (fails before the port: gemvhF32 is a stub)
+    testGemvhGroup();  // v0252-8sdec (fails to build before the change: no chooseGemvhGroup)
+    testOpsGemmTail();  // v0252-pp2k2 (fails to build before F1: no planGemmF16 / GemmFlags::gemm_tail)
+    testOpsGemmW4s();  // v0252-w4a4k2 (fails to build before the change: no GemmFlags::w4s_w / MatmulKernels::w4s_dq)
+    testOpsW4sGains();  // v0252-w4a4k2 round 3 (fails to build before the change: no ops::w4sGains)
+    testOpsW4a4Takes();  // v0252-w4a4p (fails to build before the change: no ops::w4a4Takes / MatmulKernels::w4q_*)
+    testOpsW4a4LutTakes();  // v0252-w4a4p round 2 (fails to build before the change: no ops::w4a4LutTakes / MatmulKernels::w4q_gemm_m)
+    testHeadSrc();  // v0252-headq (fails to build before the change: no chooseHeadSrc / headQ4kBytes)
     testAttnDecode();
     testAttnDecodeWs4r();  // v0252-ws4r97b (fails before phase 2: stub profile rows 0, chooseAttnDecode never swaps)
+    testAttnDecodeLsplit();  // v0252-l2split (fails to build before the change: no lsplitCount / attn_lsplit)
+    testAttnDecodeWs4Split();  // v0252-8sws (fails to build before the change: no ws4SplitCount / attn_ws4_split_blocks / attn_ws4_sp)
+    testAttnDecodeE1Group();  // v0252-e1grp (fails to build before the change: no ws4GroupKey / ws4E1Groups / pos0_lo)
     testDq4Partition();  // v0252-n2 (feat027-dq4r9700 764af36)
+    testAttnDq4F8();  // v0252-8sq4 (fails to build before the change: no dq4_order / dq4_min_keys / attn_dq4o / dq4MinKeysSplits)
+    testAttnDq4Table();  // v0252-8sq5 (fails to build before the change: no dq4_split_table / dq4_splits / dq4TableSplits / dq4GridOk)
+    testAttnDq4E1();  // v0252-e1fast (fails before the change: an E1 fast verify keeps the fixed grid)
     testAttnPrefill();
+    testAttnSx();  // v0252-strixc2 (fails before the port: no attnSxFor / attn_sx_on)
+    testAttnI4qk();  // v0252-8sfp (fails to build before the change: no attn_i4qk_on / attn_pwf_i4)
+    testAttnI4pf();  // v0252-8sattn3 (fails to build before the change: no attn_i4pf_on / attn_pwf_i4p)
+    testAttnSxn();  // v0252-attnsx (fails to build before the change: no attn_sxn_on / attn_sxn2..8 / attnSxFor nosel)
+    testAttnSxnGate();  // v0252-attnsx round 10 (fails to build before the change: no attn_sxn_kv_max / attnSxnAt / kAttnSxnKvAny)
+    testAttnPfx();  // v0252-attnlat (fails to build before the change: no attnPfxPick / attn_pfx_on / attn_pfx / kv_bytes)
     testAttnKgVariant();  // v0252-c1port (fails before the port: the stub has no variant, chooseAttnPrefill never asks)
     testOpsMoe();
     testOpTables();

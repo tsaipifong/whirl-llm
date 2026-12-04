@@ -155,6 +155,8 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         const FdqEnv fq = fdqEnv(env);
         m.fdq = fq.fdq;
         m.fdq_min = fq.fdq_min;
+        // v0252-pp2k2: the GEMM token-tail split switch (read by Context::gemmFlags)
+        m.gemm_tail = whirl::config::gemmTailEnv(env);
     }
     m.cfg = Config::fromGguf(f);
     const Config& cfg = m.cfg;
@@ -172,7 +174,10 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
             // although its q8 / q4 cache fits (REVIEW-022 F6)
             const std::optional<KvFormat> kvm_est = opt.kv_req ? opt.kv_req : kvRequestOf(env);
             // (WHIRL_DUMP_KV: one "D kv: site=loader.uma_est" line, arch025-S0a)
-            const KvFormat kv_est = numerics::kvEstimate(numerics::KvEstSite::loader_uma, opt.numerics, cfg.moe, kvm_est);
+            // v0252-8sq4: the fallback's decision with the same inputs as the load below (UMA = the 8060S row)
+            const bool q8h_moe_est = numerics::fastKvQ8hMoe(device::profile(device::k_uma_estimate_arch).fast_kv_q8h_moe_ctx, env.fast_kvq8h,
+                                                            opt.dq_ctx != 0 ? opt.dq_ctx : max_ctx_req);
+            const KvFormat kv_est = numerics::kvEstimate(numerics::KvEstSite::loader_uma, opt.numerics, cfg.moe, kvm_est, q8h_moe_est);
             hip::UmaNeed n;
             n.weights = est.weights;
             n.fixed = est.weights + est.state +
@@ -211,7 +216,13 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         // and never switched afterwards (no fallback to a lower-precision format when it does
         // not fit: the context shrinks or the load stops, below / in the server).
         const kernels::Caps caps = kernels::Caps::probe(m.module);
-        const numerics::KvCaps kv_caps{caps.kv_q8h, caps.kv_q8v, caps.kv_q4, device::profile(m.arch).numerics_8060s};
+        // the device row gives fast_q8h and (v0252-ornkv2) moe_q8: int8 KV on MoE models in balance, gfx1151 only
+        const bool row_8060s = device::profile(m.arch).numerics_8060s;
+        // v0252-8sq4 (fallback): fast MoE q8h from the row's context threshold / WHIRL_FAST_KVQ8H and this load's per-request
+        // context (the server's dq_ctx, else max_ctx_req); inert where fast_q8h is false (chooseKv)
+        const bool q8h_moe = numerics::fastKvQ8hMoe(device::profile(m.arch).fast_kv_q8h_moe_ctx, env.fast_kvq8h,
+                                                    opt.dq_ctx != 0 ? opt.dq_ctx : max_ctx_req);
+        const numerics::KvCaps kv_caps{caps.kv_q8h, caps.kv_q8v, caps.kv_q4, row_8060s, row_8060s, q8h_moe};
         m.kv_choice = dump::kv("loader.load", opt.numerics, cfg.moe, kv_caps, kvm,
                                numerics::chooseKv(opt.numerics, cfg.moe, kv_caps, kvm));  // (WHIRL_DUMP_KV)
         m.fixFormat(m.kv_choice.kv);  // the KV pool's format, fixed here once (arch025-M2: KvPool, read-only after)
@@ -221,6 +232,10 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
                                                         " KV needs kernels this GPU does not have; use WHIRL_KV=f16, q8 or auto");
     }
     m.k = loadKernels(m.module, m.kv_fmt);
+    // v0252-f1arg3 (PLAN V1-63 / V1-64): the multi-block verify argmax twins (device::Profile::argmax_mb_dense / _moe,
+    // WHIRL_ARGMAX_MB from this load's snapshot), once per load and before allocScratch places the workspace
+    // (Context::allocCtl). v0252-b5 round 3 (PLAN V1-117): the default is the model class's row value in fast mode only
+    m.setArgmaxMb(Model::argmaxMbMode(device::profile(m.arch), cfg.moe, opt.numerics.mode == numerics::Mode::fast, env.argmax_mb));
     // MXFP4 routed experts: process-level switches (as WHIRL_KV), read by CLI and server alike
     // per-model-type request (numerics::forModel; MoE balance = dense balance items since MODES-MXFP4)
     m.num_req = numerics::forModel(opt.numerics, cfg.moe);
@@ -290,7 +305,12 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
 
     // the prefill / decode buffers (qwen35::Scratch) and the sizing self-check: Model::allocScratch
     // (src/model/qwen35/scratch.cpp, arch025-M3; the block moved verbatim, same allocation order)
-    m.allocScratch(fdSplitsOf(m.kv_fmt, env));
+    // v0252-kvlong2 (O1): q8 / q8h / q4 size the prefill dequant copy for one sequence's keys (the server: its
+    // per-request context in LoadOptions::dq_ctx; the CLI: max_ctx_req)
+    // WHIRL_DQ_FULL=0: the FFN-sized copy (the plan before O1)
+    const bool dq_full = !(env.dq_full && *env.dq_full == "0");
+    m.allocScratch(fdSplitsOf(m.kv_fmt, env), !dq_full ? 0u : opt.dq_ctx != 0 ? opt.dq_ctx : max_ctx_req);
+    m.w4a4_copy_room = opt.w4a4_copy_room;  // v0252-w4a4vram: read by numericsTarget (loadOrTune)
     // KV pool for max_ctx tokens, one sequence with an identity page table (the
     // server loads with max_ctx 0 and allocates its shared pool later). The format chosen above
     // must fit next to what the CLI still allocates (MTP snapshot sets for 8 drafts, the 2-bit
@@ -304,7 +324,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
                 if (m.ssm_state[i] != 0) n_gdn += 1;
             const u64 later = 8 * n_gdn * (m.convBytes() + m.ssmBytes()) + static_cast<u64>(cfg.n_vocab) * cfg.n_embd * 5 / 16 + (768ull << 20);
             const numerics::CtxFit cf = numerics::cliCtxFit(max_ctx_req, opt.ctx_explicit, opt.min_ctx, mi.free, later, m.kvBytesPerToken(), kv_page,
-                                                            numerics::kvFitLabel(opt.numerics, cfg.moe, m.kv_choice.kv));
+                                                            numerics::kvFitLabel(opt.numerics, cfg.moe, m.kv_choice.kv, device::profile(m.arch).numerics_8060s));
             if (cf.refuse) throw ModelError("KvDoesNotFit", cf.msg);
             if (cf.shrunk) {
                 max_ctx_req = cf.ctx;
@@ -388,7 +408,7 @@ void Model::requantMtpQ4() {
         if (nw.ptr == w->ptr) continue;
         Mat tuned = nw;
         for (const Layer& L : layers)
-            for (const Mat& lw : layerMats(L).slice())
+            for (const MatList lm = layerMats(L); const Mat& lw : lm.slice())
                 if (lw.ty == GgmlType::q4_k && lw.nrows == nw.nrows && lw.ncols == nw.ncols) tuned.tune = lw.tune;
         const DevPtr old = w->ptr;
         *w = tuned;
@@ -399,17 +419,48 @@ void Model::requantMtpQ4() {
 }
 
 void Model::buildDraftHeadEx(DraftHeadKind kind) {
-    const Mat w = output;
+    // v0252-headq: with the fast Q4_K head copy in `output`, the draft head is built from the model's Q6_K head (head_q6_src),
+    // exactly as without the copy; then the Q6_K head is no longer read by anything and is freed
+    const Mat w = head_q6_src ? *head_q6_src : output;
     if (w.ty != GgmlType::q6_k || w.ncols % 256 != 0 || draft_head || draft_d2) return;
     if (kind == DraftHeadKind::d2 && k.requant_q6k_d2 != nullptr && k.gemv_d2[0] != nullptr) {
         const DevPtr p = alloc(static_cast<u64>(w.ncols / 4 + w.ncols / 16) * w.nrows);
         hip::launch(k.requant_q6k_d2, {w.nrows, w.ncols / 256, 1}, {256, 1, 1}, 0, stream, w.ptr, w.row_bytes, p, I(w.ncols));
         hip::sync();
         draft_d2 = p;
-        return;
+    } else {
+        draft_head = requantQ4k(w);
+        hip::sync();
     }
-    draft_head = requantQ4k(w);
+    if (head_q6_src) {
+        if (head_q6_src->ptr != tok_embd.ptr) freeAlloc(head_q6_src->ptr);
+        head_q6_src.reset();
+    }
+}
+
+bool Model::applyHeadq(std::string& log) {
+    ops::HeadqProblem hp;
+    hp.on = num_plan.on(numerics::Item::headq);
+    hp.head_ty = output.ty;
+    hp.ncols = output.ncols;
+    hp.k_requant = k.requant_q6k_q4k != nullptr;
+    hp.k_gemv_q4k = k.gemvq[static_cast<std::size_t>(GgmlType::q4_k)] != nullptr;
+    if (!hp.on || head_q6_src) return false;
+    if (ops::chooseHeadSrc(hp) != ops::HeadSrc::q4k_copy) {
+        log += "  output head: headq requested, but this head has no Q4_K copy path (kept as " + std::string(gguf::typeName(output.ty)) + ")\n";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Mat q4 = requantQ4k(output);
     hip::sync();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    head_q6_src = output;
+    output = q4;
+    log += std::format("  output head: Q4_K copy of the Q6_K head for the decode / verify logits (fast item headq, WHIRL_HEADQ): {:.1f} MB, "
+                       "requantized in {:.1f} ms; the Q6_K head ({:.1f} MB) is kept until the draft head is built from it\n",
+                       static_cast<double>(ops::headQ4kBytes(output.nrows, output.ncols)) / 1e6, ms,
+                       static_cast<double>(head_q6_src->row_bytes) * head_q6_src->nrows / 1e6);
+    return true;
 }
 
 bool Model::setDraftVocab(std::span<const u32> vocab_ids) {

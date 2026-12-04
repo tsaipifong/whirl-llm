@@ -31,7 +31,7 @@ public:
     // numerics::noteSwitches (k_numerics_switches, src/common/numerics.cpp), read by loadOrTune through get()
     Value fd_splits, gemv_max, gv_nmax, gv_group, no_fuse, float_gemv, gdn_seq, naive_attn, dbg, attn_wide, attn_dq4, attn_ws4, moe_bn;
     // src/model/loader.cpp (kv, fd_splits above), src/model/config.cpp, src/model/device.cpp, src/model/dflash.cpp
-    Value code_object, moe_mxw, moe_wide, moe_rbf, moep_gu, moep_dn, moep_comb, moe_rfuse, moe_fuse, gemvh_f32, gemv_r, gemv_w, gemv_wh, gpu_share, gpu_wait, device, dflash_prof;
+    Value code_object, moe_mxw, moe_wide, moe_rbf, moep_gu, moep_dn, moep_comb, moe_rfuse, moe_fuse, gemvh_f32, gemvh_grp, gemv_r, gemv_w, gemv_wh, gpu_share, gpu_wait, device, dflash_prof;
     // src/model/qwen35/forward/dispatch.cpp (arch025-F7, through forwardEnv below): gemvLaunch, gemmFlags
     Value head_gemvx, prec_gemvh, prec_gs;
     // src/model/loader.cpp (v0251-a3port, through qwen35::fdqEnv at Model::load): the gemmfq slot / row threshold
@@ -42,12 +42,47 @@ public:
     Value attn_kgvar;
     // numerics::loadFlags through numericsRequest (v0252-ws4r97b, PLAN V1-87 phase 2): the gfx1201 attn_ws4r variant
     Value attn_ws4r;
+    // numerics::loadFlags through numericsRequest (v0252-l2split, PLAN V1-88): the gfx1201 decode split count by machine fill
+    Value attn_lsplit;
+    // numerics::loadOverrides through numericsRequest (v0252-f5, feat027 moeskip): fast-only, ignored in precise / balance
+    Value moeskip;
+    // Model::load (v0252-f1arg3, Context::argmaxMbMode): the gfx1201 multi-block verify argmax twins (WHIRL_ARGMAX_MB)
+    Value argmax_mb;
+    // numerics::loadFlags (v0252-strixc2): WHIRL_ATTN_SX=0 turns the gfx1151 balance attn_sx prefill attention off
+    Value attn_sx;
+    // numerics::loadFlags (v0252-8sfp): WHIRL_ATTN_I4QK=0 turns the gfx1151 fast int4 Q.K^T prefill attention off
+    Value attn_i4qk;
+    // numerics::loadFlags (v0252-w4a4k2): WHIRL_W4A4_SIM, the fast gfx1151 W4A4 fake-quant research arm (default off)
+    Value w4a4_sim;
+    // numerics::loadFlags (v0252-w4a4p): WHIRL_W4A4=1, the fast gfx1151 product W4A4 iu4 GEMM (default off)
+    Value w4a4;
+    // numerics::loadFlags (v0252-8sattn3): WHIRL_ATTN_I4PF, the int4 Q-in-LDS + prefetch form of that kernel (opt-in)
+    Value attn_i4pf;
+    // numerics::loadFlags (v0252-attnlat): WHIRL_ATTN_PFX, the one-clause f16 prefill attention attn_pfx_f16r (opt-in, same bits)
+    Value attn_pfx;
+    // numerics::loadFlags (v0252-attnsx): WHIRL_ATTN_SXN, attn_sxn<NP> for attn_sx<NP> (opt-in, same bits)
+    Value attn_sxn;
+    // Model::load (v0252-kvlong2, O1): WHIRL_DQ_FULL=0 keeps the q8 / q8h / q4 prefill dequant copy FFN-sized (the plan before O1)
+    Value dq_full;
+    // Model::load (v0252-pp2k2, through gemmTailEnv below): the f16 GEMM token-tail split (ops::GemmFlags::gemm_tail)
+    Value gemm_tail;
+    // numerics::loadFlags (v0252-8smoe, PLAN V1-147): WHIRL_MOEP_GUW, the routing-aware wide moep gate + up variant (or 0 = off)
+    Value moep_guw;
+    // numerics::loadFlags (v0252-8smoe2, PLAN V1-147): WHIRL_MOEP_DHS (C, coalesced f16 down epilogue), WHIRL_MOEP_DNA (D, the
+    // COMB 5 atomic down variant name), WHIRL_MOEP_FQ (E, fused-dequant moep twins); all opt-in
+    Value moep_dhs, moep_dna, moep_fq;
+    // numerics::loadFlags (v0252-8sq4, F8): WHIRL_DQ4_ORDER, WHIRL_DQ4_MINKEYS; Model::load (fallback): WHIRL_FAST_KVQ8H
+    Value dq4_order, dq4_min_keys, fast_kvq8h;
+    // numerics::loadFlags (v0252-8sq5): WHIRL_DQ4_SPLITS (the q4 decode split count: profile table / today's rule / forced)
+    Value dq4_splits;
+    // numerics::loadOverrides (v0252-headq): WHIRL_HEADQ (the fast Q4_K copy of the output head; fast-only, opt-in)
+    Value headq;
 
     struct Entry {
         const char* name;  // without the WHIRL_ prefix
         Value EnvSnapshot::* field;
     };
-    static constexpr std::size_t n_names = 65;
+    static constexpr std::size_t n_names = 87;  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
     // every field, once; the reflection test checks the count against sizeof(EnvSnapshot)
     static const std::array<Entry, n_names>& names();
 
@@ -86,6 +121,13 @@ inline ForwardEnv forwardEnv(const EnvSnapshot& env) {
     f.prec_gemvh = !env.prec_gemvh || env.prec_gemvh->c_str()[0] != '0';
     f.prec_gs = env.prec_gs && env.prec_gs->c_str()[0] != 0 ? std::atoi(env.prec_gs->c_str()) : -1;
     return f;
+}
+
+// v0252-pp2k2: WHIRL_GEMM_TAIL, read once per load (Model::load -> Context::gemm_tail): not set / "" -> -1 (the device
+// profile's gemm_tail), "0" -> 0 (off), any other value -> 1 (on, on any family)
+inline int gemmTailEnv(const EnvSnapshot& env) {
+    if (!env.gemm_tail || env.gemm_tail->empty()) return -1;
+    return *env.gemm_tail == "0" ? 0 : 1;
 }
 
 // The snapshot of the load that made `m` (LoadOptions::env, kept by Model::load). A Model that did not come from

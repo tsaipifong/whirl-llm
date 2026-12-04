@@ -7,7 +7,9 @@
 #include "ops_fakes.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -28,8 +30,17 @@ kn::KernelTable moeTable(bool g1151) {
     k.moe_gu_f[q8] = tag("moe_gu_f_q8_0");
     k.gemm_moe[mx] = tag("gemm_moe_mxfp4");
     k.gemm_moe32[mx] = tag("gemm_moe32_mxfp4");
+    // v0252-f5 moeskip entry points: both code objects (routing, prefill grouping / combine, generic MXFP4 decode twins)
+    k.moe_topk_skip = tag("moe_topk_skip");
+    k.moe_skip_apply = tag("moe_skip_apply");
+    k.moe_route_skip = tag("moe_route_skip");
+    k.moe_combine_skip = tag("moe_combine_skip");
+    k.moe_gu_skip_mx = tag("moe_gu_skip_mx");
+    k.moe_down_skip_mx = tag("moe_down_skip_mx");
     if (g1151) {
         k.moe_tiles = tag("moe_tiles");
+        k.moe_tiles_skip = tag("moe_tiles_skip");  // v0252-f5: gfx1151 only
+        k.moe_combine4_skip = tag("moe_combine4_skip");
         k.gemm_moegu[mx] = tag("gemm_moegu_mxfp4");
         k.gemm_moe32r[mx] = tag("gemm_moe32r_mxfp4");
         k.moe_router_fused_i16 = tag("moe_router_fused_i16");  // v0251-a11port: gfx1151 code object only
@@ -49,6 +60,8 @@ kn::KernelTable moeTable(bool g1151) {
         k.gemm8r_moe32h = tag("gemm8r_moe32h");
         k.moe_gather_fp8 = tag("moe_gather_fp8");
         k.silu_mul_x8h = tag("silu_mul_x8h");
+        k.moe_gu_skip_mxw = tag("moe_gu_skip_mxw");  // v0252-f5: gfx1201 only (whole-block decode experts)
+        k.moe_down_skip_mxw = tag("moe_down_skip_mxw");
     }
     return k;
 }
@@ -381,6 +394,785 @@ void testOpsMoeYdh(ops::MoeProblem p, const kn::KernelTable& k97_in, const kn::K
     CHECK(e.kind == ops::MoePrefillKind::fused_gu && !e.ydh && !e.comb4 && nameOf(e.fdn) == "gemm_moe32r_mxfp4");
 }
 
+// v0252-f5 (F5 moeskip, from feat027-moeskip-r1 4b6474b; DISCOVERY v4 rule 3.0-1: new entry points only): ops::chooseMoe's
+// moeskip choice (MoePlan::skip). A block skips only when the flag is on (moe_skip_thr > 0, never with prec_dec) and EVERY
+// kernel of its path has a skip entry point: the routing (moe_topk_skip, or moe_skip_apply after the fused router), the
+// decode experts (the whole-block or the generic MXFP4 twins, swapped into gu / down with the same grids), the prefill
+// grouping / combine (moe_route_skip, moe_tiles_skip on the 64-token list paths, moe_combine_skip / moe_combine4_skip; never
+// the fused or f16 combines). Otherwise the block keeps the plan it had (moe_topk; no id is ever -1). Tables: the gfx1201
+// object (whole-block twins) and the gfx1151 one (no whole-block kernels, generic twins, moe_tiles_skip, moe_combine4_skip,
+// the moep default). Fails before the port (chooseMoe never sets skip).
+void testOpsMoeSkip(ops::MoeProblem p) {
+    p.rcnt_buf = true;
+    p.cnt_buf = true;
+    // v0252-f5fix: a kn::KernelTable is ~140 KB; main -> testOpsMoe -> testOpsMoeSkip -> moeTable held 7 of them on the 1 MB
+    // main stack (1.12 MB of frames) and whirl-ops-tests / whirl-iso-ops-moe-tests died with 0xC00000FD before any output.
+    // Tables live in static storage (built once) or on the heap (the mutated copies), as in testAttnKgVariant (v0252-c1asan)
+    // and llama.cpp test-backend-ops (test cases in std::unique_ptr).
+    static const kn::KernelTable k97 = moeTable(false);
+    const std::unique_ptr<kn::KernelTable> k8p(new kn::KernelTable(moeTable(true)));  // direct-initialized on the heap
+    kn::KernelTable& k8 = *k8p;
+    k8.moe_gu_mxw = k8.moe_down_mxw = nullptr;  // the real gfx1151 object has no whole-block MXFP4 decode experts
+    k8.moep_gu[kn::kMoepDefault.gu] = tag("gemm_moepgu_def");
+    k8.moep_dn[kn::kMoepDefault.dn] = tag("gemm_moepdn_def");
+    k8.moep_dc[kn::kMoepDefault.dn] = tag("gemm_moepdc_def");
+    k8.moep_dh[kn::kMoepDefault.dn] = tag("gemm_moepdh_def");
+    k8.moep_dhc[kn::kMoepDefault.dn] = tag("gemm_moepdhc_def");
+    k8.moep_da[kn::kMoepDefault.dn] = tag("gemm_moepda_def");
+    k8.moe_combine4 = tag("moe_combine4");
+    k8.moe_combine4h = tag("moe_combine4h");
+    CHECK(k97.moe_gu_skip_mxw != nullptr && k8.moe_gu_skip_mxw == nullptr && k8.moe_tiles_skip != nullptr && k97.moe_tiles_skip == nullptr);
+    ops::MoeFlags fast;  // R9700 fast: int8 decode, fp8 prefill, whole-block decode experts
+    fast.moe_fp8 = true;
+    fast.moep_comb_ok = ops::moepCombFor(false, true);
+    fast.moe_skip_thr = 0.05f;
+    ops::MoeFlags noskip = fast;
+    noskip.moe_skip_thr = 0.f;
+    CHECK(ops::MoeFlags{}.moe_skip_thr == 0.f && ops::MoeFlags{}.moe_skip_min == 1u && !ops::MoePlan{}.skip);
+    auto same = [](const ops::MoePlan& a, const ops::MoePlan& b) {
+        return a.small == b.small && a.small_q8 == b.small_q8 && a.bits == b.bits && a.gu_split == b.gu_split && a.gu_up == b.gu_up &&
+               a.gu_grid.x == b.gu_grid.x && a.gu_grid.y == b.gu_grid.y && a.down_grid.x == b.down_grid.x && a.down_grid.y == b.down_grid.y &&
+               a.router == b.router && a.kind == b.kind && a.bn == b.bn && a.max_tiles == b.max_tiles && a.fgu == b.fgu && a.fdn == b.fdn &&
+               a.g_gate == b.g_gate && a.g_up == b.g_up && a.g_down == b.g_down && a.gu_pgrid.x == b.gu_pgrid.x && a.dn_pgrid.x == b.dn_pgrid.x &&
+               a.max_tiles64 == b.max_tiles64 && a.gu_bn == b.gu_bn && a.comb_fused == b.comb_fused && a.comb4 == b.comb4 && a.ydh == b.ydh &&
+               a.comb_atomic == b.comb_atomic && a.comb_grid.x == b.comb_grid.x && a.comb_grid.y == b.comb_grid.y && a.rbf == b.rbf;
+    };
+    // ---- R9700: decode (n = 1), MTP verify rows (2..16) and the wide verify (17..32): the whole-block twins, same grids
+    ops::MoeFlags wide = fast;
+    wide.small_max = 32;
+    for (std::uint32_t n = 1; n <= 32; ++n) {
+        p.n = n;
+        const ops::MoeFlags& f = n <= 16 ? fast : wide;
+        ops::MoeFlags f0 = f;
+        f0.moe_skip_thr = 0.f;
+        const ops::MoePlan a = ops::chooseMoe(p, f, k97, k97.silu_mul_x8h), b = ops::chooseMoe(p, f0, k97, k97.silu_mul_x8h);
+        CHECK_DETAIL(a.skip && a.small_q8 && nameOf(a.gu) == "moe_gu_skip_mxw" && nameOf(a.down) == "moe_down_skip_mxw" && a.router == nullptr &&
+                         !b.skip && nameOf(b.gu) == "moe_gu_mxw" && same(a, b),
+                     "R9700 decode n=" + std::to_string(n) + ": " + nameOf(a.gu) + " / " + nameOf(a.down));
+    }
+    // WHIRL_MOE_MXW=0: the generic MXFP4 twins
+    p.n = 1;
+    {
+        ops::MoeFlags g = fast;
+        g.moe_mxw = false;
+        const ops::MoePlan a = ops::chooseMoe(p, g, k97, k97.silu_mul_x8h);
+        CHECK(a.skip && nameOf(a.gu) == "moe_gu_skip_mx" && nameOf(a.down) == "moe_down_skip_mx");
+    }
+    // the flag off (balance / precise / fast without the item): exactly the old plan, decode and prefill, both tables
+    for (const std::uint32_t n : {1u, 2u, 16u, 512u, 4096u})
+        for (const kn::KernelTable* k : {&k97, static_cast<const kn::KernelTable*>(&k8)}) {
+            p.n = n;
+            ops::MoeFlags pre;
+            pre.prec_dec = true;
+            pre.moe_skip_thr = 0.05f;  // never with prec_dec (precise, f16 decode activations): the precise experts never see -1
+            const ops::MoePlan a = ops::chooseMoe(p, noskip, *k, k->silu_mul_x8h), c = ops::chooseMoe(p, pre, *k, k->silu_mul_x8h);
+            ops::MoeFlags pre0 = pre;
+            pre0.moe_skip_thr = 0.f;
+            CHECK_DETAIL(!a.skip && !c.skip && same(c, ops::chooseMoe(p, pre0, *k, k->silu_mul_x8h)), "flag off / prec_dec n=" + std::to_string(n));
+        }
+    // gate / up of different types (two launches): no twin for that path -> no skip, the old plan
+    {
+        ops::MoeProblem q = p;
+        q.n = 2;
+        q.up_ty = GgmlType::q8_0;
+        const ops::MoePlan a = ops::chooseMoe(q, fast, k97, k97.silu_mul_x8h);
+        CHECK(!a.skip && a.gu_split && nameOf(a.gu) == "moe_gu_mxw" && same(a, ops::chooseMoe(q, noskip, k97, k97.silu_mul_x8h)));
+        q.n = 4096;
+        CHECK(!ops::chooseMoe(q, fast, k97, k97.silu_mul_x8h).skip);  // not MXFP4 experts: never (the item needs MXFP4 experts)
+    }
+    // ---- R9700 prefill: fp8 (512 rows: 32-token tiles, 4096: 64), gemmr (WHIRL_MOE_FP8=0), generic (WHIRL_MOE_RBF=0)
+    for (const std::uint32_t n : {512u, 4096u}) {
+        p.n = n;
+        const ops::MoePlan a = ops::chooseMoe(p, fast, k97, k97.silu_mul_x8h), b = ops::chooseMoe(p, noskip, k97, k97.silu_mul_x8h);
+        CHECK_DETAIL(a.skip && a.kind == ops::MoePrefillKind::fp8 && !a.comb4 && same(a, b), "R9700 prefill fp8 n=" + std::to_string(n));
+        ops::MoeFlags g = fast;
+        g.moe_fp8 = false;
+        CHECK_DETAIL(ops::chooseMoe(p, g, k97, k97.silu_mul_x8h).skip && ops::chooseMoe(p, g, k97, k97.silu_mul_x8h).kind == ops::MoePrefillKind::gemmr,
+                     "R9700 prefill gemmr n=" + std::to_string(n));
+        g.moe_rbf = false;
+        CHECK_DETAIL(ops::chooseMoe(p, g, k97, k97.silu_mul_x8h).skip && ops::chooseMoe(p, g, k97, k97.silu_mul_x8h).kind == ops::MoePrefillKind::generic,
+                     "R9700 prefill generic n=" + std::to_string(n));
+    }
+    // ---- 8060S: decode with the fused router (+ moe_skip_apply) and without it (moe_topk_skip); generic MXFP4 twins
+    ops::MoeFlags f8 = fast;
+    f8.moe_fp8 = false;
+    f8.moe_rfuse = true;
+    ops::setMoep(f8, static_cast<std::uint32_t>(kn::kMoepDefault.gu) + 1, static_cast<std::uint32_t>(kn::kMoepDefault.dn) + 1, kn::kMoepDefault.comb);
+    ops::MoeFlags f80 = f8;
+    f80.moe_skip_thr = 0.f;
+    for (const std::uint32_t n : {1u, 2u, 16u}) {
+        p.n = n;
+        const ops::MoePlan a = ops::chooseMoe(p, f8, k8, k8.silu_mul_x8h), b = ops::chooseMoe(p, f80, k8, k8.silu_mul_x8h);
+        CHECK_DETAIL(a.skip && nameOf(a.router) == "moe_router_fused_i16" && nameOf(a.gu) == "moe_gu_skip_mx" && nameOf(a.down) == "moe_down_skip_mx" &&
+                         !b.skip && nameOf(b.gu) == "moe_gu_mxfp4" && same(a, b),
+                     "8060S decode n=" + std::to_string(n) + ": " + nameOf(a.gu));
+        ops::MoeFlags nr = f8;
+        nr.moe_rfuse = false;
+        const ops::MoePlan c = ops::chooseMoe(p, nr, k8, k8.silu_mul_x8h);
+        CHECK_DETAIL(c.skip && c.router == nullptr && nameOf(c.gu) == "moe_gu_skip_mx", "8060S decode, two-kernel router n=" + std::to_string(n));
+    }
+    // ---- 8060S prefill: fused_gu (< 1024 rows), moep with the default moe_combine4, COMB 5 (atomic) yes, COMB 2 / 3 / 4 no
+    p.n = 512;
+    {
+        const ops::MoePlan a = ops::chooseMoe(p, f8, k8, k8.silu_mul_x8h);
+        CHECK(a.skip && a.kind == ops::MoePrefillKind::fused_gu && !a.comb4 && same(a, ops::chooseMoe(p, f80, k8, k8.silu_mul_x8h)));
+    }
+    p.n = 4096;
+    {
+        const ops::MoePlan a = ops::chooseMoe(p, f8, k8, k8.silu_mul_x8h);
+        CHECK(a.skip && a.kind == ops::MoePrefillKind::moep && a.comb4 && !a.comb_fused && same(a, ops::chooseMoe(p, f80, k8, k8.silu_mul_x8h)));
+        for (const std::uint32_t cm : {2u, 3u, 4u, 5u}) {
+            ops::MoeFlags g = f8;
+            g.moep_comb = cm;
+            ops::MoeFlags g0 = g;
+            g0.moe_skip_thr = 0.f;
+            const ops::MoePlan c = ops::chooseMoe(p, g, k8, k8.silu_mul_x8h), c0 = ops::chooseMoe(p, g0, k8, k8.silu_mul_x8h);
+            CHECK_DETAIL(c.skip == (cm == 5) && same(c, c0), "8060S moep COMB " + std::to_string(cm) + ": skip " + (c.skip ? "yes" : "no"));
+        }
+    }
+    // ---- a missing entry point of the path: no skip, the old plan
+    {
+        p.n = 1;
+        const auto mp = std::make_unique<kn::KernelTable>(k97);  // heap, see the note at the top of the function
+        kn::KernelTable& m = *mp;
+        m.moe_down_skip_mxw = nullptr;
+        CHECK(!ops::chooseMoe(p, fast, m, m.silu_mul_x8h).skip && nameOf(ops::chooseMoe(p, fast, m, m.silu_mul_x8h).gu) == "moe_gu_mxw");
+        m = k97;
+        m.moe_topk_skip = nullptr;
+        CHECK(!ops::chooseMoe(p, fast, m, m.silu_mul_x8h).skip);
+        m = k8;
+        m.moe_skip_apply = nullptr;  // the fused router without the apply pass
+        CHECK(!ops::chooseMoe(p, f8, m, m.silu_mul_x8h).skip);
+        p.n = 4096;
+        m = k97;
+        m.moe_route_skip = nullptr;
+        CHECK(!ops::chooseMoe(p, fast, m, m.silu_mul_x8h).skip);
+        m = k97;
+        m.moe_combine_skip = nullptr;
+        CHECK(!ops::chooseMoe(p, fast, m, m.silu_mul_x8h).skip);
+        m = k8;
+        m.moe_combine4_skip = nullptr;  // moep's moe_combine4
+        CHECK(!ops::chooseMoe(p, f8, m, m.silu_mul_x8h).skip);
+        m = k8;
+        m.moe_tiles_skip = nullptr;
+        CHECK(!ops::chooseMoe(p, f8, m, m.silu_mul_x8h).skip);
+        p.n = 512;
+        CHECK(!ops::chooseMoe(p, f8, m, m.silu_mul_x8h).skip);  // fused_gu's 64-token list
+    }
+}
+
+// v0252-combfix (PLAN V1-119; KB v0252-ornbal:moep-comb3-row-floor-schedule-dependence): 8060S release gate step
+// seq_moe_balance FAIL 2026-11-13 - 2 of 7 server chunk schedules gave other last-row logits bits than the cold reference
+// (Ornith-1.5-35B-A3B MXFP4, balance). Cause: v0252-ornkv2 (PLAN V1-94) made COMB 3 (f16 expert outputs moe_yd +
+// moe_combine4h) the gfx1151 balance default (and the fast one where moeskip is off), but chooseMoe's row floor (moepWide,
+// Ornith: n >= 1024 rows) dropped the combine class together with the moep tiling, so a forward of 284 rows stored moe_yd
+// as f32 and one of 1308 rows as f16: a token's MoE numeric class followed the row count of the forward it landed in.
+// The rule (docs/guide/en/kv-and-caching.md section 7, FIX-TEST-B; the same rule form as testOpsMoeSegJoin): within ONE
+// mode the MoE numeric class of a prefill row is the same for every forward size, on the gfx1151 table as on the gfx1201
+// one. The floor may still change the TILING (fused_gu gate + up below it, the moep GEMMs from it: bitwise equal), never
+// the stored type of the expert outputs. Not a balance == precise requirement: one mode against itself.
+// Fails before the fix (n = 284: bits moe_f16_gemm / ydh 0, n = 1308: moe_lossy_gemm / ydh 1).
+void testOpsMoeCombRows(ops::MoeProblem p) {
+    p.rcnt_buf = true;
+    p.cnt_buf = true;
+    static const kn::KernelTable k97 = moeTable(false);
+    // the gfx1151 code object: every moep variant with all of its epilogue twins (kernels/gfx1151/moe_prefill_mt.hip
+    // MOEPGU_ENTRY / MOEPDN_ENTRY), no whole-block MXFP4 decode experts; heap (a kn::KernelTable is ~140 KB, v0252-f5fix)
+    const std::unique_ptr<kn::KernelTable> k8p(new kn::KernelTable(moeTable(true)));
+    kn::KernelTable& k8 = *k8p;
+    k8.moe_gu_mxw = k8.moe_down_mxw = nullptr;
+    for (int v = 0; v < kn::kMoepGuN; ++v) k8.moep_gu[v] = tag(std::string("gemm_moepgu_") + kn::kMoepGu[v].name + "_mxfp4");
+    for (int v = 0; v < kn::kMoepDnN; ++v) {
+        k8.moep_dn[v] = tag(std::string("gemm_moepdn_") + kn::kMoepDn[v].name + "_mxfp4");
+        k8.moep_dc[v] = tag(std::string("gemm_moepdc_") + kn::kMoepDn[v].name + "_mxfp4");
+        k8.moep_dh[v] = tag(std::string("gemm_moepdh_") + kn::kMoepDn[v].name + "_mxfp4");
+        k8.moep_dhc[v] = tag(std::string("gemm_moepdhc_") + kn::kMoepDn[v].name + "_mxfp4");
+        k8.moep_da[v] = tag(std::string("gemm_moepda_") + kn::kMoepDn[v].name + "_mxfp4");
+    }
+    k8.moe_combine4 = tag("moe_combine4");
+    k8.moe_combine4h = tag("moe_combine4h");
+    // what decides a row's bits: the experts' class, the stored type of the expert outputs and the combine's arithmetic
+    // (moe_combine4 == moe_combine and fused_gu == moep bitwise, so kind / comb4 / tiles are not part of it), and whether
+    // the block drops slots
+    auto cls = [](const ops::MoePlan& a) {
+        return std::string(a.small ? (a.small_q8 ? "q8row" : "f32row") : "gemm") + " bits " + std::to_string(static_cast<int>(a.bits)) + " ydh " +
+               (a.ydh ? "1" : "0") + " fusedh " + (a.ydh && a.comb_fused ? "1" : "0") + " atomic " + (a.comb_atomic ? "1" : "0") + " skip " +
+               (a.skip ? "1" : "0");
+    };
+    const unsigned gu1 = static_cast<unsigned>(kn::kMoepDefault.gu) + 1, dn1 = static_cast<unsigned>(kn::kMoepDefault.dn) + 1;
+    // the three flag sets that reach COMB 3 on the 8060S (numerics.cpp moepCombDefault): balance; fast with moeskip off;
+    // fast with moeskip on and an explicit WHIRL_MOEP_COMB=3 (the screen's other arm)
+    ops::MoeFlags bal, fst, fsk;
+    for (ops::MoeFlags* f : {&bal, &fst, &fsk}) ops::setMoep(*f, gu1, dn1, 3);
+    bal.moep_comb_ok = ops::moepCombFor(false, false);
+    fst.moep_comb_ok = fsk.moep_comb_ok = ops::moepCombFor(false, true);
+    fsk.moe_skip_thr = 0.05f;
+    const struct {
+        const char* name;
+        const ops::MoeFlags* f;
+    } arms[] = {{"balance", &bal}, {"fast, moeskip off", &fst}, {"fast, moeskip on + COMB 3", &fsk}};
+    for (const auto& arm : arms) {
+        const ops::MoeFlags& f = *arm.f;
+        // the two forward sizes of the failing gate run: [9216,9500] = 284 rows and [8192,9500] = 1308 rows
+        p.n = 284;
+        const ops::MoePlan a = ops::chooseMoe(p, f, k8, k8.silu_mul_x8h);
+        p.n = 1308;
+        const ops::MoePlan b = ops::chooseMoe(p, f, k8, k8.silu_mul_x8h);
+        CHECK_DETAIL(a.bits == b.bits && a.ydh == b.ydh,
+                     std::string(arm.name) + ": n=284 [" + cls(a) + "] n=1308 [" + cls(b) + "]");
+        CHECK_DETAIL(cls(a) == cls(b), std::string(arm.name) + ": n=284 [" + cls(a) + "] n=1308 [" + cls(b) + "]");
+        // every prefill forward size (above the decode experts' rows) against the wide one
+        std::uint32_t bad = 0, first_bad = 0;
+        for (std::uint32_t n = f.small_max + 1; n <= 4096; ++n) {
+            p.n = n;
+            if (cls(ops::chooseMoe(p, f, k8, k8.silu_mul_x8h)) != cls(b)) {
+                if (bad++ == 0) first_bad = n;
+            }
+        }
+        CHECK_DETAIL(bad == 0u, std::string(arm.name) + ": " + std::to_string(bad) + " prefill forward sizes of 17..4096 with another class than n=1308, first n=" +
+                                    std::to_string(first_bad));
+        // the wide forward keeps the V1-94 plan: the moep GEMMs, gemm_moepdh of the default DN variant, moe_combine4h's grid
+        CHECK_DETAIL(b.kind == ops::MoePrefillKind::moep && b.ydh && b.comb4 && !b.comb_fused && !b.comb_atomic && !b.skip &&
+                         b.bits == ops::MoeBits::moe_lossy_gemm && nameOf(b.fgu) == "gemm_moepgu_g64n64k64_mxfp4" &&
+                         nameOf(b.fdn) == "gemm_moepdh_m128w4n128k64_mxfp4" && b.bn == 128 && b.comb_grid.x == 2 && b.comb_grid.y == 1308,
+                     std::string(arm.name) + ": wide plan " + nameOf(b.fgu) + " / " + nameOf(b.fdn));
+        // the narrow forward keeps the 0.2.5 tiling (B26-43: the fused gate + up over 64-token tiles, the down GEMM over
+        // 32-token tiles) and takes the f16-output down twin of that tile (gemm_moepdh_m128w4n32k64 = gemm_moe32r's tile,
+        // gemm_moe32r's arguments, so ffn.cpp's fused_gu launch is unchanged) + moe_combine4h
+        CHECK_DETAIL(a.kind == ops::MoePrefillKind::fused_gu && a.ydh && a.comb4 && !a.comb_fused && !a.comb_atomic && !a.skip &&
+                         a.bits == ops::MoeBits::moe_lossy_gemm && nameOf(a.fgu) == "gemm_moegu_mxfp4" &&
+                         nameOf(a.fdn) == "gemm_moepdh_m128w4n32k64_mxfp4",
+                     std::string(arm.name) + ": narrow plan " + nameOf(a.fgu) + " / " + nameOf(a.fdn));
+        CHECK(a.bn == 32 && a.max_tiles == (284 * 8 + 31) / 32 + 256 && a.max_tiles64 == (284 * 8 + 63) / 64 + 256 &&
+              a.gu_pgrid.x == a.max_tiles64 * 8 && a.dn_pgrid.x == a.max_tiles * 16 && a.comb_grid.x == 2 && a.comb_grid.y == 284);
+    }
+    // a code object without the 32-token f16 twin: the narrow forward takes the caller's DN variant's (its tile list, its
+    // row blocks) - the class never waits for a kernel the wide path does not need
+    {
+        const auto kmp = std::make_unique<kn::KernelTable>(k8);
+        kn::KernelTable& km = *kmp;
+        for (int v = 0; v < kn::kMoepDnN; ++v)
+            if (v != kn::kMoepDefault.dn) km.moep_dh[v] = nullptr;
+        p.n = 284;
+        const ops::MoePlan a = ops::chooseMoe(p, bal, km, km.silu_mul_x8h);
+        CHECK_DETAIL(a.kind == ops::MoePrefillKind::fused_gu && a.ydh && a.comb4 && a.bits == ops::MoeBits::moe_lossy_gemm &&
+                         nameOf(a.fgu) == "gemm_moegu_mxfp4" && nameOf(a.fdn) == "gemm_moepdh_m128w4n128k64_mxfp4" && a.bn == 128 &&
+                         a.max_tiles == (284 * 8 + 127) / 128 + 256 && a.dn_pgrid.x == a.max_tiles * 16,
+                     "narrow plan without the 32-token twin: " + nameOf(a.fdn) + " bn " + std::to_string(a.bn));
+    }
+    // a code object with the moep GEMMs but no fused gate + up (none ships): no narrow-tile plan can carry the f16 class, so
+    // the moep GEMMs serve every forward size (moepFloor keep) rather than the class changing with the rows
+    {
+        const auto kmp = std::make_unique<kn::KernelTable>(k8);
+        kn::KernelTable& km = *kmp;
+        km.gemm_moegu[ti(GgmlType::mxfp4)] = nullptr;
+        p.n = 284;
+        const ops::MoePlan a = ops::chooseMoe(p, bal, km, km.silu_mul_x8h);
+        p.n = 1308;
+        const ops::MoePlan b = ops::chooseMoe(p, bal, km, km.silu_mul_x8h);
+        CHECK_DETAIL(a.kind == ops::MoePrefillKind::moep && a.ydh && cls(a) == cls(b) && nameOf(a.fgu) == "gemm_moepgu_g64n64k64_mxfp4" &&
+                         nameOf(a.fdn) == "gemm_moepdh_m128w4n128k64_mxfp4" && a.fgu == b.fgu && a.fdn == b.fdn,
+                     "no fused gate + up: n=284 [" + cls(a) + "] " + nameOf(a.fdn) + " n=1308 [" + cls(b) + "] " + nameOf(b.fdn));
+        // the bitwise default (COMB 1) is still floored there: the generic grouped GEMM below the floor, the same bits
+        ops::MoeFlags c1 = bal;
+        c1.moep_comb = 1;
+        p.n = 284;
+        const ops::MoePlan c = ops::chooseMoe(p, c1, km, km.silu_mul_x8h);
+        CHECK_DETAIL(c.kind == ops::MoePrefillKind::generic && !c.ydh && c.bits == ops::MoeBits::moe_f16_gemm,
+                     "no fused gate + up, COMB 1: n=284 [" + cls(c) + "]");
+    }
+    // where the wide forward does not get the f16 class, the narrow one does not either (and the other way round):
+    // precise (prec_dec, or the bitwise class with WHIRL_Q8DEC=1), no gemm_moepdh of the caller's variant, no moe_combine4h,
+    // the moep variants off, E % 4 != 0 - and the bit-identical combines 0 / 1 / 2 keep the 0.2.5.1 plans on both sides
+    {
+        struct Case {
+            std::string name;
+            ops::MoeFlags f;
+            std::unique_ptr<kn::KernelTable> k;
+            ops::MoeProblem p;
+        };
+        std::vector<Case> cs;
+        auto add = [&](const std::string& name, const ops::MoeFlags& f) -> Case& {
+            cs.push_back(Case{name, f, std::make_unique<kn::KernelTable>(k8), p});
+            return cs.back();
+        };
+        ops::MoeFlags pre = bal;
+        pre.prec_dec = true;
+        pre.moep_comb_ok = ops::moepCombFor(true, false);
+        add("precise", pre);
+        ops::MoeFlags q8p = bal;
+        q8p.moep_comb_ok = ops::moepCombFor(true, false);
+        add("precise + WHIRL_Q8DEC=1", q8p);
+        add("no gemm_moepdh of the DN variant", bal).k->moep_dh[kn::kMoepDefault.dn] = nullptr;
+        add("no moe_combine4h", bal).k->moe_combine4h = nullptr;
+        ops::MoeFlags nogu = bal;
+        nogu.moep_gu = -1;
+        add("WHIRL_MOEP_GU=0", nogu);
+        add("E % 4 != 0", bal).p.E = 2050;
+        for (const unsigned cm : {0u, 1u, 2u}) {
+            ops::MoeFlags c = bal;
+            c.moep_comb = cm;
+            add("COMB " + std::to_string(cm), c);
+            ops::MoeFlags s = fsk;  // fast with moeskip: COMB 1 is its default (numerics.cpp moepCombMoeSkip)
+            s.moep_comb = cm;
+            add("fast moeskip COMB " + std::to_string(cm), s);
+        }
+        for (Case& c : cs) {
+            c.p.n = 284;
+            const ops::MoePlan a = ops::chooseMoe(c.p, c.f, *c.k, c.k->silu_mul_x8h);
+            c.p.n = 1308;
+            const ops::MoePlan b = ops::chooseMoe(c.p, c.f, *c.k, c.k->silu_mul_x8h);
+            CHECK_DETAIL(!a.ydh && !b.ydh && a.bits == ops::MoeBits::moe_f16_gemm && b.bits == ops::MoeBits::moe_f16_gemm &&
+                             a.kind == ops::MoePrefillKind::fused_gu && nameOf(a.fdn) == "gemm_moe32r_mxfp4" && a.bn == 32,
+                         c.name + ": n=284 [" + cls(a) + "] " + nameOf(a.fdn) + " n=1308 [" + cls(b) + "] " + nameOf(b.fdn));
+        }
+    }
+    // the gfx1201 table (R9700): COMB 3 from the caller's flag at any prefill n (v0252-moedf16), unchanged
+    {
+        const auto k97p = std::make_unique<kn::KernelTable>(k97);
+        k97p->moe_combine4h = tag("moe_combine4h");
+        ops::MoeFlags r = bal;
+        ops::setMoep(r, 0, 0, 3);
+        r.moe_fp8 = true;
+        std::uint32_t bad = 0;
+        p.n = 1308;
+        const std::string want = cls(ops::chooseMoe(p, r, *k97p, k97p->silu_mul_x8h));
+        for (std::uint32_t n = r.small_max + 1; n <= 4096; ++n) {
+            p.n = n;
+            const ops::MoePlan a = ops::chooseMoe(p, r, *k97p, k97p->silu_mul_x8h);
+            if (cls(a) != want || !a.ydh || a.kind != ops::MoePrefillKind::fp8) ++bad;
+        }
+        CHECK_EQ(bad, 0u);
+    }
+}
+
+// v0252-8smoe (B, PLAN V1-147): the routing-aware wide gate + up tile (MoeFlags::moep_guw, ops::moepGuFor): a moep forward
+// whose experts average at least the wide variant's token tile (n * K >= bn * R; Ornith 8 of 256 with g64n128k64: n >= 4096
+// rows) runs the wide gate + up variant (gu_bn, max_tiles64 and the grid follow it); below it, with the flag off (-1), with
+// the wide kernel missing from the code object or an index out of range, the plan is field for field the moep_gu plan.
+// Nothing else moves: the down GEMM, its tile list, the combine (every COMB) and the skip choice. The R9700 table (no moep
+// kernels) is unchanged. Fails to build before the change (no MoeFlags::moep_guw / setMoepGuw / moepGuFor).
+void testOpsMoeGuw(ops::MoeProblem p, const kn::KernelTable& k97, const kn::KernelTable& k8) {
+    const auto kmp = std::make_unique<kn::KernelTable>(k8);  // heap (v0252-f5fix)
+    kn::KernelTable& km = *kmp;
+    for (int v = 0; v < kn::kMoepGuN; ++v) km.moep_gu[v] = tag(std::string("gemm_moepgu_") + kn::kMoepGu[v].name + "_mxfp4");
+    for (int v = 0; v < kn::kMoepDnN; ++v) {
+        km.moep_dn[v] = tag(std::string("gemm_moepdn_") + kn::kMoepDn[v].name + "_mxfp4");
+        km.moep_dh[v] = tag(std::string("gemm_moepdh_") + kn::kMoepDn[v].name + "_mxfp4");
+        km.moep_da[v] = tag(std::string("gemm_moepda_") + kn::kMoepDn[v].name + "_mxfp4");
+    }
+    km.moe_combine4 = tag("moe_combine4");
+    km.moe_combine4h = tag("moe_combine4h");
+    ops::MoeFlags f0;  // the 8060S default moep plan (g64n64k64 + m128w4n128k64 + moe_combine4)
+    ops::setMoep(f0, 1, 3, 1);
+    CHECK(f0.moep_guw == -1);
+    ops::setMoepGuw(f0, 0);
+    CHECK(f0.moep_guw == -1);
+    ops::MoeFlags fw = f0;
+    ops::setMoepGuw(fw, 2);  // the profile row: g64n128k64
+    CHECK(fw.moep_guw == 1 && kn::kMoepGu[1].bn == 128);
+    auto same = [](const ops::MoePlan& a, const ops::MoePlan& b) {
+        return a.kind == b.kind && a.bits == b.bits && a.bn == b.bn && a.max_tiles == b.max_tiles && a.max_tiles64 == b.max_tiles64 && a.fgu == b.fgu &&
+               a.fdn == b.fdn && a.gu_bn == b.gu_bn && a.comb4 == b.comb4 && a.comb_fused == b.comb_fused && a.ydh == b.ydh &&
+               a.comb_atomic == b.comb_atomic && a.comb_grid.x == b.comb_grid.x && a.comb_grid.y == b.comb_grid.y && a.gu_pgrid.x == b.gu_pgrid.x &&
+               a.dn_pgrid.x == b.dn_pgrid.x && a.skip == b.skip;
+    };
+    // the threshold: n * 8 >= 128 * 256 <=> n >= 4096 (the 8060S MoE forward size); 2058 = the pp 2k forward
+    CHECK(ops::moepGuFor(4095, 8, 256, fw, km) == 0 && ops::moepGuFor(4096, 8, 256, fw, km) == 1 && ops::moepGuFor(2058, 8, 256, fw, km) == 0);
+    CHECK(ops::moepGuFor(0xffffffffu, 8, 256, fw, km) == 1);  // no u32 overflow in n * K
+    CHECK(ops::moepGuFor(1u << 20, 8, 256, f0, km) == 0);     // off
+    for (const unsigned mode : {0u, 1u, 2u}) {  // precise / balance / fast class (prec_dec, moep_comb_ok)
+        ops::MoeFlags a = f0, b = fw;
+        for (ops::MoeFlags* x : {&a, &b}) {
+            x->prec_dec = mode == 0;
+            x->moep_comb_ok = ops::moepCombFor(mode == 0, mode == 2);
+        }
+        for (const unsigned comb : {0u, 1u, 2u, 3u, 5u}) {
+            a.moep_comb = b.moep_comb = comb;
+            for (const float skip : {0.f, 1.f}) {
+                a.moe_skip_thr = b.moe_skip_thr = mode == 2 ? skip : 0.f;
+                a.moe_skip_min = b.moe_skip_min = 6;
+                for (const unsigned n : {33u, 1023u, 1024u, 2058u, 4095u, 4096u, 4106u, 8192u, 32768u}) {
+                    ops::MoeProblem q = p;
+                    q.n = n;
+                    q.cnt_buf = true;
+                    const ops::MoePlan pa = ops::chooseMoe(q, a, km, km.silu_mul_x8h), pb = ops::chooseMoe(q, b, km, km.silu_mul_x8h);
+                    const std::string cell = "guw mode " + std::to_string(mode) + " comb " + std::to_string(comb) + " skip " +
+                                             std::to_string(static_cast<int>(skip)) + " n " + std::to_string(n);
+                    if (pa.kind == ops::MoePrefillKind::moep && n >= 4096) {
+                        CHECK_DETAIL(pb.kind == ops::MoePrefillKind::moep && nameOf(pb.fgu) == "gemm_moepgu_g64n128k64_mxfp4" && pb.gu_bn == 128 &&
+                                         pb.max_tiles64 == (n * 8 + 127) / 128 + 256 && pb.gu_pgrid.x == pb.max_tiles64 * (512 / 64),
+                                     cell + ": the wide gate + up tile");
+                        CHECK_DETAIL(nameOf(pa.fgu) == "gemm_moepgu_g64n64k64_mxfp4" && pa.gu_bn == 64, cell + ": the A arm keeps g64n64k64");
+                        // everything but the gate + up launch is the A arm's
+                        CHECK_DETAIL(pa.bits == pb.bits && pa.bn == pb.bn && pa.max_tiles == pb.max_tiles && pa.fdn == pb.fdn && pa.comb4 == pb.comb4 &&
+                                         pa.comb_fused == pb.comb_fused && pa.ydh == pb.ydh && pa.comb_atomic == pb.comb_atomic &&
+                                         pa.comb_grid.x == pb.comb_grid.x && pa.comb_grid.y == pb.comb_grid.y && pa.dn_pgrid.x == pb.dn_pgrid.x &&
+                                         pa.skip == pb.skip,
+                                     cell + ": only the gate + up launch moves");
+                    } else {
+                        CHECK_DETAIL(same(pa, pb), cell + ": the plan of moep_gu");
+                    }
+                }
+            }
+        }
+    }
+    // the wide kernel not in the code object, or an index outside kMoepGu: the moep_gu plan
+    ops::MoeProblem q = p;
+    q.n = 8192;
+    const ops::MoePlan base = ops::chooseMoe(q, f0, km, km.silu_mul_x8h);
+    {
+        const auto kxp = std::make_unique<kn::KernelTable>(km);
+        kxp->moep_gu[1] = nullptr;
+        CHECK(same(ops::chooseMoe(q, fw, *kxp, kxp->silu_mul_x8h), ops::chooseMoe(q, f0, *kxp, kxp->silu_mul_x8h)));
+        ops::MoeFlags fx = f0;
+        fx.moep_guw = kn::kMoepGuN;
+        CHECK(same(ops::chooseMoe(q, fx, km, km.silu_mul_x8h), base));
+    }
+    // another wide variant by WHIRL_MOEP_GUW (g64n256k32: from 256 tokens per expert = 8192 rows)
+    ops::MoeFlags f256 = f0;
+    ops::setMoepGuw(f256, 5);
+    CHECK(ops::moepGuFor(8191, 8, 256, f256, km) == 0 && ops::moepGuFor(8192, 8, 256, f256, km) == 4);
+    CHECK(nameOf(ops::chooseMoe(q, f256, km, km.silu_mul_x8h).fgu) == "gemm_moepgu_g64n256k32_mxfp4");
+    // GU off (WHIRL_MOEP_GU=0): no moep plan, the wide flag alone changes nothing
+    ops::MoeFlags g0 = fw;
+    g0.moep_gu = -1;
+    ops::MoeFlags g00 = f0;
+    g00.moep_gu = -1;
+    CHECK(same(ops::chooseMoe(q, g0, km, km.silu_mul_x8h), ops::chooseMoe(q, g00, km, km.silu_mul_x8h)));
+    // the R9700 table (no moep kernels): unchanged
+    CHECK(same(ops::chooseMoe(q, fw, k97, k97.silu_mul_x8h), ops::chooseMoe(q, f0, k97, k97.silu_mul_x8h)));
+}
+
+// v0252-8smoe2 (PLAN V1-147, levers C / D / E; all opt-in): MoeFlags moep_dhs / moep_dna / moep_fq (ops::setMoep2).
+//   C moep_dhs: where the plan stores f16 expert outputs (ydh: moep COMB 3, and the fused_gu kind below the row floor with
+//     COMB 3) fdn is gemm_moepdhs_<the same variant>; nothing else moves; without the twin in the table: unchanged.
+//   D moep_dna: where the plan runs the atomic scatter (comb_atomic: COMB 5, fast) fdn is gemm_moepda_<dna> when dna has
+//     the plan's token tile (else the plan's variant); the down grid follows dna's BM; nothing else moves.
+//   E moep_fq: on the moep / narrow-f16 plans fgu / fdn become their gemm_moepfq* twins (same variant, same epilogue) where
+//     the table has them and gate / down ncols are multiples of 256; nothing else moves (grids, tile lists, bits class).
+//   Off (the default) = the plan before the change, field for field; the R9700 table (no moep kernels) is unchanged.
+// Fails to build before the change (no MoeFlags::moep_dhs / moep_dna / moep_fq, setMoep2, kernel table twins).
+void testOpsMoep2(ops::MoeProblem p, const kn::KernelTable& k97, const kn::KernelTable& k8) {
+    const auto kmp = std::make_unique<kn::KernelTable>(k8);  // heap (v0252-f5fix)
+    kn::KernelTable& km = *kmp;
+    for (int v = 0; v < kn::kMoepGuN; ++v) km.moep_gu[v] = tag(std::string("gemm_moepgu_") + kn::kMoepGu[v].name + "_mxfp4");
+    for (int v = 0; v < kn::kMoepDnN; ++v) {
+        const std::string vn = kn::kMoepDn[v].name;
+        km.moep_dn[v] = tag("gemm_moepdn_" + vn + "_mxfp4");
+        km.moep_dh[v] = tag("gemm_moepdh_" + vn + "_mxfp4");
+        km.moep_da[v] = tag("gemm_moepda_" + vn + "_mxfp4");
+        km.moep_dhs[v] = tag("gemm_moepdhs_" + vn + "_mxfp4");
+        // the code object's fused-dequant twins: the variants with one lane per MXFP4 sub-block (BM * BK / 32 % 256 == 0)
+        if (kn::kMoepDn[v].bm * kn::kMoepDn[v].bk / 32 % 256 == 0) {
+            km.moep_fq_dn[v] = tag("gemm_moepfqdn_" + vn + "_mxfp4");
+            km.moep_fq_dh[v] = tag("gemm_moepfqdh_" + vn + "_mxfp4");
+            km.moep_fq_dhs[v] = tag("gemm_moepfqdhs_" + vn + "_mxfp4");
+            km.moep_fq_da[v] = tag("gemm_moepfqda_" + vn + "_mxfp4");
+        }
+    }
+    for (int v = 0; v < kn::kMoepGuN; ++v)
+        if (2 * kn::kMoepGu[v].gr * kn::kMoepGu[v].bk / 32 % 256 == 0) km.moep_fq_gu[v] = tag(std::string("gemm_moepfqgu_") + kn::kMoepGu[v].name + "_mxfp4");
+    CHECK(km.moep_fq_gu[0] != nullptr && km.moep_fq_gu[1] != nullptr && km.moep_fq_gu[2] == nullptr && km.moep_fq_dn[2] != nullptr &&
+          km.moep_fq_dn[3] != nullptr && km.moep_fq_dn[4] == nullptr);  // = kernels/gfx1151/moe_prefill_fq.hip's entry list
+    km.moe_combine4 = tag("moe_combine4");
+    km.moe_combine4h = tag("moe_combine4h");
+    ops::MoeFlags f0;  // the 8060S default moep plan (g64n64k64 + m128w4n128k64 + moe_combine4)
+    ops::setMoep(f0, 1, 3, 1);
+    CHECK(!f0.moep_dhs && f0.moep_dna == -1 && !f0.moep_fq);
+    ops::setMoep2(f0, false, 0, false);
+    CHECK(!f0.moep_dhs && f0.moep_dna == -1 && !f0.moep_fq);
+    {
+        ops::MoeFlags x = f0;
+        ops::setMoep2(x, true, 4, true);
+        CHECK(x.moep_dhs && x.moep_dna == 3 && x.moep_fq && std::string(kn::kMoepDn[3].name) == "m128w8n128k64");
+    }
+    auto same = [](const ops::MoePlan& a, const ops::MoePlan& b) {
+        return a.kind == b.kind && a.bits == b.bits && a.bn == b.bn && a.max_tiles == b.max_tiles && a.max_tiles64 == b.max_tiles64 && a.fgu == b.fgu &&
+               a.fdn == b.fdn && a.gu_bn == b.gu_bn && a.comb4 == b.comb4 && a.comb_fused == b.comb_fused && a.ydh == b.ydh &&
+               a.comb_atomic == b.comb_atomic && a.comb_grid.x == b.comb_grid.x && a.comb_grid.y == b.comb_grid.y && a.gu_pgrid.x == b.gu_pgrid.x &&
+               a.dn_pgrid.x == b.dn_pgrid.x && a.skip == b.skip;
+    };
+    // every field but fdn / fgu / dn_pgrid
+    auto rest = [](const ops::MoePlan& a, const ops::MoePlan& b) {
+        return a.kind == b.kind && a.bits == b.bits && a.bn == b.bn && a.max_tiles == b.max_tiles && a.max_tiles64 == b.max_tiles64 &&
+               a.gu_bn == b.gu_bn && a.comb4 == b.comb4 && a.comb_fused == b.comb_fused && a.ydh == b.ydh && a.comb_atomic == b.comb_atomic &&
+               a.comb_grid.x == b.comb_grid.x && a.comb_grid.y == b.comb_grid.y && a.gu_pgrid.x == b.gu_pgrid.x && a.skip == b.skip;
+    };
+    auto swapPrefix = [](const std::string& n, const std::string& from, const std::string& to) {
+        return n.rfind(from, 0) == 0 ? to + n.substr(from.size()) : n;
+    };
+    // the fused-dequant twin name the table holds for a base kernel name ("" = none)
+    auto fqName = [&](const std::string& n) -> std::string {
+        for (const char* b : {"gu_", "dn_", "dhs_", "dh_", "da_"}) {
+            const std::string from = std::string("gemm_moep") + b, to = std::string("gemm_moepfq") + b;
+            if (n.rfind(from, 0) == 0) {
+                const std::string t = swapPrefix(n, from, to);
+                for (int v = 0; v < kn::kMoepGuN; ++v)
+                    if (km.moep_fq_gu[v] != nullptr && nameOf(km.moep_fq_gu[v]) == t) return t;
+                for (int v = 0; v < kn::kMoepDnN; ++v)
+                    for (const auto* a : {&km.moep_fq_dn, &km.moep_fq_dh, &km.moep_fq_dhs, &km.moep_fq_da})
+                        if ((*a)[v] != nullptr && nameOf((*a)[v]) == t) return t;
+                return "";
+            }
+        }
+        return "";
+    };
+    std::size_t n_dhs = 0, n_dna = 0, n_fq = 0;
+    for (const unsigned mode : {0u, 1u, 2u}) {  // precise / balance / fast class (prec_dec, moep_comb_ok)
+        for (const unsigned comb : {1u, 3u, 5u}) {
+            for (const float skip : {0.f, 1.f}) {
+                for (const unsigned n : {33u, 1023u, 1024u, 2058u, 4096u, 8192u}) {
+                    ops::MoeFlags a = f0;
+                    a.prec_dec = mode == 0;
+                    a.moep_comb_ok = ops::moepCombFor(mode == 0, mode == 2);
+                    a.moep_comb = comb;
+                    a.moe_skip_thr = mode == 2 ? skip : 0.f;
+                    a.moe_skip_min = 6;
+                    ops::MoeProblem q = p;
+                    q.n = n;
+                    q.cnt_buf = true;
+                    const std::string cell = "moep2 mode " + std::to_string(mode) + " comb " + std::to_string(comb) + " skip " +
+                                             std::to_string(static_cast<int>(skip)) + " n " + std::to_string(n);
+                    const ops::MoePlan pa = ops::chooseMoe(q, a, km, km.silu_mul_x8h);
+                    // C
+                    ops::MoeFlags c = a;
+                    c.moep_dhs = true;
+                    const ops::MoePlan pc = ops::chooseMoe(q, c, km, km.silu_mul_x8h);
+                    const std::string an = nameOf(pa.fdn);
+                    if (pa.ydh && an.rfind("gemm_moepdh_", 0) == 0) {
+                        ++n_dhs;
+                        CHECK_DETAIL(nameOf(pc.fdn) == swapPrefix(an, "gemm_moepdh_", "gemm_moepdhs_") && pc.fgu == pa.fgu && pc.dn_pgrid.x == pa.dn_pgrid.x &&
+                                         rest(pa, pc),
+                                     cell + ": C takes gemm_moepdhs of the same variant, nothing else moves");
+                    } else {
+                        CHECK_DETAIL(same(pa, pc), cell + ": C changes nothing off the f16 expert-output plans");
+                    }
+                    // D (m128w8n128k64: the plan's token tile 128; m128w4n64k64: another tile -> ignored)
+                    ops::MoeFlags d = a, d64 = a;
+                    d.moep_dna = 3;
+                    d64.moep_dna = 1;
+                    const ops::MoePlan pd = ops::chooseMoe(q, d, km, km.silu_mul_x8h);
+                    CHECK_DETAIL(same(ops::chooseMoe(q, d64, km, km.silu_mul_x8h), pa), cell + ": D with another token tile is ignored");
+                    if (pa.comb_atomic) {
+                        ++n_dna;
+                        CHECK_DETAIL(nameOf(pd.fdn) == "gemm_moepda_m128w8n128k64_mxfp4" && pd.dn_pgrid.x == pa.dn_pgrid.x && pd.fgu == pa.fgu && rest(pa, pd),
+                                     cell + ": D takes gemm_moepda_m128w8n128k64 (same BM: same grid), nothing else moves");
+                    } else {
+                        CHECK_DETAIL(same(pa, pd), cell + ": D changes nothing off the atomic scatter");
+                    }
+                    // E
+                    ops::MoeFlags e = a;
+                    e.moep_fq = true;
+                    const ops::MoePlan pe = ops::chooseMoe(q, e, km, km.silu_mul_x8h);
+                    const std::string wg = fqName(nameOf(pa.fgu)), wd = fqName(an);
+                    const bool on = pa.kind == ops::MoePrefillKind::moep || (pa.kind == ops::MoePrefillKind::fused_gu && pa.ydh);
+                    if (on && (!wg.empty() || !wd.empty())) ++n_fq;
+                    CHECK_DETAIL(nameOf(pe.fgu) == (on && pa.kind == ops::MoePrefillKind::moep && !wg.empty() ? wg : nameOf(pa.fgu)) &&
+                                     nameOf(pe.fdn) == (on && !wd.empty() ? wd : an) && pe.dn_pgrid.x == pa.dn_pgrid.x && rest(pa, pe),
+                                 cell + ": E takes the fused-dequant twins of the same kernels, nothing else moves");
+                    // all three together: C then E on the same variant
+                    ops::MoeFlags all = a;
+                    all.moep_dhs = all.moep_fq = true;
+                    all.moep_dna = 3;
+                    const ops::MoePlan px = ops::chooseMoe(q, all, km, km.silu_mul_x8h);
+                    CHECK_DETAIL(nameOf(px.fdn) == (fqName(nameOf(pc.ydh ? pc.fdn : pd.fdn)).empty() || !on ? nameOf(pc.ydh ? pc.fdn : pd.fdn)
+                                                                                                         : fqName(nameOf(pc.ydh ? pc.fdn : pd.fdn))) &&
+                                     rest(pa, px),
+                                 cell + ": C + D + E compose");
+                    // the R9700 table (no moep kernels): unchanged
+                    CHECK_DETAIL(same(ops::chooseMoe(q, all, k97, k97.silu_mul_x8h), ops::chooseMoe(q, a, k97, k97.silu_mul_x8h)), cell + ": R9700 unchanged");
+                }
+            }
+        }
+    }
+    CHECK(n_dhs > 0 && n_dna > 0 && n_fq > 0);  // each lever is exercised
+    // E: shapes outside whole MXFP4 super-blocks keep the base kernels; a missing twin keeps the base kernel
+    {
+        ops::MoeProblem q = p;
+        q.n = 8192;
+        ops::MoeFlags a = f0, e = f0;
+        e.moep_fq = true;
+        q.gate_ncols = 2048 + 32;
+        CHECK(same(ops::chooseMoe(q, e, km, km.silu_mul_x8h), ops::chooseMoe(q, a, km, km.silu_mul_x8h)));
+        q.gate_ncols = 2048;
+        const auto kxp = std::make_unique<kn::KernelTable>(km);
+        kxp->moep_fq_gu[0] = nullptr;
+        const ops::MoePlan px = ops::chooseMoe(q, e, *kxp, kxp->silu_mul_x8h);
+        CHECK(nameOf(px.fgu) == "gemm_moepgu_g64n64k64_mxfp4" && nameOf(px.fdn) == "gemm_moepfqdn_m128w4n128k64_mxfp4");
+        CHECK(ops::moepFqTwin(nullptr, km) == nullptr && ops::moepFqTwin(km.moe_combine4, km) == km.moe_combine4);
+    }
+}
+
+// v0252-8sdet (PLAN V1-140): COMB 6 = the order-independent fixed-point combine (fast only, opt-in WHIRL_MOEP_COMB=6):
+// fdn = gemm_moepdi_<the plan's down variant> (i32 atomic adds of w * y into moe_yd's first n * E words, the last arriver
+// of each (token, row block) adds fxValue(sum) + sg * ysh into x), moe_fix_zero clears the sums + counters first; no
+// moe_combine4 launch (comb4 false). Plan values: the counters at byte n * E * 4 of moe_yd, the zeroed words / 4, the
+// clamp fxLimit(K) (K = 8: 268435440 = the largest float with 8 * lim <= INT32_MAX). Never in precise (also with
+// WHIRL_Q8DEC=1) or balance, never below the moep row floor, never without moep_di / moe_fix_zero in the table or with
+// K < 2 (moe_yd must hold n * E + n * nrb words), never with moeskip min-keep 0 (a token with no kept slot would never
+// be finalized); with moeskip (min >= 1) it keeps the skip path; D (moep_dna) picks the gemm_moepdi twin of that variant;
+// COMB 5 and every other COMB unchanged by the new table entries; the R9700 table never takes it.
+// Fails to build before the change (no MoePlan::comb_fix / fix_*, KernelTable moep_di / moe_fix_zero).
+void testOpsMoepFix(ops::MoeProblem p, const kn::KernelTable& k97, const kn::KernelTable& k8) {
+    const auto kmp = std::make_unique<kn::KernelTable>(k8);
+    kn::KernelTable& km = *kmp;
+    for (int v = 0; v < kn::kMoepGuN; ++v) km.moep_gu[v] = tag(std::string("gemm_moepgu_") + kn::kMoepGu[v].name + "_mxfp4");
+    for (int v = 0; v < kn::kMoepDnN; ++v) {
+        const std::string vn = kn::kMoepDn[v].name;
+        km.moep_dn[v] = tag("gemm_moepdn_" + vn + "_mxfp4");
+        km.moep_dh[v] = tag("gemm_moepdh_" + vn + "_mxfp4");
+        km.moep_da[v] = tag("gemm_moepda_" + vn + "_mxfp4");
+    }
+    km.moe_combine4 = tag("moe_combine4");
+    km.moe_combine4h = tag("moe_combine4h");
+    const auto knp = std::make_unique<kn::KernelTable>(km);  // the table before the change (no COMB 6 kernels)
+    for (int v = 0; v < kn::kMoepDnN; ++v) km.moep_di[v] = tag(std::string("gemm_moepdi_") + kn::kMoepDn[v].name + "_mxfp4");
+    km.moe_fix_zero = tag("moe_fix_zero");
+    ops::MoeFlags f0;
+    ops::setMoep(f0, 1, 3, 1);
+    ops::MoeProblem q = p;
+    q.n = 4096;
+    ops::MoeFlags ff = f0;
+    ff.moep_comb_ok = ops::moepCombFor(false, true);
+    ff.moep_comb = 5;
+    const ops::MoePlan p5 = ops::chooseMoe(q, ff, km, km.silu_mul_x8h);
+    CHECK(p5.comb_atomic && !p5.comb_fix && nameOf(p5.fdn) == "gemm_moepda_m128w4n128k64_mxfp4");
+    ff.moep_comb = 6;
+    const ops::MoePlan pl = ops::chooseMoe(q, ff, km, km.silu_mul_x8h);
+    CHECK_DETAIL(pl.kind == ops::MoePrefillKind::moep && pl.comb_fix && !pl.comb_atomic && !pl.comb_fused && !pl.ydh && !pl.comb4 &&
+                     pl.bits == ops::MoeBits::moe_lossy_gemm && nameOf(pl.fdn) == "gemm_moepdi_m128w4n128k64_mxfp4",
+                 "COMB 6 fast: gemm_moepdi, no combine launch, lossy class");
+    CHECK(pl.fgu == p5.fgu && pl.dn_pgrid.x == p5.dn_pgrid.x && pl.bn == p5.bn && pl.max_tiles == p5.max_tiles && pl.gu_pgrid.x == p5.gu_pgrid.x);
+    const std::uint64_t words = 4096ull * 2048 + 4096ull * (2048 / 128);
+    CHECK_DETAIL(pl.fix_cnt_off == 4096ull * 2048 * 4 && pl.fix_words4 == words / 4 && pl.fix_lim == 268435440.f &&
+                     static_cast<double>(pl.fix_lim) * 8 <= 2147483647.0 && pl.fix_zero_grid.x == std::min<std::uint64_t>((words / 4 + 255) / 256, 1024),
+                 "COMB 6 plan values: counter offset " + std::to_string(pl.fix_cnt_off) + " words4 " + std::to_string(pl.fix_words4) + " lim " +
+                     std::to_string(pl.fix_lim) + " zero grid " + std::to_string(pl.fix_zero_grid.x));
+    // the other combines do not move with the new table entries
+    for (const unsigned cm : {0u, 1u, 2u, 3u, 4u, 5u}) {
+        ops::MoeFlags a = ff;
+        a.moep_comb = cm;
+        q.cnt_buf = cm == 2 || cm == 4;
+        const ops::MoePlan x = ops::chooseMoe(q, a, km, km.silu_mul_x8h), y = ops::chooseMoe(q, a, *knp, knp->silu_mul_x8h);
+        CHECK_DETAIL(!x.comb_fix && x.fdn == y.fdn && x.fgu == y.fgu && x.comb4 == y.comb4 && x.comb_atomic == y.comb_atomic && x.ydh == y.ydh &&
+                         x.comb_fused == y.comb_fused && x.bits == y.bits && x.skip == y.skip && x.comb_grid.x == y.comb_grid.x,
+                     "COMB " + std::to_string(cm) + " unchanged by the COMB 6 table entries");
+    }
+    q.cnt_buf = false;
+    // not fast: the plain moep down + moe_combine (the bitwise fallback, as COMB 5 there)
+    for (const int mode : {0, 1, 2}) {  // precise, balance, precise with prec_dec cleared (WHIRL_Q8DEC=1)
+        ops::MoeFlags a = f0;
+        a.prec_dec = mode == 0;
+        a.moep_comb_ok = ops::moepCombFor(mode != 1, false);
+        a.moep_comb = 6;
+        const ops::MoePlan x = ops::chooseMoe(q, a, km, km.silu_mul_x8h);
+        CHECK_DETAIL(x.kind == ops::MoePrefillKind::moep && !x.comb_fix && !x.comb_atomic && x.bits == ops::MoeBits::moe_f16_gemm &&
+                         nameOf(x.fdn) == "gemm_moepdn_m128w4n128k64_mxfp4",
+                     "COMB 6 refused outside fast, mode " + std::to_string(mode));
+    }
+    // kernels missing: not taken (the plain moep down)
+    {
+        const ops::MoePlan x = ops::chooseMoe(q, ff, *knp, knp->silu_mul_x8h);
+        CHECK(!x.comb_fix && !x.comb_atomic && nameOf(x.fdn) == "gemm_moepdn_m128w4n128k64_mxfp4");
+        const auto kz = std::make_unique<kn::KernelTable>(km);
+        kz->moe_fix_zero = nullptr;
+        CHECK(!ops::chooseMoe(q, ff, *kz, kz->silu_mul_x8h).comb_fix);
+    }
+    // below the moep row floor: no moep, no COMB 6
+    {
+        ops::MoeProblem s = q;
+        s.n = 128;
+        const ops::MoePlan x = ops::chooseMoe(s, ff, km, km.silu_mul_x8h);
+        CHECK(x.kind == ops::MoePrefillKind::fused_gu && !x.comb_fix && !x.comb4 && !x.ydh);
+    }
+    // K < 2: moe_yd cannot hold the sums + counters
+    {
+        ops::MoeProblem s = q;
+        s.K = 1;
+        CHECK(!ops::chooseMoe(s, ff, km, km.silu_mul_x8h).comb_fix);
+    }
+    // moeskip: kept with min-keep >= 1 (the skip path stays), refused with min-keep 0
+    {
+        ops::MoeFlags a = ff;
+        a.moe_skip_thr = 1.f;
+        a.moe_skip_min = 6;
+        const ops::MoePlan x = ops::chooseMoe(q, a, km, km.silu_mul_x8h);
+        CHECK_DETAIL(x.comb_fix && x.skip && nameOf(x.fdn) == "gemm_moepdi_m128w4n128k64_mxfp4", "COMB 6 with moeskip keeps the skip path");
+        a.moe_skip_min = 0;
+        CHECK(!ops::chooseMoe(q, a, km, km.silu_mul_x8h).comb_fix);
+    }
+    // D: the down variant of the atomic forms (same token tile) -> its gemm_moepdi twin
+    {
+        ops::MoeFlags a = ff;
+        a.moep_dna = 3;
+        const ops::MoePlan x = ops::chooseMoe(q, a, km, km.silu_mul_x8h);
+        CHECK(x.comb_fix && nameOf(x.fdn) == "gemm_moepdi_m128w8n128k64_mxfp4" && x.dn_pgrid.x == pl.dn_pgrid.x);
+    }
+    // the R9700 table: never
+    CHECK(!ops::chooseMoe(q, ff, k97, k97.silu_mul_x8h).comb_fix);
+    // v0252-8sdet round 3: the fused-dequant twin (the shipping fast plan has moep_fq on): COMB 6 takes gemm_moepfqdi_<v> as
+    // COMB 5 takes gemm_moepfqda_<v>; a variant without the twin keeps gemm_moepdi_<v>; and for EVERY COMB x fq x moeskip the
+    // down handle exists and the step that launches it matches its argument list: downInCombine() exactly for the fused
+    // (moep_dc / moep_dhc), atomic (moep_da / moep_fq_da) and fixed-point (moep_di / moep_fq_di) kernels, the plain-list
+    // kernels (moep_dn / dh / dhs and their fq twins) otherwise
+    {
+        const auto kf = std::make_unique<kn::KernelTable>(km);
+        for (int v = 0; v < kn::kMoepDnN; ++v)
+            if (kn::kMoepDn[v].bm * kn::kMoepDn[v].bk / 32 % 256 == 0) {
+                const std::string vn = kn::kMoepDn[v].name;
+                kf->moep_fq_dn[v] = tag("gemm_moepfqdn_" + vn + "_mxfp4");
+                kf->moep_fq_dh[v] = tag("gemm_moepfqdh_" + vn + "_mxfp4");
+                kf->moep_fq_da[v] = tag("gemm_moepfqda_" + vn + "_mxfp4");
+                kf->moep_fq_di[v] = tag("gemm_moepfqdi_" + vn + "_mxfp4");
+            }
+        for (int v = 0; v < kn::kMoepDnN; ++v) {
+            kf->moep_dc[v] = tag(std::string("gemm_moepdc_") + kn::kMoepDn[v].name + "_mxfp4");
+            kf->moep_dhc[v] = tag(std::string("gemm_moepdhc_") + kn::kMoepDn[v].name + "_mxfp4");
+        }
+        ops::MoeFlags a = ff;
+        a.moep_fq = true;
+        const ops::MoePlan x6 = ops::chooseMoe(q, a, *kf, kf->silu_mul_x8h);
+        CHECK_DETAIL(x6.comb_fix && x6.downInCombine() && nameOf(x6.fdn) == "gemm_moepfqdi_m128w4n128k64_mxfp4", "COMB 6 + fq: gemm_moepfqdi, " + nameOf(x6.fdn));
+        a.moep_comb = 5;
+        CHECK(nameOf(ops::chooseMoe(q, a, *kf, kf->silu_mul_x8h).fdn) == "gemm_moepfqda_m128w4n128k64_mxfp4");
+        a.moep_comb = 6;
+        kf->moep_fq_di[2] = nullptr;  // no twin of this variant: the base kernel, never a null launch
+        CHECK(nameOf(ops::chooseMoe(q, a, *kf, kf->silu_mul_x8h).fdn) == "gemm_moepdi_m128w4n128k64_mxfp4");
+        kf->moep_fq_di[2] = tag("gemm_moepfqdi_m128w4n128k64_mxfp4");
+        auto inFam = [&](Fn f, std::initializer_list<const std::array<Fn, kn::kMoepDnN>*> fams) {
+            for (const auto* a2 : fams)
+                for (const Fn g : *a2)
+                    if (g != nullptr && g == f) return true;
+            return false;
+        };
+        int cells = 0;
+        for (const unsigned cm : {0u, 1u, 2u, 3u, 4u, 5u, 6u})
+            for (const bool fq : {false, true})
+                for (const float sk : {0.f, 1.f})
+                    for (const unsigned n : {1024u, 4096u, 8192u}) {
+                        ops::MoeFlags b = ff;
+                        b.moep_comb = cm;
+                        b.moep_fq = fq;
+                        b.moe_skip_thr = sk;
+                        b.moe_skip_min = 6;
+                        ops::MoeProblem qq = q;
+                        qq.n = n;
+                        qq.cnt_buf = true;
+                        const ops::MoePlan pp = ops::chooseMoe(qq, b, *kf, kf->silu_mul_x8h);
+                        if (pp.kind != ops::MoePrefillKind::moep) continue;
+                        ++cells;
+                        const bool comb_list = inFam(pp.fdn, {&kf->moep_dc, &kf->moep_dhc, &kf->moep_da, &kf->moep_fq_da, &kf->moep_di, &kf->moep_fq_di});
+                        const bool plain_list = inFam(pp.fdn, {&kf->moep_dn, &kf->moep_dh, &kf->moep_dhs, &kf->moep_fq_dn, &kf->moep_fq_dh, &kf->moep_fq_dhs});
+                        CHECK_DETAIL(pp.fdn != nullptr && pp.downInCombine() == comb_list && pp.downInCombine() != plain_list,
+                                     "COMB " + std::to_string(cm) + " fq " + std::to_string(fq) + " skip " + std::to_string(static_cast<int>(sk)) + " n " +
+                                         std::to_string(n) + ": down " + nameOf(pp.fdn) + " launched by the " +
+                                         (pp.downInCombine() ? "combine" : "grouped-GEMM") + " step");
+                    }
+        CHECK(cells >= 7 * 2 * 2);
+    }
+}
+
 void testOpsMoe() {
     ops::MoeProblem p;  // Ornith-like: E 2048, 8 of 256 experts, F 512, all MXFP4 with row exponents
     p.E = 2048;
@@ -398,7 +1190,8 @@ void testOpsMoe() {
     bal.moe_fp8 = true;
     ops::MoeFlags pre;
     pre.prec_dec = true;
-    const kn::KernelTable k97 = moeTable(false), k8 = moeTable(true);
+    // v0252-f5fix: static / heap tables (a kn::KernelTable is ~140 KB; see testOpsMoeSkip)
+    static const kn::KernelTable k97 = moeTable(false), k8 = moeTable(true);
     // decode, balance: int8 experts, the MXFP4 whole-block twins, gate + up in one launch
     p.n = 1;
     auto pl = ops::chooseMoe(p, bal, k97, k97.silu_mul_x8h);
@@ -451,7 +1244,8 @@ void testOpsMoe() {
     // both variants are named and in the code object; the combine choice (moe_combine / moe_combine4 / fused into the
     // down epilogue)
     {
-        kn::KernelTable km = k8;
+        const auto kmp = std::make_unique<kn::KernelTable>(k8);  // heap (v0252-f5fix)
+        kn::KernelTable& km = *kmp;
         km.moep_gu[1] = tag("gemm_moepgu_g64n128k64_mxfp4");
         km.moep_dn[2] = tag("gemm_moepdn_m128w4n128k64_mxfp4");
         km.moep_dc[2] = tag("gemm_moepdc_m128w4n128k64_mxfp4");
@@ -565,7 +1359,8 @@ void testOpsMoe() {
     {
         CHECK(std::string(kn::kMoepGu[kn::kMoepDefault.gu].name) == "g64n64k64" && std::string(kn::kMoepDn[kn::kMoepDefault.dn].name) == "m128w4n128k64" &&
               kn::kMoepDefault.comb == 1u);
-        kn::KernelTable km = k8;
+        const auto kmp = std::make_unique<kn::KernelTable>(k8);  // heap (v0252-f5fix)
+        kn::KernelTable& km = *kmp;
         for (int v = 0; v < kn::kMoepGuN; ++v) km.moep_gu[v] = tag(std::string("gemm_moepgu_") + kn::kMoepGu[v].name + "_mxfp4");
         for (int v = 0; v < kn::kMoepDnN; ++v) {
             km.moep_dn[v] = tag(std::string("gemm_moepdn_") + kn::kMoepDn[v].name + "_mxfp4");
@@ -645,6 +1440,11 @@ void testOpsMoe() {
     testOpsMoeFuse(p, k97, k8);  // v0252-c3port (fails before the port: chooseMoeFuse is a stub)
     testOpsMoeSegJoin(p, k97, k8);  // v0252-precfix (fails before the fix: moeSegJoinMin is a stub returning 16)
     testOpsMoeYdh(p, k97, k8);   // v0252-moedf16 (fails before the change: the fp8 kind never sets ydh)
+    testOpsMoeSkip(p);  // v0252-f5
+    testOpsMoeCombRows(p);  // v0252-combfix (fails before the fix: the row floor drops COMB 3 below 1024 rows)
+    testOpsMoeGuw(p, k97, k8);  // v0252-8smoe (fails to build before the change: no MoeFlags::moep_guw)
+    testOpsMoep2(p, k97, k8);  // v0252-8smoe2 (fails to build before the change: no MoeFlags::moep_dhs / moep_dna / moep_fq)
+    testOpsMoepFix(p, k97, k8);  // v0252-8sdet (fails to build before the change: no MoePlan::comb_fix, KernelTable moep_di)
 }
 
 }  // namespace

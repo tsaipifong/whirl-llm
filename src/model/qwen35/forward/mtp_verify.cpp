@@ -6,8 +6,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../forward_internal.h"
+#include "../../../../kernels/argmax_key.h"  // v0252-f1arg3: AM_TILES / AM_THREADS / AM_MAX_ROWS / AM_WS_BYTES (the twins' geometry)
+
+#include <algorithm>
 
 namespace whirl::qwen35 {
+
+// v0252-f1arg3: the host side of the multi-block twins agrees with the kernel geometry (kernels/argmax_key.h)
+static_assert(AM_WS_BYTES == am_ws_bytes, "Context::allocCtl places AM_WS_BYTES before the control words");
+static_assert(AM_MAX_ROWS >= static_cast<int>(max_verify_rows), "one workspace covers every row a verify may have");
 
 // Rows [0, host.size()) take host tokens, the next n_dev rows the i32 tokens at
 // dev_src; positions pos0 + r. Kernel args only: never blocks.
@@ -119,6 +126,7 @@ void Context::commitSeq(u32 s) {
     if (sq.npend == 0) return;
     const u32 ch = cfg.convCh();
     const float scale_g = 1.0f / std::sqrt(static_cast<float>(cfg.d_state));
+    const GdnDecodeFns cf = replayCommitFns();  // v0252-gdnrep: the gfx1151 twins when the shipping entries cannot replay
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const Layer& L = layers[i];
         if (L.kind != LayerKind::gdn) continue;
@@ -126,13 +134,13 @@ void Context::commitSeq(u32 s) {
         GdnSegs sc;
         sc.s[0].state = sq.conv[i];
         sc.s[0].pend = pendPtr(sq, i, true);
-        sc.s[0].npend = static_cast<i32>(sq.npend);
-        hip::launch(k.gdn_conv_l2, D(ch / 128), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps, sc);
+        replayCount(sc.s[0], s);  // v0252-e1p1b: by value or the sequence's ctl_npend word (E1)
+        hip::launch(cf.conv, D(ch / 128), D(128), 0, stream, qkv, g.conv, conv_out, I(ch), I(2 * cfg.n_k_heads), cfg.eps, sc);
         GdnSegs ss;
         ss.s[0].state = sq.ssm[i];
         ss.s[0].pend = pendPtr(sq, i, false);
-        ss.s[0].npend = static_cast<i32>(sq.npend);
-        hip::launch(k.gdn_step_norm, D(cfg.n_v_heads), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
+        replayCount(ss.s[0], s);
+        hip::launch(cf.step, D(cfg.n_v_heads), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
                     scale_g, cfg.eps, I(cfg.n_v_heads), I(ch), ss);
     }
     xq_src = 0;
@@ -158,23 +166,41 @@ u32 Context::verifyBatchEnqueue(std::span<const VSeg> segs) {
     plan.segs = segs;
     RowTab tab;
     RowIdx dst;
+    // v0252-e1p1b (E1): per row the device position word (-1: tab.pos is the position)
+    RowIdx pdev;
+    for (i32& v : pdev.v) v = -1;
+    bool any_dev = false;
     u32 n = 0;
     u32 snaps = 0;
     for (std::size_t kk = 0; kk < segs.size(); ++kk) {
         const VSeg& sg = segs[kk];
         if (sg.pos + sg.nd + 1 > max_ctx) throw ModelError("ContextTooLong");
         if (sg.nd + 1 > max_small_batch || n + sg.nd + 1 > verifyRows()) throw ModelError("BatchTooLarge");
+        // E1 rows: MTP drafts in replay mode (v0252-e1s8: or snapshot mode with the select kernels) with the device-input
+        // kernel, no image (the vision rows need host positions)
+        if (sg.dev && ((!gdn_replay && !selectOk()) || !sg.drafts.empty() || !k.set_rows_dp || visOf(sg.seq) != nullptr))
+            throw ModelError("BadBatch");
+        // v0252-e1s8: a select verify (snapshot mode, setPending(s, npend_dev)): one sequence, MTP drafts, at most as many
+        // drafts as the verify it selects from (kernels/gdn_select.h)
+        const Seq& sq_k = seqs[sg.seq];
+        if (!gdn_replay && sq_k.npend == npend_dev &&
+            (!selectOk() || segs.size() != 1 || sg.nd > sq_k.sel_m || sq_k.sel_m >= gdn_max_snap || sq_k.sel_m > snap_sets ||
+             !sg.drafts.empty()))
+            throw ModelError("BadBatch");
+        any_dev = any_dev || sg.dev;
         plan.snap_base[kk] = snaps;
         snaps += sg.nd;
         for (u32 r = 0; r < sg.nd + 1; ++r) {
-            // drafts: the sequence's control area (MTP), or literal tokens (n-gram)
+            // drafts: the sequence's control area (MTP), or literal tokens (n-gram); E1: row 0 = the accept kernel's chosen word
             if (r == 0)
-                tab.tok[n] = lookupId(sg.next);
+                tab.tok[n] = sg.dev ? -static_cast<i32>(sg.seq * ctl_words + ctl_chosen) - 1 : lookupId(sg.next);
             else if (!sg.drafts.empty())
                 tab.tok[n] = lookupId(sg.drafts[r - 1]);
             else
                 tab.tok[n] = -static_cast<i32>(sg.seq * ctl_words + ctl_drafts + r - 1) - 1;
-            tab.pos[n] = static_cast<i32>(sg.pos + r);
+            // E1: the position is the sequence's ctl_npos word + r (set_rows_dp)
+            tab.pos[n] = static_cast<i32>(sg.dev ? r : sg.pos + r);
+            if (sg.dev) pdev.v[n] = static_cast<i32>(sg.seq * ctl_words + ctl_npos);
             tab.base[n] = static_cast<i32>(seqs[sg.seq].kv_base);
             dst.v[n] = static_cast<i32>(sg.seq * ctl_words + ctl_rows + r);
             n += 1;
@@ -183,8 +209,18 @@ u32 Context::verifyBatchEnqueue(std::span<const VSeg> segs) {
     if (!gdn_replay) {
         if (snaps > gdn_max_snap) throw ModelError("BatchTooLarge");
         ensureSnapshots(snaps);
+        if (seqs[segs[0].seq].npend == npend_dev) ensureSelectSpare();  // v0252-e1s8: a select verify's final state
     }
-    row_n = n;
+    // E1: the host does not know the rows' positions -> 0 = unknown (attention: one row per group, bitwise the same as
+    // the grouped launch, src/ops/attention.cpp chooseAttnDecode rows_known)
+    row_n = any_dev ? 0 : n;
+    row_seq1 = any_dev && segs.size() == 1 ? n : 0;  // v0252-e1s8 round 2 (C): one sequence, device positions pos + r
+    {
+        // v0252-e1grp (PLAN V1-93): row 0's position interval of that one sequence (VSeg::pos_n): the attention groups by it
+        const std::array<i32, 2> iv = row_seq1 != 0 ? e1Row0Interval(segs[0]) : std::array<i32, 2>{-1, -1};
+        row0_lo = iv[0];
+        row0_hi = iv[1];
+    }
     for (u32 ri = 0; ri < n; ++ri) {
         row_pos[ri] = tab.pos[ri];
         row_base[ri] = tab.base[ri];
@@ -204,7 +240,10 @@ u32 Context::verifyBatchEnqueue(std::span<const VSeg> segs) {
             visCommit(n);
         }
     }
-    hip::launch(k.set_rows, D(1), D(32), 0, stream, ids, pos_buf, kvbase_buf, out_tok, tab, I(n));
+    if (any_dev)
+        hip::launch(k.set_rows_dp, D(1), D(32), 0, stream, ids, pos_buf, kvbase_buf, out_tok, tab, I(n), pdev);  // v0252-e1p1b
+    else
+        hip::launch(k.set_rows, D(1), D(32), 0, stream, ids, pos_buf, kvbase_buf, out_tok, tab, I(n));
     keep_hidden = true;
     all_logits = true;
     bplan = &plan;
@@ -215,6 +254,8 @@ u32 Context::verifyBatchEnqueue(std::span<const VSeg> segs) {
             m.keep_hidden = false;
             m.all_logits = false;
             m.bplan = nullptr;
+            m.row_seq1 = 0;
+            m.row0_lo = m.row0_hi = -1;  // v0252-e1grp
             m.small_max = max_small_batch;
         }
     } reset_flags{*this};
@@ -224,9 +265,18 @@ u32 Context::verifyBatchEnqueue(std::span<const VSeg> segs) {
     // the kept rows of the previous verify are in the state now
     if (gdn_replay)
         for (const VSeg& sg : segs) seqs[sg.seq].npend = 0;
+    else
+        for (const VSeg& sg : segs) {
+            // v0252-e1s8 (snapshot mode): what the next select verify of the sequence selects from, and whether this one
+            // selected (its settle is due when the host reads the verify before it)
+            Seq& q = seqs[sg.seq];
+            q.sel_cm = q.npend == npend_dev ? static_cast<i32>(q.sel_m) : -1;
+            q.sel_m = sg.nd;
+            q.npend = 0;
+            q.held = false;
+        }
     // relaxacc one-pass check (v0252-f1): the argmax kernel also ranks the MTP drafts of the requested segments
-    if (!relaxRankEnqueue(rr, n, out_tok, dst, relaxRankSrc(segs, rr.mask)))
-        hip::launch(k.argmax_rows_to, D(n), D(1024), 0, stream, logits, I(cfg.n_vocab), out_tok, dst);
+    if (!relaxRankEnqueue(rr, n, out_tok, dst, relaxRankSrc(segs, rr.mask))) argmaxToEnqueue(n, out_tok, dst);
     return n;
 }
 
@@ -239,10 +289,37 @@ void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
     RowTab tab;
     RowIdx last;
     RowIdx area;
+    // v0252-e1p1b (E1, MSeg::e1_rows > 0): step 0's head row = the segment's first row + the sequence's ctl_acc word (add),
+    // steps r >= 1 at its ctl_npos word + r (pdev); -1 = by value
+    RowIdx add, pdev;
+    for (i32& v : add.v) v = -1;
+    for (i32& v : pdev.v) v = -1;
+    bool any_dev = false;
     u32 n = 0;
     for (std::size_t kk = 0; kk < segs.size(); ++kk) {
         const MSeg& sg = segs[kk];
         const Seq& sq = seqs[sg.seq];
+        const bool dev = sg.e1_rows > 0;
+        if (dev && (!k.set_rows_dp || !k.rmsnorm_q8_rows_dv || visOf(sg.seq) != nullptr)) throw ModelError("BadBatch");
+        any_dev = any_dev || dev;
+        if (r == 0 && dev) {
+            // E1: nd_prev + 1 rows (padded): the previous verify's argmax tokens, its hidden rows (all of them were copied),
+            // positions pend_pos + j; rows past the accepted count are draft-area rows (later overwritten, never read by
+            // a kept row: causal); the draft head reads row ctl_acc
+            const u32 m = sg.e1_rows;
+            if (m > max_small_batch || n + m > verifyRows()) throw ModelError("BatchTooLarge");
+            hip::copyAsync(mtp_in + static_cast<u64>(n) * E * 4, sq.hid, static_cast<std::size_t>(m) * E * 4, stream);
+            last.v[kk] = static_cast<i32>(n);
+            add.v[kk] = static_cast<i32>(sg.seq * ctl_words + ctl_acc);
+            for (u32 j = 0; j < m; ++j) {
+                tab.tok[n] = -static_cast<i32>(sg.seq * ctl_words + ctl_rows + j) - 1;
+                tab.pos[n] = static_cast<i32>(sg.pend_pos + j);
+                tab.base[n] = static_cast<i32>(sq.kv_base);
+                n += 1;
+            }
+            area.v[kk] = static_cast<i32>(sg.seq * ctl_words);
+            continue;
+        }
         if (r == 0) {
             if (sg.pend.size() > max_small_batch || n + sg.pend.size() > verifyRows()) throw ModelError("BatchTooLarge");
             hip::copyAsync(mtp_in + static_cast<u64>(n) * E * 4, sq.hid, sg.pend.size() * E * 4, stream);
@@ -254,13 +331,16 @@ void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
             }
         } else {
             tab.tok[n] = -static_cast<i32>(sg.seq * ctl_words + ctl_drafts + r - 1) - 1;
-            tab.pos[n] = static_cast<i32>(sg.pos + r);
+            tab.pos[n] = static_cast<i32>(dev ? r : sg.pos + r);  // E1: + the ctl_npos word (set_rows_dp)
+            if (dev) pdev.v[n] = static_cast<i32>(sg.seq * ctl_words + ctl_npos);
             tab.base[n] = static_cast<i32>(sq.kv_base);
             n += 1;
         }
         last.v[kk] = static_cast<i32>(n - 1);
         area.v[kk] = static_cast<i32>(sg.seq * ctl_words);
     }
+    // E1 steps r >= 1: the positions are on the device (attention: one row per group); step 0's are host values
+    const bool pos_dev = any_dev && r > 0;
     const DevPtr hidden = r == 0 ? mtp_in : h;
     xq_src = 0;
     x16_src = 0;
@@ -273,7 +353,7 @@ void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
             m.small_max = max_small_batch;
         }
     } batch_reset{*this};
-    row_n = n;
+    row_n = pos_dev ? 0 : n;  // v0252-e1p1b: 0 = positions not known on the host
     for (u32 ri = 0; ri < n; ++ri) {
         row_pos[ri] = tab.pos[ri];
         row_base[ri] = tab.base[ri];
@@ -288,7 +368,7 @@ void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
             visEnsure();
             u32 ri = 0;
             for (const MSeg& sg : segs) {
-                const std::size_t cnt = r == 0 ? sg.pend.size() : 1;
+                const std::size_t cnt = r == 0 ? (sg.e1_rows > 0 ? sg.e1_rows : sg.pend.size()) : 1;  // v0252-e1p1b: padded step 0
                 for (std::size_t j = 0; j < cnt; ++j) {
                     const u32 p = r == 0 ? sg.pend_pos + static_cast<u32>(j) : sg.pos + r;
                     visRow(visOf(sg.seq), ri++, p);
@@ -298,7 +378,10 @@ void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
             visCommit(n);
         }
     }
-    hip::launch(k.set_rows, D(1), D(32), 0, stream, mtp_ids, pos_buf, kvbase_buf, out_tok, tab, I(n));
+    if (pos_dev)
+        hip::launch(k.set_rows_dp, D(1), D(32), 0, stream, mtp_ids, pos_buf, kvbase_buf, out_tok, tab, I(n), pdev);  // v0252-e1p1b
+    else
+        hip::launch(k.set_rows, D(1), D(32), 0, stream, mtp_ids, pos_buf, kvbase_buf, out_tok, tab, I(n));
     hip::launch(k.get_rows[ti(tok_embd.ty)], D(8, n), D(128), 0, stream, tok_embd.ptr, tok_embd.row_bytes, mtp_ids, x, I(E));
     rmsnorm(x, mw.enorm, mtp_cat, static_cast<u32>(E), n, static_cast<u32>(E), static_cast<u32>(2 * E));
     rmsnorm(hidden, mw.hnorm, mtp_cat + E * 4, static_cast<u32>(E), n, static_cast<u32>(E), static_cast<u32>(2 * E));
@@ -312,7 +395,10 @@ void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
     if (!draft) return;
     // head over each seg's last row
     const u32 ns = static_cast<u32>(segs.size());
-    hip::launch(k.rmsnorm_q8_rows, D(ns), D(1024), 0, stream, x, mw.head_norm, h, xq, xd, I(E), cfg.eps, last);
+    if (any_dev && r == 0)  // v0252-e1p1b (E1): the head row of a padded step 0 = its first row + the ctl_acc word
+        hip::launch(k.rmsnorm_q8_rows_dv, D(ns), D(1024), 0, stream, x, mw.head_norm, h, xq, xd, I(E), cfg.eps, last, out_tok, add);
+    else
+        hip::launch(k.rmsnorm_q8_rows, D(ns), D(1024), 0, stream, x, mw.head_norm, h, xq, xd, I(E), cfg.eps, last);
     xq_src = h;
     xq_n = ns;
     x16_src = 0;
@@ -426,12 +512,44 @@ bool Context::relaxRankEnqueue(const RelaxRank& rr, u32 n, DevPtr out, const Row
     bool any = false;
     for (u32 b = 0; b < n && b < cap; ++b) any = any || src.v[b] >= 0;
     if (!any) return false;
-    hip::launch(k.argmax_rank_rows_to, D(n), D(1024), 0, stream, logits, I(cfg.n_vocab), out, dst, src, rr.stats, I(rr.stride));
+    // v0252-f1arg3: the multi-block twin when switched on (bitwise argmax_rank_rows_to)
+    if (!argmaxMbEnqueue(n, out, dst, &src, rr.stats, rr.stride))
+        hip::launch(k.argmax_rank_rows_to, D(n), D(1024), 0, stream, logits, I(cfg.n_vocab), out, dst, src, rr.stats, I(rr.stride));
     return true;
 }
 
 void Context::argmaxRowsEnqueue(u32 n) {
+    // v0252-f1arg3: argmax_rows writes row r to ctlSlot(ctl_rows) + r: the twin with dst.v[r] = r on that base (bitwise:
+    // argmax_rows and argmax_rows_to share kernels/shared/block_argmax.h)
+    if (argmaxMbOn()) {
+        RowIdx dst;
+        for (u32 r = 0; r < sizeof(dst.v) / sizeof(dst.v[0]); ++r) dst.v[r] = static_cast<i32>(r);
+        if (argmaxMbEnqueue(n, ctlSlot(ctl_rows), dst, nullptr, 0, 0)) return;
+    }
     hip::launch(k.argmax_rows, D(n), D(1024), 0, stream, logits, I(cfg.n_vocab), ctlSlot(ctl_rows));
+}
+
+// v0252-f1arg3: see the header
+void Context::argmaxToEnqueue(u32 n, DevPtr out, const RowIdx& dst) {
+    if (!argmaxMbEnqueue(n, out, dst, nullptr, 0, 0)) hip::launch(k.argmax_rows_to, D(n), D(1024), 0, stream, logits, I(cfg.n_vocab), out, dst);
+}
+
+// v0252-f1arg3: the one launcher of the twins. Stream and workspace are this Context's (never an argument), so no caller
+// can pair the workspace with another stream (progress/v0252-f1arg2.HANDOFF.md section 6, rule 2)
+bool Context::argmaxMbEnqueue(u32 rows, DevPtr out, const RowIdx& dst, const RowIdx* src, DevPtr stats, u32 stride) {
+    if (!argmaxMbOn()) return false;
+    if (rows == 0 || rows > static_cast<u32>(AM_MAX_ROWS)) throw ModelError("BatchTooLarge");
+    const hip::Dim3 grid = D(AM_TILES(static_cast<u64>(cfg.n_vocab)), rows), block = D(AM_THREADS);
+    if (src == nullptr)
+        hip::launch(k.argmax_rows_to_mb, grid, block, 0, stream, logits, I(cfg.n_vocab), out, dst, am_ws);
+    else
+        hip::launch(k.argmax_rank_rows_to_mb, grid, block, 0, stream, logits, I(cfg.n_vocab), out, dst, *src, stats, I(stride), am_ws);
+    return true;
+}
+
+void Context::checkAmWs(std::span<const i32> words) {
+    for (const i32 w : words)
+        if (w != 0) throw ModelError("ArgmaxWsDirty", "the multi-block argmax workspace is not zero after a cycle (WHIRL_ARGMAX_MB=0 avoids the twins)");
 }
 
 void Context::verifyEnqueueEx(u32 next, u32 n_draft, std::optional<std::span<const u32>> host_drafts, u32 pos0) {
@@ -473,7 +591,21 @@ void Context::verifyEnqueueEx(u32 next, u32 n_draft, std::optional<std::span<con
 
 Context::Cycle Context::readCycle(std::span<u32> out, std::span<u32> drafts) {
     i32 buf[ctl_words];
-    hip::download(buf, out_tok, sizeof buf);
+    // v0252-f1arg3 tripwire (WHIRL_ARGMAX_MB=2, debug builds): the workspace directly before the control words comes down
+    // in the same copy (no extra sync) and must be all zero after every cycle
+#ifndef NDEBUG
+    const bool trip = argmaxMbOn();
+#else
+    const bool trip = argmax_mb == 2 && am_ws != 0;
+#endif
+    if (trip && out_tok == am_ws + am_ws_bytes) {
+        i32 wbuf[am_ws_bytes / 4 + ctl_words];
+        hip::download(wbuf, am_ws, sizeof wbuf);
+        checkAmWs(std::span<const i32>(wbuf, am_ws_bytes / 4));
+        std::memcpy(buf, wbuf + am_ws_bytes / 4, sizeof buf);
+    } else {
+        hip::download(buf, out_tok, sizeof buf);
+    }
     for (std::size_t r = 0; r < out.size(); ++r) out[r] = static_cast<u32>(buf[ctl_rows + r]);
     for (std::size_t r = 0; r < drafts.size(); ++r) drafts[r] = static_cast<u32>(buf[ctl_drafts + r]);
     Cycle c;

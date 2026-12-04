@@ -242,7 +242,7 @@ bool Model::checkGemvq(std::string& log) {
     bool done[n_types] = {};
     bool ok_all = true;
     for (const Layer& L : layers)
-        for (const Mat& w : layerMats(L).slice()) {
+        for (const MatList lm = layerMats(L); const Mat& w : lm.slice()) {
             const std::size_t t = ti(w.ty) % n_types;
             if (done[t] || k.gemvq[t] == nullptr) continue;
             done[t] = true;
@@ -395,7 +395,7 @@ bool Model::checkPrefillInvariance(std::string& log) {
     bool done[n_types] = {};
     bool all_ok = true;
     for (const Layer& L : layers)
-        for (const Mat& w0 : layerMats(L).slice()) {
+        for (const MatList lm = layerMats(L); const Mat& w0 : lm.slice()) {
             const std::size_t t = ti(w0.ty) % n_types;
             if (done[t] || k.gemmc[0][t] == nullptr) continue;
             done[t] = true;
@@ -432,6 +432,64 @@ bool Model::checkPrefillInvariance(std::string& log) {
             log += fmt("    GEMM %-7s %ux%u, %u rows: configs differing from cfg 0: %u (first %d), 40-row subset %s %s\n", tyName(w.ty).c_str(), w.nrows,
                        w.ncols, n, bad_cfg, first_bad, sub_ok ? "same" : "DIFFERENT", bad_cfg == 0 && sub_ok ? "ok" : "FAIL");
         }
+    // v0252-pp2k2 (F1 GEMM tail split): a 256-token-tile f16 GEMM (gemmh_f16 / gemmhq, a dequant choice from 512 rows) whose
+    // rows are just past a 256 multiple runs as the full tiles + one gemms launch for the tail (ops::planGemmF16). Per type
+    // with a gemms kernel: 2058 rows (the 2k cell) and 1033 (the MTP batch after the capture row), split on vs one launch,
+    // every output bitwise equal, and the plan must really be split (2 pieces), else the comparison proves nothing. The f16
+    // GEMM path is forced as in checkPreciseDecode (a balance / fast load would take the fp8 GEMM for MXFP4 matrices).
+    // Rows past the scratch (max_batch) are skipped and logged.
+    {
+        bool tdone[n_types] = {};
+        const int saved_tail = gemm_tail;
+        const bool saved_fp8 = nf().fp8_prefill, saved_out_h16 = out_h16;
+        num_plan.flags.fp8_prefill = false;
+        out_h16 = false;
+        for (const Layer& L : layers)
+            for (const MatList lm = layerMats(L); const Mat& w0 : lm.slice()) {
+                const std::size_t t = ti(w0.ty) % n_types;
+                if (tdone[t] || w0.ty == GgmlType::f16 || w0.ty == GgmlType::f32 || w0.ncols % 256 != 0) continue;
+                bool has_gemms = false;
+                for (std::size_t s = 0; s < k.gemms.size(); ++s) has_gemms = has_gemms || k.gemms[s][t] != nullptr;
+                if (!has_gemms || k.gemmh_f16 == nullptr) continue;
+                tdone[t] = true;
+                Mat w = w0;
+                // a dequant choice whose f16 kernel exists: from 512 rows its plan is gemmh_f16 (or gemmhq when on)
+                int deq = -1;
+                for (std::size_t c = 0; c < gemm_cfgs.size() && deq < 0; ++c)
+                    if (k.gemmc[c][ti(GgmlType::f16)] != nullptr) deq = static_cast<int>(gemm_cfgs.size() + c);
+                if (deq < 0) continue;
+                w.tune.fill(static_cast<std::uint8_t>(deq));
+                for (const u32 nt : {2058u, 1033u}) {
+                    if (nt > max_batch || static_cast<std::uint64_t>(nt) * std::max(w.ncols, w.nrows) > static_cast<std::uint64_t>(max_batch) * ff_scratch) {
+                        log += fmt("    GEMM tail %-7s %u rows: skipped (scratch holds %u rows)\n", tyName(w.ty).c_str(), nt, max_batch);
+                        continue;
+                    }
+                    const std::vector<float> xt = randomNormal(static_cast<std::size_t>(nt) * w.ncols, 11);
+                    std::vector<float> one(static_cast<std::size_t>(nt) * w.nrows), split(one.size());
+                    hip::upload(ffn_g, xt.data(), xt.size() * 4);
+                    const ops::GemmPieces pc = ops::planGemmF16(matShape(w), nt, w.tune[tuneBucket(nt)], [&] {
+                        ops::GemmFlags f = gemmFlags();
+                        f.gemm_tail = true;
+                        return f;
+                    }(), k);
+                    for (const int on : {0, 1}) {
+                        gemm_tail = on;
+                        xq_src = 0;
+                        x16_src = 0;
+                        matmul(w, ffn_g, ffn_u, nt, false);
+                        hip::download((on ? split : one).data(), ffn_u, one.size() * 4);
+                    }
+                    const bool same = std::memcmp(one.data(), split.data(), one.size() * 4) == 0;
+                    if (!same || pc.n != 2) all_ok = false;
+                    log += fmt("    GEMM tail %-7s %ux%u, %u rows: %zu launch piece(s) (tail %u rows) vs one launch: %s\n", tyName(w.ty).c_str(), w.nrows,
+                               w.ncols, nt, pc.n, pc.n == 2 ? pc.p[1].rows : 0u,
+                               pc.n != 2 ? "NOT SPLIT FAIL" : same ? "same ok" : "DIFFERENT FAIL");
+                }
+            }
+        gemm_tail = saved_tail;
+        num_plan.flags.fp8_prefill = saved_fp8;
+        out_h16 = saved_out_h16;
+    }
     // MoE: tile 32 vs 64, and the first 40 tokens alone
     for (const Layer& L : layers) {
         if (!L.moe) continue;
@@ -831,7 +889,48 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     // F1's one-pass check (KernelTable::argmax_rank_rows_to) is in the code object (the R9700 takes the arm only with it)
     // and (v0252-f2def2) the family enables it (device::Profile::relax_rank_check; Context::setRelaxRank reads the same)
     t.relax_moe_arm = whirl::numerics::relaxMoeDefaultName(t.gfx1151);
+    // v0252-b5 round 3 (PLAN V1-97): the dense fast arm of this GPU (gfx1201 k8a02; gfx1151 k8a02 since v0252-8sdec)
+    t.relax_dense_arm = whirl::numerics::relaxDenseDefaultName(t.gfx1151);
     t.k_relax_rank = prof.relax_rank_check && m.k.argmax_rank_rows_to != nullptr;
+    // v0252-f5 (moeskip): the routing / grouping / combine entry points (both code objects) and the per-card fast default rule
+    t.k_moe_skip = m.k.moe_topk_skip != nullptr && m.k.moe_skip_apply != nullptr && m.k.moe_route_skip != nullptr && m.k.moe_combine_skip != nullptr;
+    t.moeskip_default = t.gfx1151 ? nu::moeskip_fast_default_8060s : nu::moeskip_fast_default_r9700;
+    t.attn_sx_dense_profile = prof.attn_sx_dense;  // v0252-swattn: attn_sx by default for dense models too (8060S)
+    t.attn_sx_profile = prof.attn_sx_balance;  // v0252-strixc2: the gfx1151 balance prefill attention (numerics flag attn_sx)
+    t.attn_i4qk_profile = prof.attn_i4qk_fast;  // v0252-8sfp: the gfx1151 fast int4 Q.K^T prefill attention (flag attn_i4qk)
+    t.attn_sxn_profile = prof.attn_sx_nosel;  // v0252-attnsx: attn_sxn<NP> for attn_sx<NP> (flag attn_sxn; the 8060S default since round 5)
+    t.attn_pfx_profile = prof.attn_pfx_f16r;  // v0252-attnlat: the one-clause f16 prefill attention (flag attn_pfx, opt-in)
+    t.attn_i4pf_profile = prof.attn_i4_qlds_pf;  // v0252-8sattn3: its Q-in-LDS + prefetch form (flag attn_i4pf, opt-in)
+    t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
+    // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
+    // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)
+    t.w4a4_copy_profile = prof.w4a4_dense_fast_copy;
+    if (t.w4a4_copy_profile != 0 && t.gfx1151 && !t.moe && t.has_mxfp4)
+        for (const Layer& L : m.layers) {
+            const MatList lm = m.layerMats(L);  // copies of the layer's Mats: used inside this iteration only
+            std::vector<const Mat*> mats;
+            for (const Mat& w : lm.slice()) mats.push_back(&w);
+            t.w4a4_copy_bytes += m.w4qCopyBytes(mats);
+        }
+    t.w4a4_copy_room = m.w4a4_copy_room;
+    t.moep_comb_fast_skip_profile = prof.moep_comb_fast_skip;  // v0252-8smoe (A): the fast moeskip MoE prefill combine
+    t.moep_guw_profile = prof.moep_guw;  // v0252-8smoe (B): the routing-aware wide moep gate + up tile (flag moep_guw)
+    t.moep_dhs_profile = prof.moep_dhs;  // v0252-8smoe2 (C): coalesced f16 down epilogue (flag moep_dhs)
+    t.moep_dna_profile = prof.moep_dna;  // v0252-8smoe2 (D): COMB 5 atomic down variant (flag moep_dna)
+    t.dq4_order_profile = prof.attn_dq4_row_order;  // v0252-8sq4 (F8 order)
+    t.dq4_min_keys_profile = prof.dq4_min_keys;     // v0252-8sq4 (F8 split)
+    t.moep_fq_profile = prof.moep_fq;    // v0252-8smoe2 (E): fused-dequant moep twins (flag moep_fq)
+    t.gemvh_grp_profile = prof.gemvh_group_dense;  // v0252-8sdec: the gfx1151 precise grouped gemvh (numerics flag gemvh_grp)
+    // v0252-headq: the head can get its Q4_K copy (the same rule Model::applyHeadq applies, with the item on)
+    {
+        whirl::ops::HeadqProblem hp;
+        hp.on = true;
+        hp.head_ty = m.output.ty;
+        hp.ncols = m.output.ncols;
+        hp.k_requant = m.k.requant_q6k_q4k != nullptr;
+        hp.k_gemv_q4k = m.k.gemvq[ti(GgmlType::q4_k)] != nullptr;
+        t.k_head_q4k = whirl::ops::chooseHeadSrc(hp) == whirl::ops::HeadSrc::q4k_copy;
+    }
     return t;
 }
 
@@ -857,6 +956,38 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log);
 // (WHIRL_DUMP_EXEC, --dump-only, whirl/dump.h) run after it, on every path that returns normally
 void loadOrTune(Model& m, const std::string& model_path, std::string& log) {
     loadOrTuneImpl(m, model_path, log);
+    // v0252-w4a4vram (PLAN V1-144): the copy form taken by the fast dense W4A4 default's memory rule (WHIRL_W4A4 unset,
+    // numerics::w4a4CopyPick) converts every trunk matrix now; an allocation that fails frees the copies and falls back to
+    // the row's LUT form (one line). An explicit WHIRL_W4A4=1 keeps its first-use conversion.
+    {
+        namespace nu = whirl::numerics;
+        const std::uint32_t s = m.num_plan.flags.w4a4_sim;
+        const auto env_p = whirl::config::snapshotOf(m);
+        if ((s & nu::w4a4_iu4) != 0 && (s & nu::w4a4_iu4_lut) == 0 && !env_p->w4a4) {
+            bool ok = true;
+            std::uint64_t bytes = 0;
+            for (const Layer& L : m.layers) {
+                const MatList lm = m.layerMats(L);  // copies of the layer's Mats (w4qMatOf keys the copy by Mat::ptr)
+                std::vector<const Mat*> mats;
+                for (const Mat& w : lm.slice()) mats.push_back(&w);
+                bytes += m.w4qCopyBytes(mats);
+                if (!m.w4qConvertAtLoad(mats)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                log += fmt("  w4a4 iu4 form: %llu bytes of weight copies converted at load\n", static_cast<unsigned long long>(bytes));
+            } else {
+                const std::uint32_t lut = device::profile(m.arch).w4a4_dense_fast;
+                m.num_plan.flags.w4a4_sim = nu::parseW4a4(std::to_string(lut)).value_or(0u);
+                log += fmt("  w4a4 iu4 form: the weight copies did not fit at load: LUT form (WHIRL_W4A4=%u: no weight copy) instead\n", lut);
+            }
+        }
+    }
+    // v0252-headq: after the tune (it read / tuned the Q6_K head's tables): the fast item headq swaps the decode head for its
+    // Q4_K copy (no-op unless the plan has headq on; the draft head is built later from the kept Q6_K head)
+    m.applyHeadq(log);
     afterLoadTune(m);
 }
 
@@ -921,9 +1052,39 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log) {
         std::fprintf(stderr, "whirl: WHIRL_MOEP_GU=%s: unknown variant (off)\n", env.moep_gu->c_str());
     if (env.moep_dn && f.moep_dn == 0 && !env.moep_dn->empty() && *env.moep_dn != "0")
         std::fprintf(stderr, "whirl: WHIRL_MOEP_DN=%s: unknown variant (off)\n", env.moep_dn->c_str());
+    if (env.moep_guw && f.moep_guw == 0 && !env.moep_guw->empty() && *env.moep_guw != "0")  // v0252-8smoe
+        std::fprintf(stderr, "whirl: WHIRL_MOEP_GUW=%s: unknown variant (off)\n", env.moep_guw->c_str());
+    if (env.moep_dna && f.moep_dna == 0 && !env.moep_dna->empty() && *env.moep_dna != "0")  // v0252-8smoe2 (D)
+        std::fprintf(stderr, "whirl: WHIRL_MOEP_DNA=%s: unknown variant (off)\n", env.moep_dna->c_str());
     log += "  " + nu::logLine(p) + "\n";
     // bug-fastonly: WHIRL_RELAX / WHIRL_KV=q4 refused by precise / balance (fast-only items; the plan is untouched)
     for (const std::string& ign : p.ignored) log += "  " + ign + "\n";
+    // v0252-w4a4p (PLAN V1-144 round 1): one load-log line where WHIRL_W4A4=1 is taken (fast, gfx1151, dense MXFP4)
+    // round 2: WHIRL_W4A4=2 / 3 (the LUT form; 3 also reuses the packed activations per matmul group) have their own lines
+    // v0252-w4a4vram: the copy form taken by the default's memory rule (WHIRL_W4A4 unset) converts at load (loadOrTune)
+    const bool w4a4_default_copy = (f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_lut) == 0 && !env.w4a4;
+    if (w4a4_default_copy)
+        log += "  w4a4 iu4: WHIRL_W4A4=1 runs the product W4A4 iu4 prefill GEMM (reference arm WHIRL_W4A4_SIM=wga; weights converted once per matrix at load)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_lut) == 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=1 runs the product W4A4 iu4 prefill GEMM (reference arm WHIRL_W4A4_SIM=wga; weights converted once per matrix at its first use)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_xreuse) == 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=2 runs the product W4A4 iu4 prefill GEMM, LUT form (reference arm WHIRL_W4A4_SIM=wga; MXFP4 weights read in the loop, no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_occ8) != 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=5 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 192-VGPR kernel (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_rpipe) != 0)  // v0252-w4a4lut
+        log += "  w4a4 iu4: WHIRL_W4A4=6 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, "
+               "remap in the compute phase (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && (f.w4a4_sim & nu::w4a4_iu4_wide) != 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=4 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group, 256-token tile (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    else if ((f.w4a4_sim & nu::w4a4_iu4) != 0)
+        log += "  w4a4 iu4: WHIRL_W4A4=3 runs the product W4A4 iu4 prefill GEMM, LUT form + activation reuse per matmul group (reference arm WHIRL_W4A4_SIM=wga; no weight copy)\n";
+    // v0252-w4a4def: the line above is printed in the default case too (the screen specs match it); this one says the device
+    // default took it (WHIRL_W4A4 not set)
+    if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && !env.w4a4)
+        log += "  w4a4 iu4 default: WHIRL_W4A4 not set, fast-mode default of this GPU for dense MXFP4 models (device::Profile::w4a4_dense_fast; WHIRL_W4A4=0 turns it off)\n";
+    // v0252-w4a4vram: which form the default took and why (needed / free / margin), wherever the row has a copy digit
+    if ((f.w4a4_sim & nu::w4a4_iu4) != 0 && !env.w4a4 && t.w4a4_copy_profile != 0)
+        log += "  " + nu::w4a4CopyPickLine(nu::w4a4CopyPick(t.w4a4_copy_bytes, t.w4a4_copy_room), t.w4a4_copy_profile, t.w4a4_dense_fast_profile) + "\n";
     if (!m.load_note.empty()) log += "  " + m.load_note;
 
     // PATH-256 (v0.2.5.1 PLAN V1-22, pathlen256.DISCOVERY.md v3.1 2b-1): the tune5 file (at most 61 characters, keyed by

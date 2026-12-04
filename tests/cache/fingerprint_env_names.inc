@@ -9,12 +9,21 @@
 
 static const char* const k_fp_hashed[] = {
     "WHIRL_ACT_FUSE",  // src/common/numerics.cpp
+    "WHIRL_ARGMAX_MB",  // src/config/env_snapshot.cpp (v0252-f1arg3: other kernels, same bits; hashed as MOE_FUSE)
     "WHIRL_ATTN_DQ4",  // src/common/numerics.cpp
     "WHIRL_ATTN_DQF",  // src/common/numerics.cpp
+    "WHIRL_ATTN_I4PF",  // src/common/numerics.cpp (v0252-8sattn3: other kernels, same bits as the int4 form; hashed as DQ4_ORDER)
+    "WHIRL_ATTN_I4QK",  // src/common/numerics.cpp (v0252-8sfp: fast int4 Q.K^T prefill attention off when "0")
+    "WHIRL_W4A4_SIM",  // src/common/numerics.cpp (v0252-w4a4k2: fast W4A4 fake-quant prefill GEMM arm, other bits)
+    "WHIRL_W4A4",  // src/common/numerics.cpp (v0252-w4a4p: fast product W4A4 iu4 prefill GEMM, other bits)
     "WHIRL_ATTN_KG",  // src/common/numerics.cpp
     "WHIRL_ATTN_KGVAR",  // src/common/numerics.cpp (feat026-attnkg97, v0252-c1port)
     "WHIRL_ATTN_KX",  // src/common/numerics.cpp
+    "WHIRL_ATTN_LSPLIT",  // src/common/numerics.cpp (v0252-l2split: another split partition in balance / fast, other bits)
+    "WHIRL_ATTN_PFX",  // src/common/numerics.cpp (v0252-attnlat: another kernel, same bits as attn_prefill_wmma; hashed like ATTN_WS4R)
     "WHIRL_ATTN_SEG",  // src/common/numerics.cpp
+    "WHIRL_ATTN_SX",  // src/common/numerics.cpp (v0252-strixc2: balance attn_sx off when "0")
+    "WHIRL_ATTN_SXN",  // src/common/numerics.cpp (v0252-attnsx: another kernel, same bits as attn_sx<NP>; hashed like ATTN_PFX)
     "WHIRL_ATTN_WIDE",  // src/common/numerics.cpp
     "WHIRL_ATTN_WS4",  // src/common/numerics.cpp
     "WHIRL_ATTN_WS4R",  // src/common/numerics.cpp (v0252-ws4r97b: other kernels, same bits; hashed like ATTN_KGVAR)
@@ -27,11 +36,18 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_DFLASH_PMIN",  // include/whirl/dflash_policy.h
     "WHIRL_DFLASH_WARM",  // include/whirl/dflash_policy.h
     "WHIRL_DQ4_DYN",  // src/common/numerics.cpp
+    "WHIRL_DQ4_MINKEYS",  // src/common/numerics.cpp (v0252-8sq4 F8 split: another q4 decode partition in fast; hashed like FD_SPLITS)
+    "WHIRL_DQ4_ORDER",  // src/common/numerics.cpp (v0252-8sq4 F8 order: attn_dq4o, same partials; hashed like DQ4_DYN)
+    "WHIRL_DQ4_SPLITS",  // src/common/numerics.cpp (v0252-8sq5: the q4 decode split count, another partition in fast; hashed like DQ4_MINKEYS)
+    "WHIRL_DQ_FULL",  // src/model/loader.cpp (v0252-kvlong2: =0 the FFN-sized prefill dequant copy; q8h may take other kernels)
     "WHIRL_DRAFT_HEAD",  // src/cli/cmd_bench.cpp
     "WHIRL_DRAFT_MODEL",  // src/cli/build_model.cpp
     "WHIRL_DRAFT_VOCAB",  // src/cli/build_model.cpp
     "WHIRL_DRAFT_WINDOW",  // src/common/numerics.cpp
     "WHIRL_DRAFT_WINDOW_MIN",  // src/common/numerics.cpp
+    "WHIRL_E1",  // src/config/run_settings.h (v0252-e1p1b, E1 device inputs: hashed like WHIRL_SPEC_ACC - conservative; the reply does not depend on it)
+    "WHIRL_E1_GROW",  // src/config/run_settings.h (v0252-swe1 round 2: how the E1 lookahead's draft count grows - hashed like WHIRL_E1, conservative; greedy precise / balance replies do not depend on it, fast ones may)
+    "WHIRL_FAST_KVQ8H",  // src/config/env_snapshot.cpp (v0252-8sq4 fallback: fast MoE KV format q8h instead of q4)
     "WHIRL_FDQ8S",  // src/config/env_snapshot.cpp (v0251-a3port: gemmfq slot; bitwise-equal, hashed like ACT_FUSE / GEMMH)
     "WHIRL_FDQ8S_MIN",  // src/config/env_snapshot.cpp (v0251-a3port: gemmfq row threshold)
     "WHIRL_FD_SPLITS",  // src/config/env_snapshot.cpp
@@ -51,7 +67,9 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GDN_WMMA",  // src/common/numerics.cpp
     "WHIRL_GEMMH",  // src/common/numerics.cpp
     "WHIRL_GEMMHQ",  // src/common/numerics.cpp
+    "WHIRL_GEMM_TAIL",  // src/config/env_snapshot.cpp (v0252-pp2k2: GEMM token-tail split; bitwise-equal, hashed like FDQ8S / GEMMH)
     "WHIRL_GEMVH_F32",  // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits)
+    "WHIRL_GEMVH_GRP",  // src/common/numerics.cpp (v0252-8sdec: grouped gemvh launch, same bits)
     "WHIRL_GEMVH_WAVES",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_GEMVX_VARIANT",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_GEMV_BITWISE_FLOAT",  // src/config/env_snapshot.cpp
@@ -65,6 +83,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GPU_RESTRICT",  // src/hip/gpu_restrict.cpp
     "WHIRL_GV_GROUP",  // src/common/numerics.cpp
     "WHIRL_GV_NMAX",  // src/common/numerics.cpp
+    "WHIRL_HEADQ",  // src/common/numerics.cpp (v0252-headq: Q4_K copy of the output head in fast, other logits)
     "WHIRL_HEAD_CHUNK",  // src/common/numerics.cpp
     "WHIRL_HEAD_GEMVX",  // src/config/env_snapshot.cpp
     "WHIRL_HIP_DEVICE",  // src/cli/build_model.cpp
@@ -84,8 +103,13 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_MOEP_GU",    // src/common/numerics.cpp (feat026-moep, v0251-a7port)
     "WHIRL_MOEP_DN",    // src/common/numerics.cpp
     "WHIRL_MOEP_COMB",  // src/common/numerics.cpp
+    "WHIRL_MOEP_GUW",   // src/common/numerics.cpp (v0252-8smoe: routing-aware wide moep gate + up tile; same bits, hashed like MOEP_GU)
+    "WHIRL_MOEP_DHS",   // src/common/numerics.cpp (v0252-8smoe2 C: coalesced f16 down epilogue; same bits, hashed like MOEP_GU)
+    "WHIRL_MOEP_DNA",   // src/common/numerics.cpp (v0252-8smoe2 D: COMB 5 atomic down variant; hashed like MOEP_COMB)
+    "WHIRL_MOEP_FQ",    // src/common/numerics.cpp (v0252-8smoe2 E: fused-dequant moep twins; same bits, hashed like MOEP_GU)
     "WHIRL_MOE_RFUSE",  // src/common/numerics.cpp (feat026-router, v0251-a11port)
     "WHIRL_MOE_FUSE",   // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits; hashed as MOE_RFUSE)
+    "WHIRL_MOESKIP",  // src/common/numerics.cpp (feat027 moeskip, v0252-f5: fast-only, drops routed MoE experts)
     "WHIRL_MOE_WIDE",  // src/common/numerics.cpp
     "WHIRL_MTP",  // src/cli/cmd_bench.cpp
     "WHIRL_MTP_ADAPT",  // src/cli/decode.cpp
@@ -120,10 +144,12 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_SERVE_CKPTS",  // src/server/server_main.cpp
     "WHIRL_SLOT_DRAFTS",  // src/server/server_main.cpp
     "WHIRL_SNAP_SETS",  // src/server/server_main.cpp
+    "WHIRL_SPEC_ACC",  // src/config/run_settings.h (v0252-e1p1, feat026-acc: hashed, as in feat026-acc-r1 - conservative; the reply does not depend on it)
     "WHIRL_SPEC_SAMPLE",  // src/common/numerics.cpp
     "WHIRL_SYS_CKPTS",  // src/server/server_main.cpp
     "WHIRL_SYS_MIN",  // src/cli/common.cpp
     "WHIRL_TAIL_CK",  // src/cli/common.cpp
+    "WHIRL_TAIL_CK_IN_FWD",  // src/config/run_settings.h (v0252-tailck8s: the in-forward TAIL-CK A/B switch; same bits, hashed like WHIRL_TAIL_CK - conservative)
     "WHIRL_THINK",  // src/cli/common.cpp
     "WHIRL_TUNE_COLD",  // src/cli/build_model.cpp
     "WHIRL_TUNE_MASK",  // src/cli/build_model.cpp

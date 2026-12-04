@@ -14,6 +14,7 @@
 // (kv_ld8 / kv_ld1), and K/V are quantized once, when stored (kv_st32).
 // ---------------------------------------------------------------------------
 #include "shared/attn_kv_page.h"  // also in the gfx1201 set (kernels/attn.hip)
+#include "shared/attn_i4qk.h"     // v0252-8sfp: int4 Q.K^T codes of the fast prefill attention (attn_prefill_wmma_i4)
 // gfx11 WMMA fragment: 16 consecutive values (one scale group half)
 template <int F> __device__ __forceinline__ half16 kv_ld16(const void *base, const _Float16 *sc, size_t e) {
     if constexpr (F == 2) {
@@ -542,6 +543,17 @@ __device__ __forceinline__ void attn_wsplit_impl(const float *q, const KvArgs &k
 #define ADQ_GRID const int g = blockIdx.x, split = blockIdx.y, n_split = gridDim.y, z = blockIdx.z;
 #include "shared/attn_dq4.h"  // attn_dq4, both kernel sets (ADR-0005)
 #undef ADQ_GRID
+// v0252-8sq4 (PLAN V1-140 / V1-109, F8 order): attn_dq4o = the same kernel with the gfx1201 block order (kernels/attn.hip
+// ADQ_GRID: the verify row fastest), so the MTP verify rows of one (head, split) run back to back and the second reads the
+// q4 K / V tiles from L2 instead of DRAM (with the order above, row 1's blocks start after every row-0 block: at 128k the
+// layer's q4 KV, Ornith 75 MB, is past the 32 MB MALL). A bijection of the grid: every block's partial is attn_dq4's
+// (tests/ops testAttnDq4F8 models the map; kt attndq4 compares the bits). The host picks it (ops::chooseAttnDecode,
+// numerics flag dq4_order). The name is a macro over the shared source so attn_dq4 above keeps its text and code.
+#define attn_dq4 attn_dq4o
+#define ADQ_GRID const int lin = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z); const int z = lin % gridDim.z, gs = lin / gridDim.z; const int g = gs % gridDim.x, split = gs / gridDim.x, n_split = gridDim.y;
+#include "shared/attn_dq4.h"  // attn_dq4o (gfx1151 only)
+#undef ADQ_GRID
+#undef attn_dq4
 
 
 
@@ -728,11 +740,36 @@ __device__ __forceinline__ void attn_prefill_impl_q8kv(const float *q, const KvA
 // tiles in the same order with the same arithmetic as one launch over all keys - bit-identical
 // output (a block whose keys all lie before kb0 returns at once; the range that holds a block's
 // last key writes its output).
-template <int MODE, int Q8, bool SEG = false>
+// I4 (v0252-8sfp, FAST mode only, kernels/shared/attn_i4qk.h): Q.K^T on v_wmma_i32_16x16x16_iu4 (16 cycles, the f16 form
+// 32): each query row (per head) quantized to int4 once per block, each key row of a tile once when it is stored in LDS
+// (per-row absmax / 7 scales), score = s_q s_k int dot; mask / softmax / P.V as the f16 kernel. Not bitwise.
+typedef int fa_i2 __attribute__((ext_vector_type(2)));
+typedef int fa_i8 __attribute__((ext_vector_type(8)));
+#define FA_K4S 34  // int4 K row stride in LDS (32-bit words: 32 words of 8 dims + 2 pad, conflict-free 8-byte fragment reads)
+// barrier that orders LDS only (strix-llama.cpp fattn-rdna35.cu lds_barrier, as attn_sx.hip): __syncthreads() also waits
+// for every outstanding global load (vmcnt(0)), which would end the register prefetch of the QP form at the barrier
+__device__ __forceinline__ void fa_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+// QP (v0252-8sattn3, PLAN V1-148; FAST opt-in, WHIRL_ATTN_I4PF): the I4 form with the int4 query codes in LDS and the next
+// key tile's K / V loaded during the current step (register prefetch). Same codes, same integer sums, same epilogue,
+// softmax and P.V in the same order: bitwise == the I4 form (kt attn: attn_prefill_wmma_i4p == attn_prefill_wmma_i4).
+// RL (v0252-attnlat, PLAN V1-148, bench-only entry attn_pfx_f16r; spec progress\v0252-attnlim.HANDOFF.md sec. 4 E2): the f16
+// form with the K / V loads of a key tile issued as raw loads in one clause (key index clamped for the address only, no select
+// on the loaded value in the issuing step), the keys >= n_keys of the block-uniform last tile zeroed in registers before the LDS
+// store, and the page delta of tile k0 read at step k0 - FA_K. Same values stored in LDS, same barriers, LDS layout, WMMA order
+// and softmax: bitwise == attn_prefill_wmma (kt attn). ONE change: the shipping loads wait four times per step (page word, K
+// rows 0-1, K rows 2-3, V), because loadK / loadV select x or 0 right after the load.
+template <int MODE, int Q8, bool SEG = false, bool I4 = false, bool QP = false, bool RL = false>
 __device__ __forceinline__ void attn_prefill_impl(const float *q, const KvArgs &kv, float *out, int n_head, int n_kv,
                       int q_stride, const int *pos, int n_tok, float scale, int h0,
                       int kb0 = 0, int kb1 = 0, float *st_ml = nullptr) {
     static_assert(!SEG || Q8 == 0, "attn_prefill_wmma SEG: f16 K / V only");
+    static_assert(!I4 || (Q8 == 0 && MODE == 0), "attn_prefill_wmma I4: f16 K / V, no probe mode");
+    static_assert(!QP || I4, "attn_prefill_wmma QP: the int4 form only");
+    static_assert(!RL || (MODE == 0 && Q8 == 0 && !SEG && !I4), "attn_pfx_f16r RL: the f16 one-launch form only");
     if constexpr (Q8) {
         attn_prefill_impl_q8kv<MODE, Q8>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0);
         return;
@@ -751,10 +788,40 @@ __device__ __forceinline__ void attn_prefill_impl(const float *q, const KvArgs &
 
     // Q^T fragments (B operand): column = query, k = dims 16s + 8*(lane/16) ..
 #include "shared/attn_fa_qfrag.h"  // half8 qf[FA_D / 16]: Q^T fragments of query my_qc (ADR-0005)
+    // I4: int4 Q^T fragments (B operand, 16 dims each: word 0 = dims 16 st .. +7 from the lane of the low half, word 1 =
+    // dims 16 st + 8 .. +15 from the high half) and the query scale s_q, from the f32 q (one absmax over the 256 dims)
+    fa_i2 qi4[I4 && !QP ? FA_D / 16 : 1];
+    float sq = 0.f;
+    if constexpr (I4 && !QP) {
+        const float *qr = q + ((size_t)my_qc * n_head + h) * q_stride;
+        float amax = 0.f;
+#pragma unroll
+        for (int st = 0; st < FA_D / 16; ++st) {
+            const float4 a = *(const float4 *)(qr + 16 * st + 8 * (lane / 16));
+            const float4 b = *(const float4 *)(qr + 16 * st + 8 * (lane / 16) + 4);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+        }
+        amax = fmaxf(amax, __shfl_xor(amax, 16, WARP));
+        sq = i4qk_scale(amax);
+        const float iq = i4qk_inv(amax);
+#pragma unroll
+        for (int st = 0; st < FA_D / 16; ++st) {
+            const float4 a = *(const float4 *)(qr + 16 * st + 8 * (lane / 16));
+            const float4 b = *(const float4 *)(qr + 16 * st + 8 * (lane / 16) + 4);
+            const float x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            const int w = (int)i4qk_pack8(x, iq);
+            const int pw = __shfl_xor(w, 16, WARP);
+            qi4[st] = lane < 16 ? (fa_i2){w, pw} : (fa_i2){pw, w};
+        }
+    }
     float8 o[FA_D / 16];
 #pragma unroll
     for (int dt = 0; dt < FA_D / 16; ++dt) o[dt] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
     float m = -INFINITY, l = 0.f;
+    // I4: int4 K tile [FA_K][FA_K4S words] and its row scales, inside the f16 tile's LDS (4.6 KB of its 16.9)
+    uint32_t *const Ks4 = reinterpret_cast<uint32_t *>(&Ks[0][0]);
+    float *const sk4 = reinterpret_cast<float *>(Ks4 + FA_K * FA_K4S);
 
     const int last_q = min(q0 + FA_Q, n_tok) - 1;
     const int n_keys = pos0 + last_q + 1;
@@ -803,15 +870,208 @@ __device__ __forceinline__ void attn_prefill_impl(const float *q, const KvArgs &
             vr[r] = key < n_keys ? x : z;
         }
     };
+    if constexpr (I4 && QP) {
+        // QP: the int4 query codes in LDS (Qs4: row = query column 16 wid + lane % 16 of FA_K4S words; word 2 st + lane / 16 =
+        // dims 16 st + 8 (lane / 16) .. +7, written by this lane; the same codes, absmax and packing as qi4 above), so no query
+        // register stays live through the step: those registers hold the NEXT key tile's K / V loads while this tile is
+        // scored (register prefetch). LDS: f16 tile 16.9 KB (holds Ks4 / sk4) + V^T 20.5 KB + Q 17.4 KB = 54.8 KB, two blocks
+        // per WGP as before. The prefetched registers have no consumer before the next step's LDS store: the loads are raw
+        // (the key index is clamped for the address only), the keys >= n_keys of the last tile are zeroed at the store
+        // (block-uniform branch), and the page delta of a tile is read two steps ahead. A consumer in the issuing step (the
+        // zero select of loadK / loadV) makes the compiler wait for the loads at once (v0252-8sattn2 PRIOR_ART sec. 2).
+        // The score loop keeps one A fragment in flight (the pin): without it the variant spilled (7 / 74 VGPRs).
+        __shared__ uint32_t qs4_tile[FA_Q * FA_K4S];
+        uint32_t *const Qs4 = qs4_tile;
+        {
+            const float *qr = q + ((size_t)my_qc * n_head + h) * q_stride;
+            float amax = 0.f;
+#pragma unroll
+            for (int st = 0; st < FA_D / 16; ++st) {
+                const float4 a = *(const float4 *)(qr + 16 * st + 8 * (lane / 16));
+                const float4 b = *(const float4 *)(qr + 16 * st + 8 * (lane / 16) + 4);
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+            }
+            amax = fmaxf(amax, __shfl_xor(amax, 16, WARP));
+            sq = i4qk_scale(amax);
+            const float iq = i4qk_inv(amax);
+#pragma unroll
+            for (int st = 0; st < FA_D / 16; ++st) {
+                const float4 a = *(const float4 *)(qr + 16 * st + 8 * (lane / 16));
+                const float4 b = *(const float4 *)(qr + 16 * st + 8 * (lane / 16) + 4);
+                const float x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                Qs4[(wid * 16 + lane % 16) * FA_K4S + 2 * st + lane / 16] = i4qk_pack8(x, iq);
+            }
+        }
+        auto loadKr = [&](int k0, int dl) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int kc = min(k0 + tid / 32 + 8 * e, n_keys - 1);
+                kr8[e] = kv_ld8<kv_kf(Q8)>(kv.k, kv.ks, (size_t)(unsigned)(kc + dl) * rstep + kro);
+            }
+        };
+        auto loadVr = [&](int k0, int dl) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int kc = min(k0 + vkb * 8 + r, n_keys - 1);
+                vr[r] = kv_ld4<kv_vf(Q8)>(kv.v, kv.vs, (size_t)(unsigned)(kc + dl) * rstep + vro);
+            }
+        };
+        int dl2 = 0;  // the page delta of tile k0 + FA_K at the top of step k0
+        if (k_beg + FA_K < k_end) dl2 = kv_delta(kv, tb, k_beg + FA_K);
+        for (int k0 = k_beg; k0 < k_end; k0 += FA_K) {
+            fa_lds_barrier();
+            const int dln = dl2;
+            if (k0 + 2 * FA_K < k_end) dl2 = kv_delta(kv, tb, k0 + 2 * FA_K);
+            if (k0 == k_beg) {
+                loadK(k0);
+                loadV(k0);
+            } else if (k0 + FA_K > n_keys) {  // block-uniform: the last tile holds keys >= n_keys, zero them
+                const half8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
+                const fa_h4 z4 = {0, 0, 0, 0};
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    if (k0 + tid / 32 + 8 * e >= n_keys) kr8[e] = z8;
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    if (k0 + vkb * 8 + r >= n_keys) vr[r] = z4;
+            }
+            // as the shipping int4 form: the 32 lanes of a wave hold the 256 dims of one key (key wid + 8 e, dims 8 lane ..
+            // +7): wave absmax, then each lane packs its 8 dims into word `lane` of the key's int4 row
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float x[8], amax = 0.f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    x[i] = (float)kr8[e][i];
+                    amax = fmaxf(amax, fabsf(x[i]));
+                }
+#pragma unroll
+                for (int sh = 16; sh >= 1; sh >>= 1) amax = fmaxf(amax, __shfl_xor(amax, sh, WARP));
+                const int key = tid / 32 + 8 * e;
+                Ks4[key * FA_K4S + (tid % 32)] = i4qk_pack8(x, i4qk_inv(amax));
+                if ((tid % 32) == 0) sk4[key] = i4qk_scale(amax);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                fa_h4 ev, od;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    ev[r] = vr[2 * r][c];
+                    od[r] = vr[2 * r + 1][c];
+                }
+                *(fa_h4 *)&Vt[vsA + c * FA_VS] = ev;
+                *(fa_h4 *)&Vt[vsB + c * FA_VS] = od;
+            }
+            fa_lds_barrier();
+            // the next tile's K and V: in flight while this tile is scored
+            if (k0 + FA_K < k_end) {
+                loadKr(k0 + FA_K, dln);
+                loadVr(k0 + FA_K, dln);
+            }
+            float8 sc[FA_K / 16];
+            {
+                fa_i8 acc[FA_K / 16];
+#pragma unroll
+                for (int kt = 0; kt < FA_K / 16; ++kt) acc[kt] = (fa_i8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int st = 0; st < FA_D / 16; ++st) {
+                    const fa_i2 qb = *(const fa_i2 *)&Qs4[(wid * 16 + lane % 16) * FA_K4S + 2 * st];
+#pragma unroll
+                    for (int kt = 0; kt < FA_K / 16; ++kt) {
+                        const fa_i2 a = *(const fa_i2 *)&Ks4[(kt * 16 + lane % 16) * FA_K4S + 2 * st];
+                        acc[kt] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, qb, acc[kt], false);
+                        asm volatile("" : "+v"(acc[kt]));  // pin: one A fragment in flight at a time
+                    }
+                }
+#pragma unroll
+                for (int kt = 0; kt < FA_K / 16; ++kt)
+#pragma unroll
+                    for (int v = 0; v < 8; ++v) sc[kt][v] = (float)acc[kt][v] * (sk4[kt * 16 + CROW(lane, v)] * sq);
+            }
+            // causal mask + online softmax, O rescale, O^T += V^T P^T exactly as the shipping kernel (same layout and order)
+#include "shared/attn_fa_softmax.h"  // mask + online softmax of the key tile (ADR-0005)
+#pragma unroll
+            for (int dt = 0; dt < FA_D / 16; ++dt)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) o[dt][v] *= alpha;
+            const int s0 = (lane % 16) >> 3;
+            const _Float16 *vlo = Vt + (lane % 16) * FA_VS + s0 * 8;
+            const _Float16 *vhi = Vt + (lane % 16) * FA_VS + 8 - s0 * 8;
+#pragma unroll
+            for (int kt = 0; kt < FA_K / 16; ++kt) {
+                const half16 pb = join_halves(pt[kt], lane);
+#pragma unroll
+                for (int dt = 0; dt < FA_D / 16; ++dt) {
+                    const int C = (2 * kt) ^ (2 * (dt & 1));
+                    const half8 lo = *(const half8 *)(vlo + dt * 16 * FA_VS + C * 8);
+                    const half8 hi = *(const half8 *)(vhi + dt * 16 * FA_VS + C * 8);
+                    const half16 a = __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                    o[dt] = WMMA16(a, pb, o[dt]);
+                    asm volatile("" : "+v"(o[dt]));
+                }
+            }
+        }
+    } else {
+    // RL: the page delta of tile k0, read during step k0 - FA_K; block-uniform, kept in an SGPR (readfirstlane): no VGPR held
+    // across the step (round 2 register budget, progress\v0252-attnlat.HANDOFF.md R2-1)
+    int dlr = 0;
+    if constexpr (RL) dlr = __builtin_amdgcn_readfirstlane(kv_delta(kv, tb, k_beg));
     for (int k0 = k_beg; k0 < k_end; k0 += FA_K) {
         __syncthreads();
         if (MODE != 1 || k0 == 0) {
-            loadK(k0);
-            loadV(k0);
+            if constexpr (RL) {
+                // 32-bit byte offsets from the uniform K / V base (global_load v, v_off, s[base]): one VGPR per address instead
+                // of a 64-bit pair. No clamp of the row: a FA_K-key tile never straddles a KV_PAGE page, so rows k0 .. k0 + 31
+                // are in the tile's own allocated page; keys >= n_keys are zeroed below, so LDS gets the same values as
+                // attn_prefill_wmma. Bench-only limit: the K / V pool must stay below 4 GiB (a product wiring checks it on the host).
+                const char *const kb = (const char *)kv.k, *const vb = (const char *)kv.v;
+                const uint32_t rb = (uint32_t)rstep * 2u;         // bytes per pool row (uniform)
+                const uint32_t r0 = (uint32_t)(k0 + dlr) * rb;     // pool row of key k0 (uniform)
+                const uint32_t ko = r0 + (uint32_t)(tid / 32) * rb + (uint32_t)kro * 2u;
+                const uint32_t vo = r0 + (uint32_t)(vkb * 8) * rb + (uint32_t)vro * 2u;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) kr8[e] = *(const half8 *)(kb + (ko + (uint32_t)(8 * e) * rb));
+#pragma unroll
+                for (int r = 0; r < 8; ++r) vr[r] = *(const fa_h4 *)(vb + (vo + (uint32_t)r * rb));
+                if (k0 + FA_K < k_end) dlr = __builtin_amdgcn_readfirstlane(kv_delta(kv, tb, k0 + FA_K));
+                if (k0 + FA_K > n_keys) {  // block-uniform: the last tile holds keys >= n_keys, zero them
+                    const half8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    const fa_h4 z4 = {0, 0, 0, 0};
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        if (k0 + tid / 32 + 8 * e >= n_keys) kr8[e] = z8;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        if (k0 + vkb * 8 + r >= n_keys) vr[r] = z4;
+                }
+            } else {
+                loadK(k0);
+                loadV(k0);
+            }
+            if constexpr (I4) {
+                // the 32 lanes of a wave hold the 256 dims of one key (key wid + 8 e, dims 8 lane .. +7): wave absmax,
+                // then each lane packs its 8 dims into word `lane` of the key's int4 row
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    float x[8], amax = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        x[i] = (float)kr8[e][i];
+                        amax = fmaxf(amax, fabsf(x[i]));
+                    }
+#pragma unroll
+                    for (int sh = 16; sh >= 1; sh >>= 1) amax = fmaxf(amax, __shfl_xor(amax, sh, WARP));
+                    const int key = tid / 32 + 8 * e;
+                    Ks4[key * FA_K4S + (tid % 32)] = i4qk_pack8(x, i4qk_inv(amax));
+                    if ((tid % 32) == 0) sk4[key] = i4qk_scale(amax);
+                }
+            } else {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int i = tid + e * 256;
                 *(half8 *)&Ks[i / 32][(i % 32) * 8] = kr8[e];
+            }
             }
             // keys vkb*8 + r: tile vkb / 2, j = (vkb % 2) * 8 + r ->
             // position (r % 2) * 8 + (vkb % 2) * 4 + r / 2 within the tile
@@ -832,6 +1092,24 @@ __device__ __forceinline__ void attn_prefill_impl(const float *q, const KvArgs &
         // gfx11: Q^T keeps only this half's 8 dims per st in registers; the
         // full 16-dim B fragment is rebuilt with one cross-half exchange.
         float8 sc[FA_K / 16];
+        if constexpr (I4) {
+            // int4 S^T: A = key rows kt*16 + lane%16 (8-byte fragment of dims 16 st ..), B = qi4; C layout as f32
+            fa_i8 acc[FA_K / 16];
+#pragma unroll
+            for (int kt = 0; kt < FA_K / 16; ++kt) acc[kt] = (fa_i8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int st = 0; st < FA_D / 16; ++st) {
+#pragma unroll
+                for (int kt = 0; kt < FA_K / 16; ++kt) {
+                    const fa_i2 a = *(const fa_i2 *)&Ks4[(kt * 16 + lane % 16) * FA_K4S + 2 * st];
+                    acc[kt] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, qi4[st], acc[kt], false);
+                }
+            }
+#pragma unroll
+            for (int kt = 0; kt < FA_K / 16; ++kt)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) sc[kt][v] = (float)acc[kt][v] * (sk4[kt * 16 + CROW(lane, v)] * sq);
+        } else {
 #pragma unroll
         for (int kt = 0; kt < FA_K / 16; ++kt) sc[kt] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -842,6 +1120,7 @@ __device__ __forceinline__ void attn_prefill_impl(const float *q, const KvArgs &
                 const half16 a = ld_frag16(&Ks[kt * 16 + lane % 16][16 * st]);
                 sc[kt] = WMMA16(a, qb, sc[kt]);
             }
+        }
         }
         // causal mask + online softmax (per lane = per query; partner lane ^16)
 #include "shared/attn_fa_softmax.h"  // mask + online softmax of the key tile (ADR-0005)
@@ -876,6 +1155,7 @@ __device__ __forceinline__ void attn_prefill_impl(const float *q, const KvArgs &
                 asm volatile("" : "+v"(o[dt]));
             }
         }
+    }
     }
     if (my_q >= n_tok) return;
     if constexpr (SEG) {
@@ -916,12 +1196,41 @@ FA_ENTRY(attn_prefill_wmma_q4, 0, 3)
 FA_ENTRY(fa_probe_noload, 1, false)
 FA_ENTRY(fa_probe_norescale, 2, false)
 FA_ENTRY(fa_probe_nopv, 3, false)
+// v0252-attnlat (PLAN V1-148): bench-only (kt attnbench WHIRL_KT_BENCH_SX_B, kt attn invariant); no host table, no product path
+extern "C" __global__ void __launch_bounds__(256)
+    attn_pfx_f16r(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos, int n_tok, float scale, int h0) {
+    attn_prefill_impl<0, 0, false, false, false, true>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0);
+}
 // KG-3: key range [kb0, kb1) of the f16 kernel with the softmax state carried in st_ml / out
 // (see attn_prefill_impl); same grid and block as attn_prefill_wmma
 extern "C" __global__ void __launch_bounds__(256)
     attn_prefill_wmma_s(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos,
                         int n_tok, float scale, int h0, int kb0, int kb1, float *st_ml) {
     attn_prefill_impl<0, 0, true>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0, kb0, kb1, st_ml);
+}
+// v0252-8sfp (FAST mode only): the int4 Q.K^T forms of attn_prefill_wmma / attn_prefill_wmma_s (same arguments, grid,
+// block; not bitwise), on the f16 key copy of the q8h / q4 paths (ops::chooseAttnPrefill, numerics flag attn_i4qk)
+extern "C" __global__ void __launch_bounds__(256)
+    attn_prefill_wmma_i4(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos,
+                         int n_tok, float scale, int h0) {
+    attn_prefill_impl<0, 0, false, true>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    attn_prefill_wmma_s_i4(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos,
+                           int n_tok, float scale, int h0, int kb0, int kb1, float *st_ml) {
+    attn_prefill_impl<0, 0, true, true>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0, kb0, kb1, st_ml);
+}
+// v0252-8sattn3 (PLAN V1-148, FAST opt-in): the same two kernels with the int4 query codes in LDS + K / V register
+// prefetch (QP); same arguments, grid, block and bits (ops::chooseAttnPrefill, numerics flag attn_i4pf, WHIRL_ATTN_I4PF)
+extern "C" __global__ void __launch_bounds__(256)
+    attn_prefill_wmma_i4p(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos,
+                          int n_tok, float scale, int h0) {
+    attn_prefill_impl<0, 0, false, true, true>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    attn_prefill_wmma_s_i4p(const float *q, KvArgs kv, float *out, int n_head, int n_kv, int q_stride, const int *pos,
+                            int n_tok, float scale, int h0, int kb0, int kb1, float *st_ml) {
+    attn_prefill_impl<0, 0, true, true, true>(q, kv, out, n_head, n_kv, q_stride, pos, n_tok, scale, h0, kb0, kb1, st_ml);
 }
 
 // q8 / q8h / q4 KV prefill (KG-3, the gfx1151 port of Q8P / FC-1c): the K and V of keys

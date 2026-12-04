@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <numeric>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>  // v0252-attnsx: std::memcmp of the diagnosis rows
 #include <span>
 
 #include "cpu_ref.h"
@@ -492,12 +494,283 @@ void dq4Long(Ctx& c) {
             }
         }
     }
+    // v0252-8sq4 (PLAN V1-140 / V1-109, F8 order): attn_dq4o (gfx1151 object: attn_dq4 with the verify row fastest) gives
+    // attn_dq4's ml / acc of every split and the combined output bit for bit, two verify rows per case, the production
+    // split count (ops::dq4Splits), without and with the default MTP draft window. gfx1201: skipped (no attn_dq4o; its
+    // attn_dq4 already has this order). 3 rows per case: ml, acc, combined.
+    {
+        const hip::Function fo = c.fnOpt("attn_dq4o");
+        if (!fo) {
+            c.rep.skip("attndq4", "attn_dq4o == attn_dq4 [kv q4 order]", "attn_dq4o not in this code object (gfx1201: attn_dq4 has the order)");
+        } else {
+            const int win_def = winArg(16384, 65536);
+            std::vector<int> octx = {1100, 8193, 33000, 70001, 131072 + 77, 262144};
+            if (c.quick) octx = {1100, 70001, 131072 + 77};
+            for (const int ctx : octx) {
+                const std::vector<int> pos = {ctx - 1, ctx - 2};
+                for (const int win : {0, win_def}) {
+                    if (win != 0 && ctx < 65536) continue;
+                    const std::int32_t pr[2] = {pos[0], pos[1]};
+                    const int s = static_cast<int>(whirl::ops::dq4Splits(std::span<const std::int32_t>(pr, 2), win, 256));
+                    const std::string tag = " (ctx " + std::to_string(ctx) + (win ? ", draft window" : "") + ", grid.y " + std::to_string(s) + ") [kv q4 order]";
+                    const Out a = run(pos, s, win), b = run(pos, s, win, fo);
+                    c.rep.add(cmpExact("attn_dq4o ml == attn_dq4" + tag, b.ml, a.ml, Kind::exact));
+                    c.rep.add(cmpExact("attn_dq4o acc == attn_dq4" + tag, b.acc, a.acc, Kind::exact));
+                    c.rep.add(cmpExact("attn_dq4o + combine == attn_dq4 + combine" + tag, b.o, a.o, Kind::exact));
+                }
+            }
+        }
+    }
+    // v0252-8sq4 (F8 min keys, fast only): the split count ops::dq4MinKeysSplits gives for a keys-per-split target is a new
+    // partition (another combine order than today's), so its rows are tolerance rows against the CPU reference (same
+    // tolerance as the long cases above), on attn_dq4 and (gfx1151) attn_dq4o. Targets 512 / 1024 / 2048 at 33000; 1024
+    // elsewhere; plus the draft window at 70001.
+    {
+        struct Mk {
+            int ctx, mk, win;
+        };
+        const int win_def = winArg(16384, 65536);
+        std::vector<Mk> mks = {{2048, 1024, 0}, {8193, 1024, 0}, {33000, 512, 0}, {33000, 1024, 0}, {33000, 2048, 0}, {65600, 1024, 0},
+                               {70001, 1024, win_def}, {131072 + 77, 1024, 0}};
+        if (c.quick) mks = {{33000, 1024, 0}, {70001, 1024, win_def}};
+        const hip::Function fo = c.fnOpt("attn_dq4o");
+        for (const Mk& m : mks) {
+            const std::vector<int> pos = {m.ctx - 1, m.ctx - 2};
+            const std::int32_t pr[2] = {pos[0], pos[1]};
+            const int s = static_cast<int>(whirl::ops::dq4MinKeysSplits(std::span<const std::int32_t>(pr, 2), m.win, 256, static_cast<std::uint32_t>(m.mk)));
+            const std::string tag = " (ctx " + std::to_string(m.ctx) + (m.win ? ", draft window" : "") + ", min keys " + std::to_string(m.mk) +
+                                    ", grid.y " + std::to_string(s) + ") [kv q4 minkeys]";
+            int win_lo = 0;
+            if (m.win != 0) {
+                const int w64 = 16384, np = pos[0] + 1, s0 = std::max(256, (np - w64) & ~63), np1 = pos[1] + 1, s1 = std::max(256, (np1 - w64) & ~63);
+                if (s0 != s1) {
+                    c.rep.skip("attndq4", "attn_dq4 min-keys grid" + tag, "the two rows' window starts differ");
+                    continue;
+                }
+                win_lo = s0;
+            }
+            std::vector<double> ro, rs;
+            ref(pos, win_lo, ro, rs);
+            const Out o = run(pos, s, m.win);
+            c.rep.add(cmpTol("attn_dq4 min-keys grid + combine vs CPU" + tag, o.o, ro, rs, 1e-2, 1e-4));
+            if (fo) {
+                const Out oo = run(pos, s, m.win, fo);
+                c.rep.add(cmpExact("attn_dq4o min-keys grid == attn_dq4 min-keys grid (combined)" + tag, oo.o, o.o, Kind::exact));
+            }
+        }
+    }
 }
 
 }  // namespace
 
+// v0252-attnlat (PLAN V1-148, bench-only; spec progress\v0252-attnlim.HANDOFF.md sec. 4 E2): attn_pfx_f16r (gfx1151) issues the
+// K / V loads of a key tile as raw loads in one clause (key index clamped for the address only), zeroes the keys >= n_keys of
+// the block-uniform last tile in registers before the LDS store and reads the page delta one step ahead; LDS layout,
+// __syncthreads, WMMA order and softmax are attn_prefill_wmma's, so it stores the same values and is bitwise == attn_prefill_wmma
+// (a kernel-test invariant of this same-bits pair). Its own f16 paged cache (shuffled pages, N(0, 1) values) of L = 4111 keys
+// so n = 2048 fits at pos L - n; shapes (24, 4) Swift and (16, 2) Ornith; pos L - n and 0; n 1 / 333 / 2048 (L and 333 are
+// not multiples of 32: every block ends in a partial key tile; n 1 and 333 end in a partial query block). A gfx1151 code
+// object without attn_pfx_f16r is the build before this item: FAIL, not skip; other objects must not carry it.
+static void testPfxF16r(Ctx& c) {
+    const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
+    const hip::Function fA = c.fnOpt("attn_prefill_wmma"), fR = c.fnOpt("attn_pfx_f16r");
+    if (!g1151 || !fR) {
+        Result r;
+        r.kind = Kind::invariant;
+        r.n = 1;
+        r.name = g1151 ? "attn_pfx_f16r (v0252-attnlat bench entry) in the gfx1151 code object"
+                       : "attn_pfx_f16r absent from this non-gfx1151 code object";
+        r.pass = g1151 ? false : fR == nullptr;
+        r.mismatches = r.pass ? 0 : 1;
+        if (!r.pass) r.note = g1151 ? "missing from the code object" : "present outside gfx1151";
+        c.rep.add(r);
+        // v0252-attnlat round 2: always printed (passing rows are printed only with -v; the 2026-11-28 00:37 queue job ran
+        // without -v and its parser saw no row at all - a pass that leaves no line is indistinguishable from a skip)
+        std::printf("   PFXINV attn_pfx_f16r == attn_prefill_wmma: 0 of 0 rows run (%s)\n",
+                    g1151 ? "FAIL: attn_pfx_f16r missing from the gfx1151 code object" : "not gfx1151: the bench entry must be absent");
+        return;
+    }
+    std::size_t rows_run = 0, rows_ok = 0;
+    const int L = 4111, hd = 256, qstride = 2 * hd;
+    const float scale = 1.0f / 16.0f;
+    const int max_kv = 4;
+    const int pages = (L + wk::kKvPage - 1) / wk::kKvPage;
+    const std::size_t nel = static_cast<std::size_t>(pages) * wk::kKvPage * max_kv * hd;
+    std::vector<int> pt(static_cast<std::size_t>(pages));
+    std::iota(pt.begin(), pt.end(), 0);
+    std::shuffle(pt.begin(), pt.end(), c.rng);
+    const std::vector<float> kf = c.randn(nel), vf = c.randn(nel);
+    std::vector<std::uint16_t> kh(nel), vh(nel);
+    for (std::size_t i = 0; i < nel; ++i) {
+        kh[i] = f2h(kf[i]);
+        vh[i] = f2h(vf[i]);
+    }
+    Buf dk(kh), dv(vh), dpt(pt);
+    wk::KvArgs a{};
+    a.k = dk.p();
+    a.v = dv.p();
+    a.ptab = dpt.p();
+    for (const auto& [nh, nkv] : {std::pair{24, 4}, std::pair{16, 2}}) {
+        for (const int n : {1, 333, 2048}) {
+            const std::vector<float> qp = c.randn(static_cast<std::size_t>(n) * nh * qstride);
+            Buf dq(qp);
+            const std::size_t cnt = static_cast<std::size_t>(n) * nh * hd;
+            for (const int p0 : {L - n, 0}) {
+                Buf dpos(std::vector<int>{p0});
+                Buf oa(cnt * 4), orr(cnt * 4);
+                oa.fill(0x7f);
+                orr.fill(0x7f);
+                for (const auto& [f, o] : {std::pair<hip::Function, Buf*>{fA, &oa}, std::pair<hip::Function, Buf*>{fR, &orr}})
+                    hip::launch(f, {cdiv(n, 128), static_cast<unsigned>(nh), 1}, {256, 1, 1}, 0, c.s, dq.p(), a, o->p(), nh, nkv, qstride,
+                                dpos.p(), n, scale, 0);
+                c.sync();
+                Result r = cmpExact("attn_pfx_f16r == attn_prefill_wmma (" + std::to_string(nh) + " / " + std::to_string(nkv) + " heads, n " +
+                                        std::to_string(n) + ", pos " + std::to_string(p0) + ", L " + std::to_string(L) + ") [kv f16]",
+                                    orr.down<float>(cnt), oa.down<float>(cnt), Kind::invariant);
+                ++rows_run;
+                rows_ok += r.pass ? 1 : 0;
+                c.rep.add(r);
+            }
+        }
+    }
+    std::printf("   PFXINV attn_pfx_f16r == attn_prefill_wmma: %zu of %zu rows bitwise equal\n", rows_ok, rows_run);
+    std::fflush(stdout);
+}
+
+// v0252-attnsx round 2 (PLAN V1-148): attn_sxn<NP> (gfx1151 product entries, WHIRL_ATTN_SXN) is attn_sx<NP> without the
+// key < kv_end select at the K / V load (the address clamp stays): keys >= kv_end of the tile's last step are masked to -inf
+// (P = +0) and their V rows are copies of row kv_end - 1, so the output is bitwise == attn_sx<NP> (a kernel-test invariant of
+// this same-bits pair). Own f16 paged cache (shuffled pages, N(0, 1)) of 4111 keys; shapes 16 / 2 (Ornith, NP 8), 24 / 4
+// (Swift, NP 2), 16 / 4 (NP 4); per shape: L 4096 (a multiple of the 32-key step) and 4111 (not) with n 1 / 37 / 333 / 2048
+// at pos L - n (kv_end in mid-step for every tile whose last token is not at a step end), a small L (n 37 at pos 0) and n 2048
+// at pos 0, and n 2048 at L 4111 in two head parts (h0 = 0 / half: the head-range partition of ops::chooseAttnPrefill).
+// A gfx1151 object without an attn_sxn entry is the build before this item: FAIL; other objects must not carry them.
+static void testSxnBits(Ctx& c) {
+    const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
+    const hip::Function fx[3] = {c.fnOpt("attn_sx2"), c.fnOpt("attn_sx4"), c.fnOpt("attn_sx8")};
+    const hip::Function fn[3] = {c.fnOpt("attn_sxn2"), c.fnOpt("attn_sxn4"), c.fnOpt("attn_sxn8")};
+    const bool have = fn[0] && fn[1] && fn[2] && fx[0] && fx[1] && fx[2];
+    const bool none = !fn[0] && !fn[1] && !fn[2];
+    if (!g1151 || !have) {
+        Result r;
+        r.kind = Kind::invariant;
+        r.n = 1;
+        r.name = g1151 ? "attn_sxn2 / 4 / 8 and attn_sx2 / 4 / 8 (v0252-attnsx) in the gfx1151 code object"
+                       : "attn_sxn* absent from this non-gfx1151 code object";
+        r.pass = g1151 ? false : none;
+        r.mismatches = r.pass ? 0 : 1;
+        if (!r.pass) r.note = g1151 ? "missing from the code object" : "present outside gfx1151";
+        c.rep.add(r);
+        std::printf("   SXNINV attn_sxn == attn_sx: 0 of 0 rows run (%s)\n",
+                    g1151 ? "FAIL: attn_sxn / attn_sx missing from the gfx1151 code object" : "not gfx1151: the entries must be absent");
+        return;
+    }
+    std::size_t rows_run = 0, rows_ok = 0;
+    const int Lcap = 4111, hd = 256, qstride = 2 * hd;
+    const float scale = 1.0f / 16.0f;
+    const int max_kv = 4;
+    const int pages = (Lcap + wk::kKvPage - 1) / wk::kKvPage;
+    const std::size_t nel = static_cast<std::size_t>(pages) * wk::kKvPage * max_kv * hd;
+    std::vector<int> pt(static_cast<std::size_t>(pages));
+    std::iota(pt.begin(), pt.end(), 0);
+    std::shuffle(pt.begin(), pt.end(), c.rng);
+    const std::vector<float> kf = c.randn(nel), vf = c.randn(nel);
+    std::vector<std::uint16_t> kh(nel), vh(nel);
+    for (std::size_t i = 0; i < nel; ++i) {
+        kh[i] = f2h(kf[i]);
+        vh[i] = f2h(vf[i]);
+    }
+    Buf dk(kh), dv(vh), dpt(pt);
+    wk::KvArgs a{};
+    a.k = dk.p();
+    a.v = dv.p();
+    a.ptab = dpt.p();
+    struct Case {
+        int n, p0, parts;
+    };
+    std::vector<Case> cases;
+    for (const int L : {4096, Lcap})
+        for (const int n : {1, 37, 333, 2048}) cases.push_back({n, L - n, 1});
+    cases.push_back({37, 0, 1});
+    cases.push_back({2048, 0, 1});
+    cases.push_back({2048, Lcap - 2048, 2});
+    for (const auto& [nh, nkv] : {std::pair{16, 2}, std::pair{24, 4}, std::pair{16, 4}}) {
+        const int grp = nh / nkv;
+        const int np = grp % 8 == 0 ? 8 : grp % 4 == 0 ? 4 : 2;  // ops::attnSxFor's NP
+        const int ix = np == 8 ? 2 : np == 4 ? 1 : 0;
+        const unsigned cols = 64u / static_cast<unsigned>(np);
+        for (const Case& cs : cases) {
+            const int hp = nh / cs.parts;
+            if (hp % np != 0) continue;
+            const std::vector<float> qp = c.randn(static_cast<std::size_t>(cs.n) * nh * qstride);
+            Buf dq(qp);
+            const std::size_t cnt = static_cast<std::size_t>(cs.n) * nh * hd;
+            Buf dpos(std::vector<int>{cs.p0});
+            Buf oa(cnt * 4), ob(cnt * 4);
+            oa.fill(0x7f);
+            ob.fill(0x7f);
+            for (const auto& [f, o] : {std::pair<hip::Function, Buf*>{fx[ix], &oa}, std::pair<hip::Function, Buf*>{fn[ix], &ob}})
+                for (int p = 0; p < cs.parts; ++p)
+                    hip::launch(f, hip::Dim3{cdiv(cs.n, cols) * static_cast<unsigned>(hp / np), 1, 1}, {256, 1, 1}, 0, c.s, dq.p(), a, o->p(), nh, nkv,
+                                qstride, dpos.p(), cs.n, scale, p * hp);
+            c.sync();
+            const std::string sn = std::to_string(np);
+            Result r = cmpExact("attn_sxn" + sn + " == attn_sx" + sn + " (" + std::to_string(nh) + " / " + std::to_string(nkv) + " heads, n " +
+                                    std::to_string(cs.n) + ", pos " + std::to_string(cs.p0) + ", L " + std::to_string(cs.p0 + cs.n) + ", parts " +
+                                    std::to_string(cs.parts) + ") [kv f16]",
+                                ob.down<float>(cnt), oa.down<float>(cnt), Kind::invariant);
+            ++rows_run;
+            rows_ok += r.pass ? 1 : 0;
+            c.rep.add(r);
+            // v0252-attnsx round 3 diagnosis (info rows, never a check): the kt-only probes of a -DWHIRL_ATTNSX_PROBES code object
+            // (WHIRL_KT_CODE_OBJECT) against attn_sx8 on the same case - nosel (no select), ksel (K selected, V raw), vsel (V
+            // selected, K raw); absent from the product object, then nothing is printed
+            if (np == 8)
+                for (const char* dn : {"attn_sxp_nosel8", "attn_sxp_ksel8", "attn_sxp_vsel8"}) {
+                    const hip::Function fd = c.fnOpt(dn);
+                    if (!fd) continue;
+                    Buf od(cnt * 4);
+                    od.fill(0x7f);
+                    for (int p = 0; p < cs.parts; ++p)
+                        hip::launch(fd, hip::Dim3{cdiv(cs.n, cols) * static_cast<unsigned>(hp / np), 1, 1}, {256, 1, 1}, 0, c.s, dq.p(), a, od.p(), nh, nkv,
+                                    qstride, dpos.p(), cs.n, scale, p * hp);
+                    c.sync();
+                    const auto va = oa.down<float>(cnt), vd = od.down<float>(cnt);
+                    std::size_t bad = 0, first = cnt;
+                    double ma = 0;
+                    for (std::size_t i = 0; i < cnt; ++i)
+                        if (std::memcmp(&va[i], &vd[i], 4) != 0) {
+                            ++bad;
+                            if (first == cnt) first = i;
+                            ma = std::max(ma, std::fabs(static_cast<double>(vd[i]) - va[i]));
+                        }
+                    std::printf("   SXNDIAG %s vs attn_sx8 (16 / 2 heads, n %d, pos %d, L %d, parts %d): %zu of %zu differ, max|d| %.3g, first %zd (token %zd)\n", dn,
+                                cs.n, cs.p0, cs.p0 + cs.n, cs.parts, bad, cnt, ma, bad ? static_cast<std::ptrdiff_t>(first) : -1,
+                                bad ? static_cast<std::ptrdiff_t>(first / (static_cast<std::size_t>(nh) * hd)) : -1);
+                    c.rep.skip("attn", std::string(dn) + " vs attn_sx8 (diagnosis)", "kt-only probe, info row (not a check)");
+                }
+        }
+    }
+    std::printf("   SXNINV attn_sxn == attn_sx: %zu of %zu rows bitwise equal\n", rows_ok, rows_run);
+    std::fflush(stdout);
+}
+
 void testAttn(Ctx& c) {
     c.rep.family = "attn";
+    {  // v0252-attnsx: first (before testPfxF16r), the family's random stream restored, so every other row sees the same data
+        const std::mt19937_64 saved = c.rng;
+        testSxnBits(c);
+        c.rng = saved;
+        // round 3: WHIRL_KT_ATTN_SXN_ONLY=1 runs only these rows (the attnsx job's invariant / diagnosis cells; the whole family
+        // took over 600 s with them on 2026-11-28 13:37 and kt was stopped by its cell cap after printing SXNINV)
+        if (const char* e = std::getenv("WHIRL_KT_ATTN_SXN_ONLY"); e != nullptr && *e != '\0' && *e != '0') return;
+    }
+    {  // v0252-attnlat: first, so the queue job's invariant step fails fast; the family's random stream is restored, so every
+       // other attn row sees the same data as before this item
+        const std::mt19937_64 saved = c.rng;
+        testPfxF16r(c);
+        c.rng = saved;
+    }
     // v0252-c1port (C1, feat026-attnkg97 / -97k): the f16 attn_kg variants attn_kgv6/4/2 (var 1) and attn_kgk6/4/2
     // (var 3) are in the gfx1201 code object and loaded into the host table (kernels_abi.cpp loadAttn), and absent from
     // the gfx1151 object and table (0.2.5.2 leaves the 8060S untouched). Fails before the port (no kernel). Their bitwise
@@ -857,6 +1130,172 @@ void testAttn(Ctx& c) {
                 c.sync();
                 c.rep.add(cmpExact("attn_prefill_wmma" + fs + " head-split launches == one" + tag,
                                    out.down<float>(ref1.size()), ref1, Kind::invariant));
+            }
+            // v0252-strixc2 (PLAN V1-09): attn_sx<NP> (gfx1151 only, the BALANCE prefill attention, NOT bitwise). Limits of
+            // v0252-b8s-c2 (scratch/v0252_b8s/c2/fa_c2_ref.h, checked there against an f64 flash-attention emulation with >= 5x
+            // margin; the 11-07 GPU microbench measured 2.8e-4 .. 7.4e-4): vs the f64 CPU reference rel_rms <= 2e-3 and
+            // max |err| <= 2e-2, vs attn_prefill_wmma (the precise kernel) rel_rms <= 4e-3, every output finite; invariants
+            // (bitwise): a repeated launch == the first, two head-range launches == one. Shapes (n_head, n_kv): (24, 4) Swift,
+            // NP 2, with the CPU reference at pos L - n and 0 and with Q x 3 (scores spread past T_LAZY: lazy max moves; the redo
+            // path (step max > m + T_HI) runs in the first step of every block anyway, m starts at -1e30);
+            // (16, 2) Ornith, NP 8; (24, 3) NP 8; (8, 2) NP 4 (the pool read with fewer KV heads, as the attn_kg cases above).
+            // n = 200 / 130 queries: the last query tile of every NP is partial. Paged pool (pages cross 256-row boundaries).
+            if (fmt == Fmt::f16) {
+                auto relRms = [](const std::vector<float>& a, const std::vector<float>& b, std::size_t cnt, bool& finite) {
+                    double se = 0, sr = 0;
+                    finite = true;
+                    for (std::size_t i = 0; i < cnt; ++i) {
+                        finite = finite && std::isfinite(a[i]);
+                        const double d = static_cast<double>(a[i]) - b[i];
+                        se += d * d;
+                        sr += static_cast<double>(b[i]) * b[i];
+                    }
+                    return sr > 0 ? std::sqrt(se / sr) : (se > 0 ? INFINITY : 0.0);
+                };
+                auto sxResult = [](const std::string& name, std::size_t cnt, double rel, double rel_lim, double maxabs, double abs_lim,
+                                   bool finite) {
+                    Result r;
+                    r.name = name;
+                    r.kind = Kind::tol;
+                    r.n = cnt;
+                    r.max_err = maxabs;
+                    r.metric = std::max(rel / rel_lim, abs_lim > 0 ? maxabs / abs_lim : 0.0);
+                    r.pass = finite && rel <= rel_lim && (abs_lim <= 0 || maxabs <= abs_lim);
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "rel_rms %.3g (limit %.3g), max|err| %.3g%s", rel, rel_lim, maxabs, finite ? "" : ", NOT FINITE");
+                    r.note = buf;
+                    return r;
+                };
+                struct SxCase {
+                    int nh, nkv, np;
+                };
+                const SxCase sx_cases[] = {{24, 4, 2}, {16, 2, 8}, {24, 3, 8}, {8, 2, 4}};
+                for (const SxCase& sc : sx_cases) {
+                    const std::string kname = "attn_sx" + std::to_string(sc.np);
+                    const std::string shp = " (" + std::to_string(sc.nh) + " / " + std::to_string(sc.nkv) + " heads)";
+                    auto fx = c.fnOpt(kname);
+                    if (!fx) {
+                        c.rep.skip("attn", kname + shp + tag, "kernel not in this code object");
+                        continue;
+                    }
+                    const unsigned cols = 64u / static_cast<unsigned>(sc.np);
+                    const bool cpu = sc.nh == kHeads && sc.nkv == kKv;
+                    const std::size_t cnt = static_cast<std::size_t>(n) * sc.nh * kHd;
+                    for (const int p0 : {L - n, 0}) {
+                        for (const float qs : {1.0f, 3.0f}) {
+                            if (qs != 1.0f && !cpu) continue;
+                            std::vector<float> qx = qp;
+                            for (float& v : qx) v *= qs;
+                            Buf dqx(qx), dpos(std::vector<int>{p0});
+                            const std::string where = shp + " at pos " + std::to_string(p0) + (qs != 1.0f ? ", Q x 3" : "") + tag;
+                            auto launchSx = [&](Buf& o, int h0, int nh_launch) {
+                                hip::launch(fx, {cdiv(n, cols) * static_cast<unsigned>(nh_launch / sc.np), 1, 1}, {256, 1, 1}, 0, c.s, dqx.p(),
+                                            pool.args(), o.p(), sc.nh, sc.nkv, kQStride, dpos.p(), n, kScale, h0);
+                            };
+                            Buf ow(static_cast<std::size_t>(n) * kHeads * kHd * 4), os(ow.bytes()), os2(ow.bytes()), oh(ow.bytes());
+                            ow.zero();
+                            os.zero();
+                            os2.zero();
+                            oh.zero();
+                            hip::launch(c.fn("attn_prefill_wmma"), {cdiv(n, 128), static_cast<unsigned>(sc.nh), 1}, {256, 1, 1}, 0, c.s, dqx.p(),
+                                        pool.args(), ow.p(), sc.nh, sc.nkv, kQStride, dpos.p(), n, kScale, 0);
+                            launchSx(os, 0, sc.nh);
+                            launchSx(os2, 0, sc.nh);
+                            const bool split_ok = (sc.nh / 2) % sc.np == 0;
+                            if (split_ok)
+                                for (const int h0 : {0, sc.nh / 2}) launchSx(oh, h0, sc.nh / 2);
+                            c.sync();
+                            const auto vw = ow.down<float>(cnt), vs = os.down<float>(cnt);
+                            bool fin = true;
+                            const double rp = relRms(vs, vw, cnt, fin);
+                            double mp = 0;
+                            for (std::size_t i = 0; i < cnt; ++i) mp = std::max(mp, std::fabs(static_cast<double>(vs[i]) - vw[i]));
+                            c.rep.add(sxResult(kname + " vs attn_prefill_wmma (balance, not bitwise)" + where, cnt, rp, 4e-3, mp, 0, fin));
+                            c.rep.add(cmpExact(kname + " repeated launch == first" + where, os2.down<float>(cnt), vs, Kind::invariant));
+                            if (split_ok)
+                                c.rep.add(cmpExact(kname + " head-range launches == one" + where, oh.down<float>(cnt), vs, Kind::invariant));
+                            if (cpu) {
+                                std::vector<int> qpp2(static_cast<std::size_t>(n));
+                                for (int t = 0; t < n; ++t) qpp2[static_cast<std::size_t>(t)] = p0 + t;
+                                std::vector<double> ro2, rs2;
+                                attnRef(h, pool, qx, qpp2, rows, ro2, rs2);
+                                const std::vector<float> got = pickRows(vs, rows);
+                                double se = 0, sr = 0, ma = 0;
+                                bool f2 = true;
+                                for (std::size_t i = 0; i < ro2.size(); ++i) {
+                                    f2 = f2 && std::isfinite(got[i]);
+                                    const double d = static_cast<double>(got[i]) - ro2[i];
+                                    se += d * d;
+                                    sr += ro2[i] * ro2[i];
+                                    ma = std::max(ma, std::fabs(d));
+                                }
+                                const double rc = sr > 0 ? std::sqrt(se / sr) : 0.0;
+                                c.rep.add(sxResult(kname + " vs f64 CPU reference (" + std::to_string(rows.size()) + " of " + std::to_string(n) + " queries)" +
+                                                       where,
+                                                   ro2.size(), rc, 2e-3, ma, 2e-2, f2));
+                            }
+                        }
+                    }
+                }
+                // v0252-8sattn3 (PLAN V1-148): attn_prefill_wmma_i4p / _s_i4p (gfx1151, fast opt-in WHIRL_ATTN_I4PF: int4 Q codes in
+                // LDS + K / V register prefetch) move the query codes and the loads, never a value: bitwise == attn_prefill_wmma_i4 /
+                // _s_i4 (one launch, two head-range launches, and the key-range series of 64 / 1024 keys with the softmax state
+                // carried). Shapes (24, 4) Swift and (16, 2) Ornith at pos L - n and 0; n = 200 / 130: a partial last query tile.
+                // A code object that has attn_prefill_wmma_i4 but not the i4p pair is the build before this item: FAIL, not skip.
+                {
+                    auto f4 = c.fnOpt("attn_prefill_wmma_i4"), f4s = c.fnOpt("attn_prefill_wmma_s_i4");
+                    auto fp = c.fnOpt("attn_prefill_wmma_i4p"), fps = c.fnOpt("attn_prefill_wmma_s_i4p");
+                    if (!f4 || !f4s) {
+                        c.rep.skip("attn", "attn_prefill_wmma_i4p / _s_i4p" + tag, "attn_prefill_wmma_i4 / _s_i4 not in this code object");
+                    } else if (!fp || !fps) {
+                        Result r;
+                        r.name = "attn_prefill_wmma_i4p / _s_i4p present next to attn_prefill_wmma_i4" + tag;
+                        r.pass = false;
+                        r.note = "the int4 Q-in-LDS + prefetch forms are missing from this code object";
+                        c.rep.add(r);
+                    } else {
+                        for (const auto& [nh, nkv] : {std::pair{24, 4}, std::pair{16, 2}}) {
+                            const std::size_t cnt = static_cast<std::size_t>(n) * nh * kHd;
+                            for (const int p0 : {L - n, 0}) {
+                                Buf dpos(std::vector<int>{p0});
+                                const std::string where =
+                                    " (" + std::to_string(nh) + " / " + std::to_string(nkv) + " heads) at pos " + std::to_string(p0) + tag;
+                                Buf o4(static_cast<std::size_t>(n) * kHeads * kHd * 4), op(o4.bytes()), oh(o4.bytes());
+                                for (Buf* b : {&o4, &op, &oh}) b->fill(0x7f);
+                                auto launch1 = [&](hip::Function fn, Buf& o, int h0, int nh_launch) {
+                                    hip::launch(fn, {cdiv(n, 128), static_cast<unsigned>(nh_launch), 1}, {256, 1, 1}, 0, c.s, dqp.p(), pool.args(), o.p(), nh,
+                                                nkv, kQStride, dpos.p(), n, kScale, h0);
+                                };
+                                launch1(f4, o4, 0, nh);
+                                launch1(fp, op, 0, nh);
+                                for (const int h0 : {0, nh / 2}) launch1(fp, oh, h0, nh / 2);
+                                c.sync();
+                                const auto v4 = o4.down<float>(cnt);
+                                c.rep.add(cmpExact("attn_prefill_wmma_i4p == attn_prefill_wmma_i4" + where, op.down<float>(cnt), v4, Kind::invariant));
+                                c.rep.add(cmpExact("attn_prefill_wmma_i4p head-range launches == attn_prefill_wmma_i4" + where, oh.down<float>(cnt), v4,
+                                                   Kind::invariant));
+                                const int n_keys = p0 + n;
+                                for (const int seg : {64, 1024}) {
+                                    if (seg >= n_keys) continue;
+                                    Buf os4(o4.bytes()), osp(o4.bytes()), st4(static_cast<std::size_t>(n) * nh * 2 * 4), stp(st4.bytes());
+                                    for (Buf* b : {&os4, &osp}) b->fill(0x7f);
+                                    st4.zero();
+                                    stp.zero();
+                                    for (int r0 = 0; r0 < n_keys; r0 += seg) {
+                                        const int r1 = std::min(n_keys, r0 + seg);
+                                        hip::launch(f4s, {cdiv(n, 128), static_cast<unsigned>(nh), 1}, {256, 1, 1}, 0, c.s, dqp.p(), pool.args(), os4.p(), nh, nkv,
+                                                    kQStride, dpos.p(), n, kScale, 0, r0, r1, st4.p());
+                                        hip::launch(fps, {cdiv(n, 128), static_cast<unsigned>(nh), 1}, {256, 1, 1}, 0, c.s, dqp.p(), pool.args(), osp.p(), nh, nkv,
+                                                    kQStride, dpos.p(), n, kScale, 0, r0, r1, stp.p());
+                                    }
+                                    c.sync();
+                                    c.rep.add(cmpExact("attn_prefill_wmma_s_i4p key ranges of " + std::to_string(seg) + " == attn_prefill_wmma_s_i4" + where,
+                                                       osp.down<float>(cnt), os4.down<float>(cnt), Kind::invariant));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
