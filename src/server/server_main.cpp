@@ -1115,6 +1115,12 @@ void ServerRun::makeEngine() {
             logW("WHIRL_E1_GROW={} is not a number >= 0; using {}", *g, eo.e1_grow);
         }
     }
+    // v0252-ndla (PLAN V1-154): WHIRL_NDLA=1 = the no-draft lookahead (EngineOptions::ndla; acts only with drafting off:
+    // SpecCycle::specAccSetup says what it does); default off
+    if (const std::optional<std::string> nl = settings::ndla()) {
+        if (const std::optional<bool> v = parseNdla(*nl)) eo.ndla = *v;
+        else logW("WHIRL_NDLA={} is not 0 or 1; using 0", *nl);
+    }
     // v0252-b5 round 3 (C2): the explicit accept mode wins over the default lookahead (which would raise it to gpu-zc)
     if (e1c.yielded)
         logI("the default E1 lookahead is off: WHIRL_SPEC_ACC={} ({}) is set and stays as set (WHIRL_E1=2 turns the lookahead on)", eo.spec_acc,

@@ -8643,6 +8643,7 @@ void testTierBridgeRestore() {
 #include "e1_snap_tests.inc"   // v0252-e1s8 (the lookahead in DeltaNet snapshot mode, gfx1151); after e1_ahead_tests.inc
 #include "e1_fast_tests.inc"   // v0252-e1fast (the lookahead in fast mode: relaxacc decided on the device); after e1_snap_tests.inc
 #include "e1_swift_tests.inc"  // v0252-swe1 (the lookahead for dense models: clamp instead of drain); after e1_fast_tests.inc
+#include "ndla_tests.inc"      // v0252-ndla (the no-draft lookahead, WHIRL_NDLA=1); after e1_swift_tests.inc
 
 // arch024 S10 (M8): thread ownership. FakeLoop is a thread that owns an EngineThread the way runLoop does (enter at the
 // start, leave at the end) and runs the calls given to it.
@@ -9978,6 +9979,10 @@ int main(int argc, char** argv) {
         {"e1_swift_ahead", testE1SwiftAhead},
         {"e1_swift_log", testE1SwiftLog},
         {"e1_swift_grow_env", testE1SwiftGrowEnv},  // v0252-swe1 round 2 (WHIRL_E1_GROW)
+        {"ndla_equal", testNdlaEqual},  // v0252-ndla (PLAN V1-154: the no-draft lookahead)
+        {"ndla_end", testNdlaEnd},
+        {"ndla_excluded", testNdlaExcluded},
+        {"ndla_env", testNdlaEnv},
         {"fr_tool_truncated", testFrToolTruncated},
         {"fr_nonstream_disconnect", testFrNonStreamDisconnect},
         {"fr_pool_prefill", testFrPoolPrefill},

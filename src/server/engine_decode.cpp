@@ -119,7 +119,8 @@ struct SpecCycle::Cycle {
 
 // relaxacc (fast) applies to MTP drafts only: one rule for every site below (FR-DFL P2-3)
 bool SpecCycle::relaxes(const Cycle& cy, std::size_t k) const {
-    return whirl::dflash::relaxAppliesTo(static_cast<whirl::dflash::DraftKind>(cy.dsrc[k]), opt_.relax.on);
+    // (v0252-ndla: with the no-draft lookahead no cycle has a draft to relax - relaxacc is inert, its device rule never runs)
+    return !ndlaSite(opt_) && whirl::dflash::relaxAppliesTo(static_cast<whirl::dflash::DraftKind>(cy.dsrc[k]), opt_.relax.on);
 }
 
 // the verify writes KV rows pos .. pos + drafts: stay inside the pages mapped
@@ -322,7 +323,8 @@ void SpecCycle::layoutBatch(Cycle& cy) {
     // device accept mode. Any other cycle: host inputs as before (a slot's device inputs are then not used, and its accept
     // takes them back to the host: acceptSlot)
     // (v0252-e1s8: the model's E1 path - replay mode, or snapshot mode with the select-mode kernels: ServerModel::e1InputsOk)
-    const bool e1_site = opt_.e1 != 0 && opt_.use_mtp && cy.A == 1 && cy.n_mtp == 1 && !opt_.use_dflash && m_.e1InputsOk() &&
+    // (v0252-ndla: or the no-draft lookahead - drafting off, every cycle one row: ndlaSite)
+    const bool e1_site = opt_.e1 != 0 && (opt_.use_mtp || ndlaSite(opt_)) && cy.A == 1 && cy.n_mtp == 1 && !opt_.use_dflash && m_.e1InputsOk() &&
                          !(cy.p && cy.p->events) && cy.act[0]->greedy && (!relaxes(cy, 0) || (sb_.relaxDevOk() && spec_relax_pos_ok(cy.act[0]->pos, cy.act[0]->cache_tokens.size()))) &&
                          (cy.act[0]->job == nullptr || cy.act[0]->job->vis == nullptr);
     // (v0252-e1fast: a relaxacc slot too when the device decides its relaxed accept: SampleBuffers::relaxDevOk = E1 on with
@@ -844,6 +846,7 @@ void SpecCycle::acceptSlot(Cycle& cy, std::size_t k, const sampling::Acceptor& a
     sl.last_row = row0 + acc;
     sl.e1_rows = e1_next ? nd_k + 1 : 0;  // v0252-e1p1b
     sl.e1_hid = cy.ring ? sb_.aheadHid(cy.ring_e) : 0;  // v0252-e1p1c: the kept hidden rows of a ring cycle (finishJob)
+    sl.e1_logits = cy.ring ? sb_.aheadLogits(cy.ring_e) : 0;  // v0252-ndla: its kept logits row (0: none kept, draft cycles)
     sl.logits_ok = true;
     // (v0252-e1p1c: not for a ring cycle - the device table may already be the next cycle's, and the read would block)
     if (cy.acc_check && cy.acc_all_dev && !cy.ring) {
@@ -925,9 +928,12 @@ void SpecCycle::finishCycle(Cycle& cy) {
 std::shared_ptr<SpecCycle::Cycle> SpecCycle::aheadBuild(Slot& sl, const Cycle* fly) {
     namespace sr = spec::rules;
     // ---- the drain rules: any "no" = this cycle is not submitted through the ring
-    if (!sb_.aheadOk() || !opt_.use_mtp || opt_.use_dflash || !m_.e1InputsOk()) return nullptr;
+    // (v0252-ndla: the no-draft lookahead - drafting off, every cycle one row with nd = 0: no MTP step, no n-gram proposal, no
+    // relaxacc, no hidden-row keep; the logits row is kept instead, for the gen-end checkpoint)
+    const bool nodraft = ndlaSite(opt_);
+    if (!sb_.aheadOk() || !(opt_.use_mtp || nodraft) || opt_.use_dflash || !m_.e1InputsOk()) return nullptr;
     // v0252-e1fast: relaxacc only where the device decides it (spec_accept_relax_rows and the slot's history ring)
-    if (opt_.relax.on && !(sb_.relaxDevOk() && spec_relax_pos_ok(sl.pos, sl.cache_tokens.size()))) return nullptr;
+    if (opt_.relax.on && !nodraft && !(sb_.relaxDevOk() && spec_relax_pos_ok(sl.pos, sl.cache_tokens.size()))) return nullptr;
     // v0252-e1len (PLAN V1-93): the length-aware DEFAULT, as a drain rule - at or above the boundary no cycle is
     // submitted through the ring (layoutBatch decides the same for cy.e1 below; this rule is what keeps the host
     // bookkeeping of a cycle that would be thrown away from running once per cycle at long context)
@@ -945,7 +951,7 @@ std::shared_ptr<SpecCycle::Cycle> SpecCycle::aheadBuild(Slot& sl, const Cycle* f
     if (!sr::decodeRoom(pos_b, nd_room, ctx_) || !sc_.ensurePages(sl, static_cast<std::uint64_t>(pos_b) + nd_room + 2)) return nullptr;
     // max_tokens: the budget drain rule, with the most drafts this cycle can get; the first cycle of a pipeline counts a
     // cycle of that size behind it (a pipeline of one cycle gains nothing)
-    const std::uint32_t nd_cap = draftCap(1);
+    const std::uint32_t nd_cap = nodraft ? 0u : draftCap(1);
     const std::uint32_t fly_out = fly != nullptr ? fly_nd + 1 : 0;
     if (!sr::aheadBudgetOk(sl.max_tokens, sl.n_gen, fly != nullptr ? fly_out : nd_cap + 1, nd_cap)) return nullptr;
     auto cyp = std::make_shared<Cycle>();
@@ -955,7 +961,7 @@ std::shared_ptr<SpecCycle::Cycle> SpecCycle::aheadBuild(Slot& sl, const Cycle* f
     cy.act.push_back(&sl);
     cy.A = 1;
     draftLimits(cy);
-    if (fly != nullptr && opt_.ngram) {
+    if (fly != nullptr && opt_.ngram && !nodraft) {
         // the n-gram drafter's look at the host's history (the call the synchronous cycle would make with it; the first
         // cycle of a pipeline makes none): a proposal it would take ends the lookahead - the slot's next cycle runs
         // synchronously and drafts from the history then
@@ -988,7 +994,7 @@ std::shared_ptr<SpecCycle::Cycle> SpecCycle::aheadBuild(Slot& sl, const Cycle* f
     // v0252-swe1 (PLAN V1-93 / V1-136): snapshot mode with an automatic draft count (Swift) - clamp instead of drain. The select
     // verify takes at most the in-flight cycle's draft count (kernels/gdn_select.h); when the policy wants more, this cycle gets
     // that count, and the growth drains only once the clamps have cost one drain (spec::rules::aheadDrafts, EngineOptions::e1_grow)
-    if (fly != nullptr && !m_.gdnReplay() && opt_.mtp_auto && cy.n_mtp == 1) {
+    if (fly != nullptr && !m_.gdnReplay() && opt_.mtp_auto && cy.n_mtp == 1 && !nodraft) {
         const std::uint32_t want = cy.nd_m[0];
         const float loss = want > fly_nd ? sr::aheadClampLoss(sl.dacc, spec_.timing[1], fly_nd, want) : 0.0f;
         const sr::AheadDrafts ad = sr::aheadDrafts(want, fly_nd, sl.e1_debt, loss, opt_.e1_grow);
@@ -1051,7 +1057,11 @@ std::shared_ptr<SpecCycle::Cycle> SpecCycle::aheadBuild(Slot& sl, const Cycle* f
         rx.next[0] = static_cast<int>(sl.next);
         m_.setSpecRelax(rx, sb_.relaxDev(), sb_.relaxHistAll(), cy.acc_check ? sb_.relaxRankCopy(cy.ring_e) : nullptr);
     }
-    sb_.aheadSubmit(cy.ring_e, aa, sl.id, cy.row_of[0], cy.nd_of[0] + 1);
+    // v0252-ndla: no MTP block to feed - no hidden rows kept (0 rows); the verify's logits row is kept in the ring entry instead
+    // (the next cycle's verify overwrites the model's row before the host reads this one): the gen-end checkpoint of a request
+    // that ends here gets the row it gets without the lookahead (SlotEnd::finishJob, Slot::e1_logits)
+    if (nodraft) sb_.aheadKeepLogits(cy.ring_e, cy.row_of[0]);
+    sb_.aheadSubmit(cy.ring_e, aa, sl.id, cy.row_of[0], nodraft ? 0u : cy.nd_of[0] + 1);
     // the next verify / commitSeq of the sequence replays by the NPEND word this cycle's accept writes
     m_.setPending(sl.id, qwen35::npend_dev);
     return cyp;
@@ -1124,10 +1134,24 @@ bool SpecCycle::aheadCycle(std::span<Slot* const> act_in) {
 // v0252-e1p1c-fix: the startup of the decode accept, verbatim from Engine::allocState (engine cut: a startup function of
 // server.engine has at most 30 lines; it had 61 with P1a + P1b + P1c).
 void SpecCycle::specAccSetup() {
+    // v0252-ndla (PLAN V1-154, WHIRL_NDLA=1): with drafting off the no-draft lookahead is the E1 lookahead on the one-row cycle
+    // (e1 = 2, at every length: the user's order); with drafting on it has nothing to act on
+    const bool nodraft = ndlaSite(opt_);
+    if (nodraft) {
+        opt_.e1 = 2;
+        opt_.e1_ctx_max = 0;
+    } else if (opt_.ndla) {
+        logI("WHIRL_NDLA=1 has nothing to act on: drafting is on (MTP / DFlash2); the decode cycles run as set (WHIRL_E1 is the "
+             "lookahead of the draft cycle)");
+    }
     // v0252-e1p1b (E1, WHIRL_E1): the next cycle's inputs on the device need the model's E1 path (ServerModel::e1InputsOk:
     // the device-input kernels, the accept kernel, DeltaNet replay mode) and the device accept (host / pinned -> gpu)
     if (opt_.e1 != 0) {
-        if (!m_.e1InputsOk()) {
+        if (nodraft && !m_.e1InputsOk()) {
+            logW("WHIRL_NDLA=1: the model has no E1 path ({}); the no-draft lookahead is off",
+                 m_.gdnReplay() ? "no set_rows_dp / rmsnorm_q8_rows_dv / spec_accept_rows kernel" : "DeltaNet snapshot mode without the select kernels");
+            opt_.e1 = 0;
+        } else if (!m_.e1InputsOk()) {
             logW("WHIRL_E1={}: the model has no E1 path ({}); E1 off", opt_.e1,
                  m_.gdnReplay() ? "no set_rows_dp / rmsnorm_q8_rows_dv / spec_accept_rows kernel" : "DeltaNet snapshot mode");
             opt_.e1 = 0;
@@ -1154,9 +1178,16 @@ void SpecCycle::specAccSetup() {
         } else if (opt_.e1 >= 2 && sb_.allocAhead(opt_.parallel, max_small_batch)) {
             // v0252-e1p1c (PLAN V1-93 P1c)
             opt_.e1 = 2;
+            // v0252-ndla: the proof line of the no-draft path (what a screen greps); the ring entries also keep a logits row
+            if (nodraft && sb_.allocAheadLogits())
+                logI("decode: WHIRL_NDLA=1 (drafting off: token n + 1's forward is submitted from the GPU argmax of token n before the "
+                     "host reads token n; greedy requests alone on the server, {}; same tokens as off)",
+                     m_.gdnReplay() ? "DeltaNet replay mode" : "DeltaNet snapshot mode, select verifies");
+            else if (nodraft)
+                opt_.e1 = 0;  // (no logits keep: never expected - the gen-end checkpoint would differ; off, the ordinary way)
             // v0252-e1len: a length-aware DEFAULT says so and names its boundary; an explicitly set WHIRL_E1 has no
             // boundary (e1_ctx_max == 0) and keeps the line it always had
-            if (opt_.e1_ctx_max != 0)
+            else if (opt_.e1_ctx_max != 0)
                 logI("decode: WHIRL_E1=2 by default below {} tokens of context (one cycle ahead: the next draft cycle of a greedy request is "
                      "submitted before the host reads the last one; ring of 2 pinned control areas, {}); at or above {} tokens a cycle runs "
                      "the ordinary way, because the lookahead's measured gain turns into a loss as the context grows",
@@ -1165,6 +1196,8 @@ void SpecCycle::specAccSetup() {
                 logI("decode: WHIRL_E1=2 (one cycle ahead: the next draft cycle of a greedy request is submitted before the host reads the "
                      "last one; ring of 2 pinned control areas, {})",
                      specAccName(opt_.spec_acc));
+        } else if (nodraft) {
+            opt_.e1 = 0;  // v0252-ndla: no ring - the no-draft cycles run the ordinary way
         } else {
             opt_.e1 = 1;
             if (opt_.e1_ctx_max != 0)
@@ -1175,7 +1208,7 @@ void SpecCycle::specAccSetup() {
                 logI("decode: WHIRL_E1=1 (the next cycle's inputs from the device accept result; one cycle at a time)");
         }
         // v0252-e1fast (PLAN V1-93 P3): fast mode - relaxacc decided on the device, so its cycles take the E1 path too
-        if (opt_.e1 != 0 && opt_.relax.on) {
+        if (opt_.e1 != 0 && opt_.relax.on && !nodraft) {  // (v0252-ndla: no drafts, nothing to relax)
             if (sb_.allocRelaxDev(opt_.parallel, WHIRL_SR_HIST, spec_relax_dstar(static_cast<double>(opt_.relax.alpha))))
                 logI("decode: E1 with relaxacc decided on the GPU (spec_accept_relax_rows: the relaxed rule top-{} / p >= {:.2f} p_max and its "
                      "repetition guard over a token ring per request; a greedy request's fast cycles run the E1 path, sampled ones the "

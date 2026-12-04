@@ -37,7 +37,11 @@ void SlotEnd::finishJob(Slot& sl) {
     if (sl.pos > N && sl.pos == sl.cache_tokens.size() && sl.logits_ok) {
         const std::optional<DevPtr> last_hid =
             opt_.use_mtp ? std::optional<DevPtr>(hid0 + static_cast<std::uint64_t>(sl.last_acc) * E * 4) : std::nullopt;
-        sc_.saveCkpt(sl, sl.pos, "gen-end", last_hid, sl.e1_hid != 0 ? std::optional<DevPtr>() : std::optional<DevPtr>(sb_.logitsRow(sl.last_row)));
+        // (v0252-ndla: a no-draft ring cycle kept its logits row - Slot::e1_logits - and the checkpoint gets it as without the lookahead)
+        const std::optional<DevPtr> last_logits = sl.e1_hid == 0 ? std::optional<DevPtr>(sb_.logitsRow(sl.last_row))
+                                                  : sl.e1_logits != 0 ? std::optional<DevPtr>(static_cast<DevPtr>(sl.e1_logits))
+                                                                      : std::optional<DevPtr>();
+        sc_.saveCkpt(sl, sl.pos, "gen-end", last_hid, last_logits);
         // MTP KV rows for the accepted drafts of the last cycle (normally
         // written at the start of the next cycle)
         if (opt_.use_mtp && sl.n_pend > 1) m_.mtpEnqueue(hid0, std::span<const std::uint32_t>(sl.pend.data(), sl.n_pend - 1), sl.pend_pos);
