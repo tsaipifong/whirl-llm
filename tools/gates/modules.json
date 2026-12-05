@@ -215,6 +215,11 @@
                              "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
                              "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
                              "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
+   "forward.gdn_gate": {"metrics": ["stage.layer.gdn", "stage.verify", "stage.prefill_chunk"],
+                  "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
+                            "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
+                            "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
+                            "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
    "forward.hc": {"metrics": ["stage.decode_step", "stage.verify", "stage.prefill_chunk"],
                   "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
                             "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
@@ -631,6 +636,13 @@
    "callers": "rdeps",
    "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
    "manual": ["V1-165: first 8060S correctness run of the qwen4exp forward (main session)", "V1-166: the block-sparse kernels read the indexer cache this module writes"]
+  },
+  "forward.gdn_gate": {
+   "id": "V1-171", "desc": "qwen4exp DeltaNet output gate (v0252-qwen4-gdn, ADR-0028 amendment 1): sigmoid(z) instead of qwen35's silu(z) after the gated RMSNorm (llama.cpp b12969 qwen4exp.cpp:714-724). The selection from the config, the CPU reference and the kernel-table switch (include/whirl/gdn_gate.h, tests in whirl-model-tests testQwen4GdnGate); Model::load swaps in the gfx1151 sigmoid twins (kernels/gfx1151/gdn_sig.hip) only for qwen4exp; qwen35 / qwen35moe tables untouched. Not run on a GPU yet (V1-165)",
+   "paths": ["include/whirl/gdn_gate.h"], "lands_on": "v0252-qwen4-gdn (V1-171)",
+   "callers": "rdeps",
+   "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
+   "manual": ["V1-165: first 8060S correctness run of the qwen4exp forward (main session); the *_sg twins compile-checked only"]
   },
   "forward.mtp_verify": {
    "id": "F4b", "desc": "Model forward MTP drafting and speculative verify: token upload (setTokens / setTokensDev / ctlSlot), the MTP block (mtpForward / mtpEnqueue / mtpBatchStepEx), DFlash2 layer-input capture, batched and single verify (verifyBatchEnqueue / verifyEnqueueEx / verify), the replay commit commitSeq, snapshot restore, draft-head logits and argmax / cycle readback",
@@ -1258,11 +1270,11 @@
   "kernels.norm": {
      "id": "N5/N14",
      "desc": "kernel family norm: get_rows, norms, rope, elementwise, prefill activation fusions, WMMA probes, requant (device code of both kernel sets; compile boundary: kernels/families.json, tools/gates/kernel_iso_check.py)",
-     "paths": ["kernels/misc_rows_norm.hip", "kernels/misc_probe_requant.hip", "kernels/prefill_fused.hip", "kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/shared/misc_probe_requant_requant_q6k_q4k.h", "kernels/shared/misc_rows_norm_get_rows.h", "kernels/shared/misc_rows_norm_l2norm.h", "kernels/shared/prefill_fused_gated_norm_x16.h", "kernels/shared/prefill_fused_silu_mul_x16.h", "kernels/shared/prefill_fused_sm_per4.h", "kernels/shared/rmsnorm_q8_row.h"],
+     "paths": ["kernels/misc_rows_norm.hip", "kernels/misc_probe_requant.hip", "kernels/prefill_fused.hip", "kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/gfx1151/prefill_fused_sig.hip", "kernels/shared/misc_probe_requant_requant_q6k_q4k.h", "kernels/shared/misc_rows_norm_get_rows.h", "kernels/shared/misc_rows_norm_l2norm.h", "kernels/shared/prefill_fused_gated_norm_x16.h", "kernels/shared/prefill_fused_silu_mul_x16.h", "kernels/shared/prefill_fused_sm_per4.h", "kernels/shared/rmsnorm_q8_row.h"],
      "lands_on": "arch025-kern (lane 3)",
      "steps": ["cpu_kernel_iso", "cpu_kernel_abi", "kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_moe_precise"],
      "gpus": {"kt_full": 2, "golden_swift": 2, "golden_moe": 2, "st_swift_precise": 2, "st_moe_precise": 2},
-     "arch": {"gfx1151": {"paths": ["kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip"], "tests": ["tests/kernels/test_misc.cpp"], "steps": ["kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_moe_precise"]}},
+     "arch": {"gfx1151": {"paths": ["kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/gfx1151/prefill_fused_sig.hip"], "tests": ["tests/kernels/test_misc.cpp"], "steps": ["kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_moe_precise"]}},
      "manual": ["V-co: code objects per architecture identical to the base build (tools/impact/work_equal.py code_objects; CPU)", "kernel tests (tests/kernels) unchanged by a refactor of the family"]
   },
   "kernels.attn": {

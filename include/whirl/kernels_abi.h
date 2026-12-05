@@ -890,6 +890,10 @@ struct DeltaNetKernels {
     // and the replay commit (Context::replayCommitFns)
     PerType<F> gdn_abconv_rep{};
     F gdn_conv_l2_rep{}, gdn_step_norm_rep{};
+    // v0252-qwen4-gdn: the sigmoid-output-gate twins of gdn_gated_norm / gated_norm_x16 / gated_norm_x16h / gdn_step_norm /
+    // gdn_step_norm_sel / gdn_step_norm_rep (gfx1151 object only, kernels/gfx1151/gdn_sig.hip); never launched by name: the
+    // loader swaps them in for a qwen4exp model (whirl/gdn_gate.h applyTo)
+    F gdn_gated_norm_sg{}, gated_norm_x16_sg{}, gated_norm_x16h_sg{}, gdn_step_norm_sg{}, gdn_step_norm_sel_sg{}, gdn_step_norm_rep_sg{};
 };
 
 // norms, activations (also the fused activation outputs of the FFN), embedding rows, sampling / drafting,

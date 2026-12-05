@@ -68,7 +68,8 @@
     "kernels/prefill_fused.hip",
     "kernels/gfx1151/misc_rows_norm.hip",
     "kernels/gfx1151/misc_probe_requant.hip",
-    "kernels/gfx1151/prefill_fused.hip"
+    "kernels/gfx1151/prefill_fused.hip",
+    "kernels/gfx1151/prefill_fused_sig.hip"
    ],
    "deps": [
     "kernels.common"

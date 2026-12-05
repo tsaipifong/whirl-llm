@@ -14,6 +14,7 @@
 #include "whirl/gguf.h"
 #include "whirl/hc.h"  // v0252-qwen4-hc: the hyper-connection CPU reference (qwen4_hc_tests.inc)
 #include "whirl/ple.h"  // v0252-qwen4-ple: the PLE CPU reference (qwen4_ple_tests.inc)
+#include "whirl/gdn_gate.h"  // v0252-qwen4-gdn: the DeltaNet output gate (qwen4_gdn_gate_tests.inc)
 #include "model/ngram/ngram.h"  // v0252-qwen4-ple: rowsAt / rowsOf / Table (qwen4_ple_tests.inc)
 #include "model/ngram/ple_source.h"  // v0252-qwen4-ple: TableSource (qwen4_ple_tests.inc)
 #include "whirl/bf16.h"  // v0252-qwen4-qsa: BF16 -> F32 (qwen4_qsa_tests.inc)
@@ -492,6 +493,7 @@ void testLoadValidation() {
 #include "qwen4_config_tests.inc"  // v0252-qwen4-w1: testQwen4Config (Qwen4Tiny uses TinyModel / loadCheck above)
 #include "qwen4_hc_tests.inc"  // v0252-qwen4-hc: testQwen4Hc (the hyper-connection CPU reference, whirl/hc.h)
 #include "qwen4_ple_tests.inc"  // v0252-qwen4-ple: testQwen4Ple (the PLE CPU reference, whirl/ple.h)
+#include "qwen4_gdn_gate_tests.inc"  // v0252-qwen4-gdn: testQwen4GdnGate (the DeltaNet output gate, whirl/gdn_gate.h)
 
 // Optional: WHIRL_TEST_GGUF="a.gguf;b.gguf" runs the load-time validation on
 // real model files (header + tensor directory only; no GPU, no weight reads).
@@ -5263,6 +5265,7 @@ int main(int argc, char** argv) {
     testQwen4Ple();  // v0252-qwen4-ple
     testQwen4Qsa();  // v0252-qwen4-qsa
     testQwen4Load();  // v0252-qwen4-load
+    testQwen4GdnGate();  // v0252-qwen4-gdn
     testRealFiles();
     testTables();
     testDraftModel();

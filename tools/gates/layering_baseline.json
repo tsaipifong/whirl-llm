@@ -292,6 +292,10 @@
    "forward.dispatch"
   ],
   [
+   "forward.gdn_gate",
+   "model.types"
+  ],
+  [
    "forward.hc",
    "forward.dispatch"
   ],
@@ -642,6 +646,10 @@
   [
    "model.core",
    "forward.qsa"
+  ],
+  [
+   "model.core",
+   "forward.gdn_gate"
   ],
   [
    "model.core",
