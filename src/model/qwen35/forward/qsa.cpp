@@ -22,6 +22,8 @@
 
 #include "whirl/qsa.h"
 
+#include "q4prof.h"  // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
+
 namespace whirl::qwen35 {
 
 void Context::qsaEnsure() {
@@ -106,6 +108,7 @@ void Context::qsaAttn(std::size_t i, u32 n) {
         hip::upload(c.dev + off * 4, c.host.data() + off, cnt * 4);
     }
     mark(OpClass::attn);
+    q4prof::lap(stream, q4prof::qsa_idx);
     attnBlock(layers[i].attn, kvLayer(i), n);
 }
 

@@ -74,6 +74,7 @@ hdr       src/hip/launch_log.h
 hdr       src/hip/log_name.h
 hdr       src/model/qwen35/context.h
 hdr       src/model/qwen35/forward_internal.h
+hdr       src/model/qwen35/forward/q4prof.h
 hdr       src/model/qwen35/kv.h
 hdr       src/model/qwen35/load_types.h
 hdr       src/model/qwen35/model_error.h

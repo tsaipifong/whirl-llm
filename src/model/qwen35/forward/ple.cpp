@@ -18,6 +18,8 @@
 
 #include "whirl/ple.h"
 
+#include "q4prof.h"  // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
+
 namespace whirl::qwen35 {
 
 struct Context::PleState {
@@ -37,7 +39,9 @@ template <class T>
 void toHost(hip::Stream s, std::vector<T>& v, DevPtr src, u64 count) {
     if (v.size() < count) v.resize(static_cast<std::size_t>(count));
     hip::streamSync(s);
+    const auto t = q4prof::on() ? q4prof::Clock::now() : q4prof::Clock::time_point{};
     hip::download(v.data(), src, static_cast<std::size_t>(count * sizeof(T)));
+    q4prof::xfer(t);
 }
 
 }  // namespace
@@ -97,11 +101,14 @@ void Context::pleBlock(u32 n) {
     whirl::ple::tableRows(S.d, S.meta, S.hist, H,
                    [this](std::int64_t t, std::span<const std::int64_t> prev, std::span<std::uint32_t> out) { ple_src->rowsAt(t, prev, out); },
                    S.rows.data());
+    q4prof::lap(stream, q4prof::ple_rows);
     S.h_emb.resize(static_cast<std::size_t>(n) * E);
     ple_src->fetch(S.rows, S.h_emb);
+    q4prof::lap(stream, q4prof::ple_fetch);
     hcToDev(S.emb, S.h_emb, static_cast<u64>(n) * E);
     matmul(ple_w.key, S.emb, S.key, n, false);
     matmul(ple_w.value, S.emb, S.val, n, false);
+    q4prof::lap(stream, q4prof::ple_gemv);
     toHost(stream, S.h_key, S.key, static_cast<u64>(n) * W);
     toHost(stream, S.h_val, S.val, static_cast<u64>(n) * E);
     toHost(stream, S.h_res, hcb.res, static_cast<u64>(n) * W);
@@ -109,6 +116,7 @@ void Context::pleBlock(u32 n) {
     whirl::ple::applyRows(S.d, lw, S.meta, S.hist, S.h_key.data(), S.h_val.data(), S.h_res.data());
     hcToDev(hcb.res, S.h_res, static_cast<u64>(n) * W);
     mark(OpClass::misc);
+    q4prof::lap(stream, q4prof::ple_host);
 }
 
 }  // namespace whirl::qwen35

@@ -225,6 +225,11 @@
                             "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
                             "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
                             "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
+   "forward.q4prof": {"metrics": ["stage.decode_step", "stage.verify", "stage.prefill_chunk"],
+                      "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
+                                "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
+                                "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
+                                "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
    "forward.qsa": {"metrics": ["stage.decode_step", "stage.verify", "stage.prefill_chunk"],
                    "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
                              "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
@@ -622,6 +627,13 @@
    "callers": "rdeps",
    "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
    "manual": ["V1-165: first 8060S correctness run of the qwen4exp forward (main session, after V1-159 / V1-161 / V1-162)"]
+  },
+  "forward.q4prof": {
+   "id": "V1-170", "desc": "qwen4exp stage timer (v0252-qwen4-prof): WHIRL_Q4PROF=1 (default off) times the stages of Context::runHc and its PLE / QSA calls with a stream sync per stage and prints one table at exit; header only, included by forward/hc.cpp, ple.cpp, qsa.cpp; with the switch off every call returns at the first test (measurement only, no output change)",
+   "paths": ["src/model/qwen35/forward/q4prof.h"], "lands_on": "v0252-qwen4-prof (V1-170)",
+   "callers": "rdeps",
+   "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
+   "manual": ["V1-170: 8060S runs with WHIRL_Q4PROF=1 and unset (progress/v0252-qwen4-prof.HANDOFF.md)"]
   },
   "forward.ple": {
    "id": "V1-161", "desc": "qwen4exp PLE n-gram block (v0252-qwen4-ple, ADR-0028 amendment 1): the CPU reference of the gate / gated value / grouped norm / dilated causal conv / injection and the per-sequence History keyed by position (include/whirl/ple.h, tests in whirl-model-tests testQwen4Ple, optional llama.cpp b12969 dump comparison) and the forward plumbing Context::pleBlock (forward/ple.cpp) that runHc calls before layer cfg.q4.ple_layer only when cfg.q4.ple (qwen4exp); qwen35 / qwen35moe never enter it. Table rows through ple::RowSource (ngram::TableSource). Not run on a GPU yet (V1-165); its elementwise steps are host round trips until the PLE kernels (V1-166)",

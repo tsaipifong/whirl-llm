@@ -301,6 +301,10 @@
   ],
   [
    "forward.hc",
+   "forward.q4prof"
+  ],
+  [
+   "forward.hc",
    "forward.qsa"
   ],
   [
@@ -325,6 +329,10 @@
   ],
   [
    "forward.ple",
+   "forward.q4prof"
+  ],
+  [
+   "forward.ple",
    "model.types"
   ],
   [
@@ -332,8 +340,16 @@
    "forward.dispatch"
   ],
   [
+   "forward.q4prof",
+   "platform.env"
+  ],
+  [
    "forward.qsa",
    "forward.dispatch"
+  ],
+  [
+   "forward.qsa",
+   "forward.q4prof"
   ],
   [
    "forward.qsa",
@@ -637,6 +653,10 @@
   ],
   [
    "model.core",
+   "forward.gdn_gate"
+  ],
+  [
+   "model.core",
    "forward.hc"
   ],
   [
@@ -646,10 +666,6 @@
   [
    "model.core",
    "forward.qsa"
-  ],
-  [
-   "model.core",
-   "forward.gdn_gate"
   ],
   [
    "model.core",
