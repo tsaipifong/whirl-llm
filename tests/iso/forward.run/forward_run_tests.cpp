@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -22,6 +23,22 @@ GemvR defaultGemvR() { return {}; }
 GemvW defaultGemvW() { return {}; }
 GemvR defaultGemvWHead() { return {}; }
 }  // namespace whirl::qwen35
+
+// v0252-qwen4-hcgpu: the launch / allocation / copy recorders of the HIP link double (tests/iso/fake_hip.cpp)
+namespace whirl::hip::isofake {
+struct Launch {
+    Function f;
+    Dim3 grid, block;
+};
+struct Copies {
+    long long uploads = 0, downloads = 0, syncs = 0, d2d = 0;
+};
+void recordAllocs(bool on);
+void recordLaunches(bool on);
+std::vector<Launch> recordedLaunches();
+void recordCopies(bool on);
+Copies recordedCopies();
+}  // namespace whirl::hip::isofake
 
 namespace {
 
@@ -92,8 +109,100 @@ void testLendScratch() {
     ISO_CHECK(c->lendScratch(two) == 2 && two[1][0] == 0x3000);  // at most out.size() regions
 }
 
+// v0252-qwen4-hcgpu (PLAN V1-166): a qwen4exp forward keeps its hyper-connection streams on the device - no upload,
+// download or stream sync between the embedding and the logits (V1-160 read the streams back around every sub-block:
+// 654 copies per decode token on the 8060S). A tiny hyper-connection Context (E 64, hc 4, rank 8, f32 weights at fake
+// addresses, no trunk layer: the embedding, the stream init and the head mixer) and one direct layer sub-block (attention
+// mixer + combine) run on the launch / allocation / copy recorders of tests/iso/fake_hip.cpp; red on the V1-160 tree.
+struct HcProbe : q::Context {
+    using q::Context::hcCombine;
+    using q::Context::hcEnsure;
+    using q::Context::hcMixRows;
+    using q::Context::hcb;
+    using q::Context::runHc;
+};
+
+whirl::hip::Function hfn(std::uintptr_t i) { return reinterpret_cast<whirl::hip::Function>(i); }
+
+q::Mat hcMat(std::uintptr_t ptr, std::uint32_t ncols, std::uint32_t nrows) {
+    q::Mat m;
+    m.ptr = ptr;
+    m.ty = whirl::gguf::GgmlType::f32;
+    m.ncols = ncols;
+    m.nrows = nrows;
+    m.row_bytes = static_cast<std::uint64_t>(ncols) * 4;
+    return m;
+}
+
+std::unique_ptr<HcProbe> hcProbe() {
+    auto c = std::make_unique<HcProbe>();
+    c->max_batch = 8;
+    c->max_ctx = 100;
+    c->host_ids.assign(2 * 64, 0);
+    c->cfg.n_embd = 64;
+    c->cfg.n_vocab = 16;
+    c->cfg.eps = 1e-6f;
+    c->cfg.q4.hc = true;
+    c->cfg.q4.hc_count = 4;
+    c->cfg.q4.hc_rank = 8;
+    c->tok_embd = hcMat(0xA0000, 64, 16);
+    c->output = hcMat(0xB0000, 64, 16);
+    const std::uint32_t W = 4 * 64;
+    c->hc_head.norm = 0xC0000;
+    c->hc_head.down = hcMat(0xC1000, W, 8);
+    c->hc_head.up = hcMat(0xC2000, 8, W);
+    whirl::kernels::KernelTable& k = c->k;
+    k.get_rows[static_cast<std::size_t>(whirl::gguf::GgmlType::f32)] = hfn(0x10);
+    k.gemv1[static_cast<std::size_t>(whirl::gguf::GgmlType::f32)] = hfn(0x20);
+    k.rmsnorm = hfn(0x30);
+    k.quantize_q8 = hfn(0x40);
+    k.hc_comb_norm = hfn(0x50);
+    k.hc_lo = hfn(0x60);
+    k.hc_gate_mean = hfn(0x70);
+    return c;
+}
+
+q::HcMixW hcLayerMixer() {
+    q::HcMixW m;
+    m.norm = 0xD0000;
+    m.down_inject = hcMat(0xD1000, 4 * 64, 8 + 4);
+    m.up = hcMat(0xD2000, 8, 4 * 64);
+    return m;
+}
+
+void testHcNoHostCopy() {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    fake::recordAllocs(true);
+    fake::recordLaunches(true);
+    fake::recordCopies(true);
+    std::string err;
+    try {
+        c->runHc(1);  // decode: one row
+        c->runHc(3);  // prefill: three rows
+        const q::HcMixW m = hcLayerMixer();
+        c->hcMixRows(m, c->hcb.res, 1, 0xE0000, true);  // one layer sub-block: the attention mixer and its combine
+        c->hcCombine(1);
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    const fake::Copies cp = fake::recordedCopies();
+    const std::size_t launches = fake::recordedLaunches().size();
+    fake::recordCopies(false);
+    fake::recordLaunches(false);
+    fake::recordAllocs(false);
+    if (!err.empty()) std::printf("  hc no-host-copy: threw %s\n", err.c_str());
+    std::printf("  hc no-host-copy: uploads %lld downloads %lld syncs %lld d2d %lld launches %zu\n", cp.uploads, cp.downloads, cp.syncs, cp.d2d,
+                launches);
+    ISO_CHECK(err.empty());
+    ISO_CHECK(launches > 0);
+    ISO_CHECK(cp.uploads == 0);
+    ISO_CHECK(cp.downloads == 0);
+    ISO_CHECK(cp.syncs == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    return iso::run("forward.run", {{"forward_args", testForwardArgs}, {"step", testStep}, {"lend_scratch", testLendScratch}}, argc, argv);
+    return iso::run("forward.run", {{"forward_args", testForwardArgs}, {"step", testStep}, {"lend_scratch", testLendScratch}, {"hc_no_host_copy", testHcNoHostCopy}}, argc, argv);
 }

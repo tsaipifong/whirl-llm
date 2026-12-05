@@ -93,6 +93,7 @@ u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits
         n += B * std::max<u64>(W, cfg.q4.hc_count) * f4;           // hcb.gate
         n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.lo
         n += B * cfg.n_embd * f4;                                  // hcb.zero
+        n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.loa, hcb.inj (v0252-qwen4-hcgpu)
     }
     if (cfg.q4.qsa) n += B * static_cast<u64>(cfg.q4.idx_dim) * f4;  // qsab.kraw (indexer raw keys of a forward)
     return n;

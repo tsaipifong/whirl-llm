@@ -5265,6 +5265,7 @@ int main(int argc, char** argv) {
     testLoadValidation();
     testQwen4Config();  // v0252-qwen4-w1
     testQwen4Hc();  // v0252-qwen4-hc
+    testQwen4HcKernels();  // v0252-qwen4-hcgpu: the HC GPU kernels' host twins vs the CPU reference
     testQwen4Ple();  // v0252-qwen4-ple
     testQwen4Qsa();  // v0252-qwen4-qsa
     testQwen4Load();  // v0252-qwen4-load

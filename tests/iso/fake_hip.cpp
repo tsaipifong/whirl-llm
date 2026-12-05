@@ -32,6 +32,10 @@ struct LaunchCtx {
     Stream s;
     std::uint64_t word;
 };
+// v0252-qwen4-hcgpu: the host <-> device traffic counted by the copy recorder (recordCopies)
+struct Copies {
+    long long uploads = 0, downloads = 0, syncs = 0, d2d = 0;
+};
 }  // namespace isofake
 
 namespace {
@@ -65,6 +69,12 @@ std::vector<isofake::Launch> g_launches;
 std::vector<isofake::LaunchCtx> g_launch_ctx;
 std::vector<std::pair<Function, int>> g_arg_word;
 std::vector<std::string> g_fn_names;
+// v0252-qwen4-hcgpu: the opt-in copy recorder (isofake::recordCopies), for the tests that pin "no host copy" of a forward
+// (forward.run: the hyper-connection streams of qwen4exp stay on the device). Off (the default) the calls throw as before.
+// On: upload / download / streamSync / copyAsync are counted and return (download zero-fills the host buffer; nothing
+// is copied, no address is dereferenced).
+bool g_rec_copy = false;
+isofake::Copies g_copies;
 
 Function fakeFunction(const char* name) {
     for (std::size_t i = 0; i < g_fn_names.size(); ++i)
@@ -98,6 +108,11 @@ void recordArgWord(Function f, int index) {
     g_arg_word.emplace_back(f, index);
 }
 std::vector<isofake::LaunchCtx> recordedLaunchCtx() { return g_launch_ctx; }
+void recordCopies(bool on) {
+    g_rec_copy = on;
+    if (on) g_copies = {};
+}
+Copies recordedCopies() { return g_copies; }
 void fakeFunctions(bool on) { g_fake_fn = on; }
 }  // namespace isofake
 
@@ -127,9 +142,19 @@ void hostFree(void* p) {
     if (p) gpu("hostFree");
 }
 std::uint64_t pinnedHostBytes() { return 0; }
-void upload(DevPtr, const void*, std::size_t) { gpu("upload"); }
-void download(void*, DevPtr, std::size_t) { gpu("download"); }
-void copyAsync(DevPtr, DevPtr, std::size_t, Stream) { gpu("copyAsync"); }
+void upload(DevPtr, const void*, std::size_t) {
+    if (!g_rec_copy) gpu("upload");
+    ++g_copies.uploads;
+}
+void download(void* dst, DevPtr, std::size_t n) {
+    if (!g_rec_copy) gpu("download");
+    ++g_copies.downloads;
+    if (dst != nullptr && n > 0) std::memset(dst, 0, n);
+}
+void copyAsync(DevPtr, DevPtr, std::size_t, Stream) {
+    if (!g_rec_copy) gpu("copyAsync");
+    ++g_copies.d2d;
+}
 void copyAnyAsync(DevPtr, DevPtr, std::size_t, Stream) { gpu("copyAnyAsync"); }
 void memset(DevPtr p, int, std::size_t) {
     if (!handedOut(p)) gpu("memset");
@@ -144,7 +169,10 @@ Stream streamCreate(bool) { gpu("streamCreate"); }
 void streamDestroy(Stream s) {
     if (s) gpu("streamDestroy");
 }
-void streamSync(Stream) { gpu("streamSync"); }
+void streamSync(Stream) {
+    if (!g_rec_copy) gpu("streamSync");
+    ++g_copies.syncs;
+}
 void streamWaitEvent(Stream, Event) { gpu("streamWaitEvent"); }
 Event eventCreate(bool) { gpu("eventCreate"); }
 void eventDestroy(Event e) {
