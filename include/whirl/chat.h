@@ -80,9 +80,27 @@ namespace whirl::chat {
 // mtmd_default_marker is one string for mtmd-cli and the server too).
 inline constexpr std::string_view k_image_placeholder = "<|vision_start|><|image_pad|><|vision_end|>";
 
-enum class TemplateKind { a, b, b_pyargs };
+// `qwen4` (v0252-qwen4-tok, src/chat/chat_template_qwen4.cpp): the Qwen4-35B-A3B GGUF template, followed
+// character for character (tests/unit/qwen4_tmpl_vectors.inc vs llama.cpp b12969's Jinja engine on the GGUF's own
+// tokenizer.chat_template): a system turn "Reasoning effort is set to <xhigh|high|low|off>." (+ the tool list) is
+// always first; system / developer messages are separate turns in place (not trimmed); tool results are
+// `<|im_start|>tool` turns, reordered to the assistant's tool_calls order when every tool_call_id resolves and all
+// are text; assistant turns are `<think>` + reasoning (reasoning_content or reasoning, trimmed) + `</think>` +
+// content (trimmed) + tool calls, with no separators; preserve_thinking (default true) = false empties the reasoning
+// of assistant turns before the last user message; the generation prompt is `<|im_start|>assistant\n<think>`
+// (+ `</think>` when the effort is off). Deliberate differences (each one a case in testChatQwen4):
+//   - effort aliases max / ultra -> xhigh, medium -> high, minimal -> low, none -> off, and an unknown value is
+//     ignored with a warning (the template raises for anything but xhigh / high / low / off);
+//   - enable_thinking and reasoning_effort that conflict: the later source wins (parseChatRequest order; the
+//     template raises; llama.cpp's server also turns thinking off for reasoning_effort "off");
+//   - tool_call arguments given as a JSON string are parsed, an empty / whitespace string is no arguments (the
+//     template raises for a string; llama.cpp parses them too);
+//   - an empty message list is an error (the template renders the system turn and the generation prompt);
+//   - image / video parts need allow_media like every kind; audio parts are an error (no audio encoder).
+enum class TemplateKind { a, b, b_pyargs, qwen4 };
 
-// `a` if the template text mentions reasoning_effort; otherwise `b_pyargs` if
+// `qwen4` if the template text has the Qwen4 effort error text ("Supported efforts are xhigh, high, low and off");
+// otherwise `a` if it mentions reasoning_effort; otherwise `b_pyargs` if
 // it contains `args_value is mapping` (scalar arguments via `| string`), else `b`.
 TemplateKind detectTemplate(std::string_view chat_template);
 const char* templateName(TemplateKind k);
@@ -97,9 +115,9 @@ public:
 };
 
 struct ChatOptions {
-    bool think = true;                       // enable_thinking
-    std::optional<std::string> effort;       // reasoning_effort (variant a)
-    std::optional<bool> preserve_thinking;   // variant a
+    bool think = true;                       // enable_thinking (qwen4: false = effort off)
+    std::optional<std::string> effort;       // reasoning_effort (variant a; qwen4: xhigh / high / low)
+    std::optional<bool> preserve_thinking;   // variants a and qwen4
     bool allow_media = false;                // render image/video parts as vision placeholders
 };
 
@@ -112,6 +130,10 @@ std::string renderChat(TemplateKind kind, const json::Array& messages, const jso
 // "medium" -> "medium", "low" / "minimal" -> "low", "none" -> "none" (thinking
 // off). Anything else -> nullopt.
 std::optional<std::string> canonicalEffort(std::string_view value);
+
+// The Qwen4 template's effort for a client value (same normalisation): "xhigh" / "max" / "ultra" -> "xhigh",
+// "high" / "medium" -> "high", "low" / "minimal" -> "low", "off" / "none" -> "off". Anything else -> nullopt.
+std::optional<std::string> canonicalEffortQwen4(std::string_view value);
 
 // OpenAI-style request fields used for rendering.
 struct ChatRequest {
@@ -132,5 +154,16 @@ struct ChatRequest {
 // thinking off, reasoning.enabled == true turns it on. An unknown effort is not
 // an error: it is ignored (the default effort applies) and noted in `warnings`.
 ChatRequest parseChatRequest(const json::Value& root);
+
+// The same for the template kind the request will be rendered with. Kinds a / b / b_pyargs: exactly the
+// one-argument form. qwen4: efforts go through canonicalEffortQwen4; "off" turns thinking off, any other known
+// effort turns it on and is kept in options.effort; enable_thinking (any source) true / false turns it on / off
+// (false also drops a stored effort); the later source wins as above.
+ChatRequest parseChatRequest(const json::Value& root, TemplateKind kind);
+
+namespace detail {
+// renderChat's qwen4 branch (src/chat/chat_template_qwen4.cpp).
+std::string renderChatQwen4(const json::Array& messages, const json::Array& tools, const ChatOptions& opt);
+}  // namespace detail
 
 }  // namespace whirl::chat

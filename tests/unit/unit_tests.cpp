@@ -64,8 +64,12 @@ const OrderRow kOrder[] = {
     {"gguf", "testGguf"},
     {"gguf", "testGgufHardening"},
     {"tokenizer", "testTokenizerByteTokens"},
+    {"tokenizer", "testTokenizerQwen4IgnoreMerges"},  // v0252-qwen4-tok
+    {"tokenizer", "testTokenizerQwen4Vectors"},       // v0252-qwen4-tok (GGUF parts: WHIRL_TEST_QWEN4_GGUF / _QWEN35_GGUF)
     {"chat", "testChat"},
     {"chat", "testJsonFields"},
+    {"chat", "testChatQwen4"},                         // v0252-qwen4-tok
+    {"chat", "testChatQwen4Vectors"},                  // v0252-qwen4-tok (vs the GGUF template via llama.cpp b12969 Jinja)
     {"mem.fit", "testVramLimit"},
     {"mem.fit", "testCardDefaults"},
     {"contract", "testNumerics"},

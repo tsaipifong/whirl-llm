@@ -117,7 +117,7 @@ int tokensPin(const gguf::File& f, const Tokenizer& tok, const std::string& req_
                 continue;
             }
             // chat rows: the product's chatPrompt (http.cpp buildJob, arch024-S8): media check, render, encode
-            chat::ChatRequest req = chat::parseChatRequest(root);
+            chat::ChatRequest req = chat::parseChatRequest(root, kind);  // as buildJob (v0252-qwen4-tok)
             const json::Value* am = root.asObject().find("x_allow_media");
             const ChatPrompt cp = chatPrompt(tok, kind, req, am != nullptr && am->isBool() && am->asBool());
             const std::string& prompt = cp.text;

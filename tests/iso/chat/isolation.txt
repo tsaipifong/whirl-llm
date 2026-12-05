@@ -8,6 +8,7 @@ mutsym    engine
 mutsym    model
 # module sources
 src       src/chat/chat_template.cpp
+src       src/chat/chat_template_qwen4.cpp
 # declared dependency sources
 src       src/chat/json.cpp
 src       src/common/util.cpp
@@ -25,3 +26,4 @@ hdr       src/platform/fs_fake.h
 testsrc   tests/unit/chat_tests.cpp
 testhdr   tests/test_check.h
 testhdr   tests/test_env.h
+testhdr   tests/unit/qwen4_tmpl_vectors.inc

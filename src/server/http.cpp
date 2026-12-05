@@ -504,7 +504,7 @@ void buildJob(const EngineFacts& f, Job& job, std::string_view path, std::string
     if (!root.isObject()) throw RequestError("request body must be a JSON object");
     const json::Object& obj = root.asObject();
     if (job.kind == JobKind::chat) {
-        chat::ChatRequest req = chat::parseChatRequest(root);
+        chat::ChatRequest req = chat::parseChatRequest(root, f.tmpl);  // qwen4: its own effort table (v0252-qwen4-tok)
         for (const std::string& warn : req.warnings) logW("req {} | POST {} | {}", job.id, path, warn);
         const VisionConfig& vc = f.vision;
         // vision: image parts render as the Qwen placeholder when an mmproj is loaded
