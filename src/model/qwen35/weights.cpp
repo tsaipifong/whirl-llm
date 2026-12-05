@@ -25,6 +25,17 @@ using u32 = std::uint32_t;
 
 constexpr std::size_t ti(GgmlType t) { return static_cast<std::size_t>(t); }
 
+// v0252-qwen4-run1: rows [r0, r0 + n) of a bound matrix, for the parts of a merged qwen4exp tensor (one upload; upstream
+// views the same row ranges of the one GEMM output, llama.cpp b12969 src/models/qwen4exp.cpp:687-697, 1120-1128). An
+// MXFP4 matrix's per-row reference exponents move with the rows.
+Mat rowView(const Mat& m, u32 r0, u32 n) {
+    Mat r = m;
+    r.ptr = m.ptr + static_cast<u64>(r0) * m.row_bytes;
+    if (m.ref != 0) r.ref = m.ref + r0;
+    r.nrows = n;
+    return r;
+}
+
 }  // namespace
 
 Reader::Reader(const std::string& path) {
@@ -252,16 +263,26 @@ void WeightLoader::embeddings(bool embd_on_host) {
         w_.tok_embd = mat("token_embd.weight");
     }
     w_.output = f_.tensor("output.weight") ? mat("output.weight") : w_.tok_embd;
-    w_.output_norm = vec("output_norm.weight");
+    // v0252-qwen4-run1: a qwen4exp file has no output_norm (the head mixer output_hc_* carries it; forward/hc.cpp runHc)
+    if (!cfg_.q4.hc) w_.output_norm = vec("output_norm.weight");
 }
 
 void WeightLoader::layer(u32 il) {
     const Config& cfg = cfg_;
     Layer& L = w_.layers[il];
     auto n = [&](const char* s) { return bn(il, s); };
-    L.attn_norm = vec(n("attn_norm.weight"));
-    L.post_norm = vec(n("post_attention_norm.weight"));
+    // v0252-qwen4-run1: qwen4exp has no attn_norm / post_attention_norm (each hyper-connection mixer normalizes its input,
+    // WeightLoader::hcTrunk); its merged tensor forms (cfg.q4.merged, one form per file) bind as row views
+    const bool q4 = cfg.q4.hc;
+    const Qwen4Names& mg = cfg.q4.merged;
+    if (!q4) {
+        L.attn_norm = vec(n("attn_norm.weight"));
+        L.post_norm = vec(n("post_attention_norm.weight"));
+    }
     L.moe.reset();
+    if (q4 && cfg.moe && mg.gate_up_exps)
+        throw ModelError("UnsupportedTensorLayout", n("ffn_gate_up_exps.weight") + ": the merged expert gate|up form is not supported yet "
+                                                                                  "(re-convert with split ffn_gate_exps / ffn_up_exps)");
     if (cfg.moe) {
         L.ffn_gate = mat(n("ffn_gate_shexp.weight"));
         L.ffn_up = mat(n("ffn_up_shexp.weight"));
@@ -274,19 +295,43 @@ void WeightLoader::layer(u32 il) {
     }
     if (cfg.isAttn(il)) {
         L.kind = LayerKind::attn;
-        L.attn.q = mat(n("attn_q.weight"));
-        L.attn.k = mat(n("attn_k.weight"));
-        L.attn.v = mat(n("attn_v.weight"));
+        if (q4 && mg.attn_qkv) {
+            // [q|gate per head ; k ; v] rows (config.cpp validateQwen4Tensors: [E, 2 QH + 2 KH])
+            const Mat m = mat(n("attn_qkv.weight"));
+            const u32 qr = 2 * cfg.n_head * cfg.head_dim, kr = cfg.n_head_kv * cfg.head_dim;
+            L.attn.q = rowView(m, 0, qr);
+            L.attn.k = rowView(m, qr, kr);
+            L.attn.v = rowView(m, qr + kr, kr);
+        } else {
+            L.attn.q = mat(n("attn_q.weight"));
+            L.attn.k = mat(n("attn_k.weight"));
+            L.attn.v = mat(n("attn_v.weight"));
+        }
         L.attn.o = mat(n("attn_output.weight"));
         L.attn.q_norm = vec(n("attn_q_norm.weight"));
         L.attn.k_norm = vec(n("attn_k_norm.weight"));
     } else {
         L.kind = LayerKind::gdn;
-        L.gdn.qkv = mat(n("attn_qkv.weight"));
-        L.gdn.gate = mat(n("attn_gate.weight"));
-        bool ba_contig = false;
-        std::tie(L.gdn.beta, L.gdn.alpha) = matPair(n("ssm_beta.weight"), n("ssm_alpha.weight"), &ba_contig);
-        if (ba_contig && rowsContiguous(L.gdn.beta, L.gdn.alpha)) stats_.gdn_ba_contig += 1;
+        if (q4 && mg.gdn_qkv_gate) {
+            // [qkv ; z] rows: convCh then d_inner (upstream wqkv_z, qwen4exp.cpp:687-697)
+            const Mat m = mat(n("attn_qkv_gate.weight"));
+            L.gdn.qkv = rowView(m, 0, cfg.convCh());
+            L.gdn.gate = rowView(m, cfg.convCh(), cfg.d_inner);
+        } else {
+            L.gdn.qkv = mat(n("attn_qkv.weight"));
+            L.gdn.gate = mat(n("attn_gate.weight"));
+        }
+        if (q4 && mg.gdn_beta_alpha) {
+            // [beta ; alpha] rows: n_v_heads each (upstream ssm_beta_alpha_cat, qwen4exp.cpp:1120-1128)
+            const Mat m = mat(n("ssm_beta_alpha.weight"));
+            L.gdn.beta = rowView(m, 0, cfg.n_v_heads);
+            L.gdn.alpha = rowView(m, cfg.n_v_heads, cfg.n_v_heads);
+            if (rowsContiguous(L.gdn.beta, L.gdn.alpha)) stats_.gdn_ba_contig += 1;
+        } else {
+            bool ba_contig = false;
+            std::tie(L.gdn.beta, L.gdn.alpha) = matPair(n("ssm_beta.weight"), n("ssm_alpha.weight"), &ba_contig);
+            if (ba_contig && rowsContiguous(L.gdn.beta, L.gdn.alpha)) stats_.gdn_ba_contig += 1;
+        }
         L.gdn.out = mat(n("ssm_out.weight"));
         L.gdn.conv = vec(n("ssm_conv1d.weight"));
         L.gdn.dt = vec(n("ssm_dt.bias"));

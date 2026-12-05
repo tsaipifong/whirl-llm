@@ -3768,6 +3768,7 @@ void testWeightBinding() {
 
 #include "qwen4_qsa_tests.inc"  // v0252-qwen4-qsa: testQwen4Qsa (QSA first version, BF16 upload)
 #include "qwen4_load_tests.inc"  // v0252-qwen4-load: testQwen4Load (the qwen4exp load decisions, qwen4_load.h)
+#include "qwen4_weights_tests.inc"  // v0252-qwen4-run1: testQwen4Weights (WeightLoader on a qwen4exp file, Model::load order)
 
 
 // arch025-M2 (R-8b): qwen35::KvPool / SeqTable / kvArrays (src/model/qwen35/kv.h) on the host. A fake device side
@@ -5268,6 +5269,7 @@ int main(int argc, char** argv) {
     testQwen4Qsa();  // v0252-qwen4-qsa
     testQwen4Load();  // v0252-qwen4-load
     testQwen4GdnGate();  // v0252-qwen4-gdn
+    testQwen4Weights();  // v0252-qwen4-run1
     testRealFiles();
     testTables();
     testDraftModel();
