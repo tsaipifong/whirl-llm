@@ -3157,6 +3157,41 @@ static void testHeadqPlan() {
     NCHECK(on_cells == 2, "headq: WHIRL_HEADQ=1 enables it in exactly two cells (8060S Swift fast, 8060S MoE fast), got {}", on_cells);
 }
 
+// v0252-qwen4-ngram (PLAN V1-158, ADR-0027 amendments 4 / 5): the fast-only item ngram4 = the 4-bit n-gram table file.
+// N1 the per-mode table (precise / balance Q8_0, fast 4-bit) and the item classes; N2 a model without a PLE table (every
+// qwen35 / qwen35moe model): no mode names ngram4, the plan is the plan without the item; N3 a PLE model: fast enables it
+// when the 4-bit file was given, else skips it with the fallback note; precise / balance never request it.
+static void testNgram4Plan() {
+    using nu::Item;
+    NCHECK(nu::itemFromName("ngram4") == Item::ngram4 && std::string(nu::itemName(Item::ngram4)) == "ngram4", "N1 name");
+    NCHECK((nu::fast_only_items & nu::bit(Item::ngram4)) != 0 && (nu::balance_items & nu::bit(Item::ngram4)) == 0, "N1 fast-only");
+    NCHECK((nu::implemented_items & nu::bit(Item::ngram4)) != 0 && (nu::fast_optin_items & nu::bit(Item::ngram4)) == 0, "N1 implemented, on by default");
+    NCHECK(nu::ngram_prec_by_mode[static_cast<std::size_t>(nu::Mode::precise)] == nu::NgramPrec::q8 &&
+               nu::ngram_prec_by_mode[static_cast<std::size_t>(nu::Mode::balance)] == nu::NgramPrec::q8 &&
+               nu::ngram_prec_by_mode[static_cast<std::size_t>(nu::Mode::fast)] == nu::NgramPrec::q4,
+           "N1 table: precise / balance Q8_0, fast 4-bit (Sir Pifeng 2026-12-05)");
+    for (const CardFake& c : k_cards)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast", "fast:all"}) {
+                const nu::Target t = target(c, model, false);
+                const nu::Plan d = nu::plan(nu::parseMode(mode, "t"), t);
+                NCHECK(!d.on(Item::ngram4) && !d.items[static_cast<std::size_t>(Item::ngram4)].requested, "N2 {} {} {}: ngram4 requested", c.name, model, mode);
+                NCHECK(nu::logLine(d).find("ngram4") == std::string::npos, "N2 {} {} {}: the line names ngram4", c.name, model, mode);
+                nu::Target tp = t;
+                tp.ple = true;
+                for (const bool q4file : {false, true}) {
+                    tp.ngram_q4_file = q4file;
+                    const nu::Plan p = nu::plan(nu::parseMode(mode, "t"), tp);
+                    const bool fast = std::string_view(mode).starts_with("fast");
+                    const auto& s = p.items[static_cast<std::size_t>(Item::ngram4)];
+                    NCHECK(s.requested == fast && p.on(Item::ngram4) == (fast && q4file), "N3 {} {} {} q4file {}", c.name, model, mode, q4file);
+                    if (fast && !q4file) NCHECK(s.note.find("Q8_0 file is used") != std::string::npos, "N3 fallback note '{}'", s.note);
+                    if (fast) NCHECK(nu::logLine(p).find("ngram4") != std::string::npos, "N3 {} {} {}: the line misses ngram4", c.name, model, mode);
+                    else NCHECK(p.bitsKey() == nu::plan(nu::parseMode(mode, "t"), t).bitsKey(), "N3 {} {} {}: precise / balance changed by PLE", c.name, model, mode);
+                }
+            }
+}
+
 void testNumericsPlan(int& pass, int& fail) {
     testPlanTable();
     testApplyFrontEqualsPlan();  // arch025-N2b (replaces testUnwiredCallerUnchanged: no caller passes Target::gdn_strix now)
@@ -3197,6 +3232,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testGemvhGrpDefault();  // v0252-8sdec (fails to build before the change: no gemvh_grp)
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
+    testNgram4Plan();  // v0252-qwen4-ngram (fails to build before the change: no Item::ngram4 / NgramPrec / Target::ple)
     pass += g_p;
     fail += g_f;
 }

@@ -81,6 +81,8 @@ const char* const kHelpBody =
     "                           (data: URLs with base64 PNG / JPEG / ...) become image tokens; weights stay\n"
     "                           in pinned host RAM, nothing in VRAM until an image arrives\n"
     "  --vis-idle-s N           release the vision encoder after N s without images (default 60)\n"
+    "  --ngram FILE             Qwen4 n-gram table, Q8_0 (precise and balance; fast too without --ngram-fast)\n"
+    "  --ngram-fast FILE        Qwen4 n-gram table, 4-bit (IQ4_NL / Q4_0), read by --fast\n"
     "  --vis-mode M             auto (default), resident (weights in VRAM), stream (layer by layer)\n"
     "  --vis-cache-mb N         host cache of image embeddings by content hash, MiB (default 1024)\n"
     "  --allow-local-images     also accept local file paths / file:// URLs as image sources\n"
@@ -194,6 +196,8 @@ Options parseServerArgs(const std::vector<std::string>& args, VisModeOk vis_mode
             opt.device = *v12b;
         }
         else if (auto v13 = argValue(args, i, "--mmproj")) opt.mmproj = *v13;
+        else if (auto v13n = argValue(args, i, "--ngram")) opt.ngram = *v13n;  // v0252-qwen4-ngram
+        else if (auto v13f = argValue(args, i, "--ngram-fast")) opt.ngram_fast = *v13f;
         else if (auto v14 = argValue(args, i, "--vis-idle-s")) opt.vis_idle_s = parseNum<std::uint32_t>(*v14, "--vis-idle-s");
         else if (auto v15 = argValue(args, i, "--vis-mode")) {
             if (!vis_mode_ok(*v15)) throw ArgError("invalid --vis-mode " + *v15);

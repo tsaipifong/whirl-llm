@@ -7594,8 +7594,10 @@ void testServerHelpBody() {
     // v0252-ornkv2 (2026-11-12): "MoE f16 KV" -> "MoE f16 KV (8060S: q8h)" in the mode help (+13 bytes; int8 KV for MoE
     // models in balance on the Radeon 8060S). Was 6669 / 0xf3f8420410023c7a; the new values are computed from the literal
     // (scratch\v0252_ornkv2\helppin.py, which gives the old pair on the old text).
-    CHECK_EQ(body.size(), std::size_t{6682});
-    CHECK_EQ(fnv1a(body), 0x8ab608283875d8ddull);
+    // v0252-qwen4-ngram (2026-12-05): two new lines "--ngram FILE" / "--ngram-fast FILE" (+190 bytes; Qwen4 n-gram table
+    // files). Was 6682 / 0x8ab608283875d8dd; new values from scratch\v0252_q4ng\helppin.py (old pair on the text without them).
+    CHECK_EQ(body.size(), std::size_t{6872});
+    CHECK_EQ(fnv1a(body), 0x62685866a5bad204ull);
     CHECK(body.find("decode activations; MoE f16 KV (8060S: q8h); --precise: f16/f32 activations,\n") != std::string_view::npos);
     CHECK(body.starts_with("Loads a qwen35 / qwen35moe GGUF model on the GPU"));
     CHECK(body.ends_with("  -V, --version            show the version\n"));

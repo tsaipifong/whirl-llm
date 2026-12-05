@@ -59,6 +59,10 @@ enum class Item : std::uint8_t {
               // Flags::moe_skip_min kept, kept weights renormalized; fast-only, opt-in; new kernel entry points only)
     a8,       // int8 activations for Q4_K / Q5_K / Q6_K prefill (W4A8)
     a4,       // W4A4 prefill
+    ngram4,   // v0252-qwen4-ngram (PLAN V1-158, ADR-0027 amendment 4): the Qwen4 PLE n-gram table from the 4-bit file
+              // (--ngram-fast) instead of the Q8_0 file (--ngram). Fast-only and on by default (not opt-in); requested only on a
+              // model with a PLE table (Target::ple), so no other model's plan, log line or flags change. Which modes read the
+              // 4-bit file is ngram_prec_by_mode below (the one place to flip balance, ADR-0027 amendment 5).
     n_items
 };
 inline constexpr std::size_t n_items = static_cast<std::size_t>(Item::n_items);
@@ -68,20 +72,28 @@ std::optional<Item> itemFromName(std::string_view s);
 inline constexpr std::uint32_t bit(Item it) { return 1u << static_cast<unsigned>(it); }
 inline constexpr std::uint32_t balance_items = bit(Item::fp8) | bit(Item::moefp8) | bit(Item::gdnwmma) | bit(Item::h16) | bit(Item::kvq8) | bit(Item::specsample);
 inline constexpr std::uint32_t fast_only_items =
-    bit(Item::kvq4) | bit(Item::relaxacc) | bit(Item::headq) | bit(Item::moeskip) | bit(Item::a8) | bit(Item::a4);
+    bit(Item::kvq4) | bit(Item::relaxacc) | bit(Item::headq) | bit(Item::moeskip) | bit(Item::a8) | bit(Item::a4) | bit(Item::ngram4);
 // MoE models: balance items that only the fast mode enables (an explicit item list still enables
 // them). Empty since MODES-MXFP4 (owner 2026-10-16): MoE balance has fp8 + moefp8 again
 // (MOE-BAL 2026-10-13 had moved them here). Kept as the per-model-type hook of forModel.
 inline constexpr std::uint32_t moe_fast_items = 0;
 // implemented items (the rest are "not yet implemented": skipped, the mode runs as balance)
 inline constexpr std::uint32_t implemented_items =
-    balance_items | bit(Item::kvq4) | bit(Item::relaxacc) | bit(Item::moeskip) | bit(Item::headq);  // headq: v0252-headq
+    balance_items | bit(Item::kvq4) | bit(Item::relaxacc) | bit(Item::moeskip) | bit(Item::headq) |  // headq: v0252-headq
+    bit(Item::ngram4);  // v0252-qwen4-ngram
 // v0252-f5 (moeskip, from feat027-moeskip-r1 4b6474b; the F4 port v0252-f4 introduces the same set for moeshx: at the merge
 // the set is the union): fast items a plain --fast does not request (only an explicit list, "all", their WHIRL_ switch or
 // the per-card fast default rule below): implemented, waiting for their GPU kernel tests / task-accuracy screen (G5 / G6)
 // v0252-headq (PLAN V1-143): headq is opt-in as well (WHIRL_HEADQ=1 or an explicit item list), until its fast screen and the
 // fast task-accuracy run accept it as the 8060S default.
 inline constexpr std::uint32_t fast_optin_items = bit(Item::moeskip) | bit(Item::headq);
+// v0252-qwen4-ngram (ADR-0027 amendments 4 / 5; Sir Pifeng 2026-12-05 "precise and balance use the q8 n-gram, fast the q4
+// n-gram"): the n-gram table file each mode reads, indexed by Mode. The one table-driven place: plan() requests ngram4 for a
+// mode whose entry is q4 (plain mode, PLE model), and ngram::choose() takes the file from that. Flipping balance to q4 after
+// the main session's measurement = this entry (plus moving ngram4 into balance_items, which only decides what an explicit
+// --balance=items list may name).
+enum class NgramPrec : std::uint8_t { q8, q4 };
+inline constexpr std::array<NgramPrec, 3> ngram_prec_by_mode = {NgramPrec::q8, NgramPrec::q8, NgramPrec::q4};
 // v0252-f5 (DISCOVERY v4 F5): the per-card fast default rule of moeskip - plain --fast requests it for MoE models with MXFP4
 // experts on the card whose constant is true (Target::moeskip_default, filled by the loader). Both shipped false until the
 // G5 (R9700) / G6 (8060S) screens (speed ABBA + taskacc v2 S arms >= 92 % of precise) accepted an arm; flipping one is
@@ -323,6 +335,9 @@ struct Target {
     // v0252-headq (PLAN V1-143): the model's output head can get a Q4_K copy for the decode (ops::chooseHeadSrc with the item on:
     // a Q6_K head with whole 256-value superblocks, requant_q6k_q4k and the q4_k decode GEMV in the code object)
     bool k_head_q4k = false;
+    // v0252-qwen4-ngram: the model has a PLE n-gram table (Qwen4 cfg.q4.ple) / the 4-bit table file was given (--ngram-fast)
+    bool ple = false;
+    bool ngram_q4_file = false;
 };
 
 // ---- v0252-f2: the fast MoE relaxacc arms (the G3a / G4a screen arms) and the shipped default per GPU.

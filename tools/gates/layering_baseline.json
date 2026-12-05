@@ -668,6 +668,18 @@
    "model.types"
   ],
   [
+   "model.ngram",
+   "contract.abi"
+  ],
+  [
+   "model.ngram",
+   "gguf"
+  ],
+  [
+   "model.ngram",
+   "platform.sys"
+  ],
+  [
    "model.qwen35.arch",
    "model.arch_registry"
   ],

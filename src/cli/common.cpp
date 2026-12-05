@@ -22,7 +22,8 @@ std::string fmt(const char* f, ...) {
 namespace {
 bool takesValue(const std::string& o) {
     static const char* v[] = {"--max-tokens", "--ctx", "--tokens", "--out", "--device", "--prefill", "--decode", "--prompt", "--modes", "--mmproj", "--suite",
-                              "--draft", "--draft-model", "--slot-ctx", "--sched-lens"};
+                              "--draft", "--draft-model", "--slot-ctx", "--sched-lens",
+                              "--ngram", "--ngram-fast"};  // v0252-qwen4-ngram: the Qwen4 n-gram table files (ngram::Files)
     for (const char* s : v)
         if (o == s) return true;
     return false;
