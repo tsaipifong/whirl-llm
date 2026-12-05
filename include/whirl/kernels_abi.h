@@ -925,6 +925,9 @@ struct MiscKernels {
     // optional (v0252-e1fast, gfx1151 object only, kernels/gfx1151/spec_accept_relax.hip; null: relaxacc cycles keep the host decision
     // and never run the E1 lookahead)
     F spec_accept_relax_rows{};  // optional (v0252-f1arg multi-block twins, gfx1201 only)
+    // optional (v0252-qwen4-hcgpu, gfx1151 object only, kernels/gfx1151/hc_rows.hip): the qwen4exp hyper-connection kernels
+    // (Context::runHc, forward/hc.cpp; null: a qwen4exp forward refuses with HcUnsupported)
+    F hc_comb_norm{}, hc_lo{}, hc_gate_mean{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

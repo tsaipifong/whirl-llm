@@ -622,7 +622,7 @@
               "I5 host time (no cross-TU inlining without /GL): F8 server chat decode A/B after F7"]
   },
   "forward.hc": {
-   "id": "V1-160", "desc": "qwen4exp hyper-connection residual (v0252-qwen4-hc, ADR-0028 amendment 1): the CPU reference of the mixer / combine / head mixer (include/whirl/hc.h, tests in whirl-model-tests testQwen4Hc) and the forward plumbing Context::runHc / hcMixRows / hcCombine (forward/hc.cpp) that Model::run takes only when hc::hcPath(cfg) (qwen4exp); qwen35 / qwen35moe never enter it. Not run on a GPU yet (V1-165); its elementwise steps are host round trips until the HC kernels (V1-166)",
+   "id": "V1-160", "desc": "qwen4exp hyper-connection residual (v0252-qwen4-hc, ADR-0028 amendment 1): the CPU reference of the mixer / combine / head mixer (include/whirl/hc.h, tests in whirl-model-tests testQwen4Hc) and the forward plumbing Context::runHc / hcMixRows / hcCombine (forward/hc.cpp) that Model::run takes only when hc::hcPath(cfg) (qwen4exp); qwen35 / qwen35moe never enter it. v0252-qwen4-hcgpu (V1-166): the streams stay on the device - mixer and combine run the gfx1151 kernels hc_comb_norm / hc_lo / hc_gate_mean (kernels/gfx1151/hc_rows.hip, math kernels/shared/hc_rows.h, host twins in testQwen4HcKernels) around the existing down / up matmuls, no host copy or sync per sub-block (iso forward.run hc_no_host_copy)",
    "paths": ["src/model/qwen35/forward/hc.cpp", "include/whirl/hc.h"], "lands_on": "v0252-qwen4-hc (V1-160)",
    "callers": "rdeps",
    "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
@@ -1282,11 +1282,11 @@
   "kernels.norm": {
      "id": "N5/N14",
      "desc": "kernel family norm: get_rows, norms, rope, elementwise, prefill activation fusions, WMMA probes, requant (device code of both kernel sets; compile boundary: kernels/families.json, tools/gates/kernel_iso_check.py)",
-     "paths": ["kernels/misc_rows_norm.hip", "kernels/misc_probe_requant.hip", "kernels/prefill_fused.hip", "kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/gfx1151/prefill_fused_sig.hip", "kernels/shared/misc_probe_requant_requant_q6k_q4k.h", "kernels/shared/misc_rows_norm_get_rows.h", "kernels/shared/misc_rows_norm_l2norm.h", "kernels/shared/prefill_fused_gated_norm_x16.h", "kernels/shared/prefill_fused_silu_mul_x16.h", "kernels/shared/prefill_fused_sm_per4.h", "kernels/shared/rmsnorm_q8_row.h"],
+     "paths": ["kernels/misc_rows_norm.hip", "kernels/misc_probe_requant.hip", "kernels/prefill_fused.hip", "kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/gfx1151/prefill_fused_sig.hip", "kernels/gfx1151/hc_rows.hip", "kernels/shared/hc_rows.h", "kernels/shared/misc_probe_requant_requant_q6k_q4k.h", "kernels/shared/misc_rows_norm_get_rows.h", "kernels/shared/misc_rows_norm_l2norm.h", "kernels/shared/prefill_fused_gated_norm_x16.h", "kernels/shared/prefill_fused_silu_mul_x16.h", "kernels/shared/prefill_fused_sm_per4.h", "kernels/shared/rmsnorm_q8_row.h"],
      "lands_on": "arch025-kern (lane 3)",
      "steps": ["cpu_kernel_iso", "cpu_kernel_abi", "kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_moe_precise"],
      "gpus": {"kt_full": 2, "golden_swift": 2, "golden_moe": 2, "st_swift_precise": 2, "st_moe_precise": 2},
-     "arch": {"gfx1151": {"paths": ["kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/gfx1151/prefill_fused_sig.hip"], "tests": ["tests/kernels/test_misc.cpp"], "steps": ["kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_moe_precise"]}},
+     "arch": {"gfx1151": {"paths": ["kernels/gfx1151/misc_rows_norm.hip", "kernels/gfx1151/misc_probe_requant.hip", "kernels/gfx1151/prefill_fused.hip", "kernels/gfx1151/prefill_fused_sig.hip", "kernels/gfx1151/hc_rows.hip"], "tests": ["tests/kernels/test_misc.cpp"], "steps": ["kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_moe_precise"]}},
      "manual": ["V-co: code objects per architecture identical to the base build (tools/impact/work_equal.py code_objects; CPU)", "kernel tests (tests/kernels) unchanged by a refactor of the family"]
   },
   "kernels.attn": {

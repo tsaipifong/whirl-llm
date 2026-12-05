@@ -51,3 +51,4 @@
 #include "gemm_w4a4q.hip"            // v0252-w4a4p: PRODUCT W4A4 iu4 GEMM w4q_* (fast opt-in WHIRL_W4A4=1, default off; LAST: no existing kernel moves)
 #include "gdn_sig.hip"               // v0252-qwen4-gdn: sigmoid-output-gate twins *_sg of the DeltaNet gated norm / step entries for qwen4exp (LAST: no existing kernel moves)
 #include "prefill_fused_sig.hip"       // v0252-qwen4-gdn: sigmoid-output-gate twins gated_norm_x16_sg / _x16h_sg of the fused DeltaNet gated norms for qwen4exp (LAST: no existing kernel moves)
+#include "hc_rows.hip"               // v0252-qwen4-hcgpu: hyper-connection kernels hc_comb_norm / hc_lo / hc_gate_mean for qwen4exp (LAST: no existing kernel moves)

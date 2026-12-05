@@ -18,7 +18,7 @@
 namespace whirl::qwen35::q4prof {
 
 enum Stage : int {
-    embed_init,   // qsaBegin + token embedding + the hc residual init (host round trip)
+    embed_init,   // qsaBegin + token embedding + the hc residual init (hc_comb_norm op 2; v0252-qwen4-hcgpu)
     ple_rows,     // PLE: ids / pos read back + row hashes (host)
     ple_fetch,    // PLE: table rows read from the n-gram file (host, mmap)
     ple_gemv,     // PLE: embedding upload + key / value GEMVs (GPU)
@@ -44,21 +44,21 @@ inline const char* stageName(int s) {
 
 // sub-steps of the hc mixer / combine (forward/hc.cpp), each inside the hc.* stages above
 enum Sub : int {
-    mix_gpu_down,   // grouped rmsnorm (hc launches) + down(/inject) GEMV, to the sync
-    mix_lo_host,    // lo read back, scaleLo / silu on the host, lo upload
+    mix_gpu_down,   // grouped RMSNorm (hc_comb_norm, unless the previous combine did it) + down(/inject) GEMV, to the sync
+    mix_gpu_lo,     // hc_lo: scale / silu of lo, inject split (v0252-qwen4-hcgpu; was: lo read back, host silu, upload)
     mix_gpu_up,     // up GEMV, to the sync
-    mix_readback,   // xn + gate read back
-    mix_host,       // sigmoid gate + stream mean on the host
-    mix_upload,     // mixed row upload
-    comb_readback,  // block output + residual read back
-    comb_host,      // res += out * 2 sigmoid(inject) on the host
-    comb_upload,    // residual upload
+    mix_readback,   // (v0252-qwen4-hcgpu: gone, stays 0) xn + gate read back
+    mix_gpu_gate,   // hc_gate_mean: sigmoid gate + stream mean (v0252-qwen4-hcgpu; was on the host)
+    mix_upload,     // (v0252-qwen4-hcgpu: gone, stays 0) mixed row upload
+    comb_readback,  // (v0252-qwen4-hcgpu: gone, stays 0) block output + residual read back
+    comb_gpu,       // hc_comb_norm: res += out * 2 sigmoid(inject) (v0252-qwen4-hcgpu; was on the host)
+    comb_upload,    // (v0252-qwen4-hcgpu: gone, stays 0) residual upload
     n_sub
 };
 
 inline const char* subName(int s) {
-    static constexpr const char* k[n_sub] = {"mix.gpu_norm_down", "mix.lo_host_rt", "mix.gpu_up", "mix.readback", "mix.host_gatemean",
-                                             "mix.upload",        "comb.readback",  "comb.host",  "comb.upload"};
+    static constexpr const char* k[n_sub] = {"mix.gpu_norm_down", "mix.gpu_lo",    "mix.gpu_up", "mix.readback", "mix.gpu_gatemean",
+                                             "mix.upload",        "comb.readback", "comb.gpu",   "comb.upload"};
     return k[s];
 }
 

@@ -642,19 +642,21 @@ protected:
     void visCommit(std::uint32_t n);
     void visRowsCur(std::uint32_t n, std::uint32_t pos0);
     void injectRows();
-    // ---- v0252-qwen4-hc (forward/hc.cpp): the hyper-connection residual of a qwen4exp model (hc::hcPath(cfg)). Device:
-    // res / xn / gate [max_batch][hc E] f32 (gate also holds a split inject's [n][hc]), lo [max_batch][rank + hc], zero
-    // [max_batch][E] zeros (x is cleared from it before each block); allocated at the first runHc. Host: the round-trip
-    // copies of the elementwise steps (whirl/hc.h) until the HC kernels exist (V1-166).
+    // ---- v0252-qwen4-hc (forward/hc.cpp): the hyper-connection residual of a qwen4exp model (hc::hcPath(cfg)). Device only
+    // (v0252-qwen4-hcgpu, PLAN V1-166: no host copy of the streams between layers): res / xn / gate [max_batch][hc E] f32
+    // (gate also holds a split inject's [n][hc]), lo [max_batch][rank + hc], loa [max_batch][rank] (silu(lo / hc), the up
+    // GEMV input), inj [max_batch][hc] (the scatter weights / hc of the last layer mixer), zero [max_batch][E] zeros (x is
+    // cleared from it before each block); allocated at the first runHc. Kernels: k.hc_comb_norm / hc_lo / hc_gate_mean.
     struct HcBufs {
-        DevPtr res = 0, xn = 0, gate = 0, lo = 0, zero = 0;
-        std::vector<float> h_res, h_xn, h_gate, h_lo, h_loa, h_x, h_inj;
+        DevPtr res = 0, xn = 0, gate = 0, lo = 0, loa = 0, inj = 0, zero = 0;
     };
     HcBufs hcb;
     void runHc(std::uint32_t n);
     void hcEnsure();
-    void hcMixRows(const HcMixW& w, DevPtr res, std::uint32_t n, DevPtr out, bool keep_inject);
-    void hcCombine(std::uint32_t n);
+    // normed: hcb.xn already holds this mixer's grouped norm of rows [0, n) of res (the previous hcCombine / init did it)
+    void hcMixRows(const HcMixW& w, DevPtr res, std::uint32_t n, DevPtr out, bool keep_inject, bool normed = false);
+    // the combine of rows [0, n) (op 1) or the residual's start from x (op 2); next != null: also next's grouped norm into hcb.xn
+    void hcCombine(std::uint32_t n, const HcMixW* next = nullptr, int op = 1);
     void hcToDev(DevPtr dst, const std::vector<float>& v, std::uint64_t count);
     // a block input written straight into `in` (no norm in front: the hyper-connection mixer output): drop the conversion
     // caches and, when quant (the fused / int8 decode path), quantize it into xq / xd as rmsnormQ8 would have (forward/dispatch.cpp)

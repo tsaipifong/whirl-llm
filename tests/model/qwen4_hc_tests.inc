@@ -279,3 +279,169 @@ void testQwen4Hc() {
         check(err.empty(), "hc: blk.0 mixer on the real Qwen4 file == upstream formula");
     }
 }
+
+// v0252-qwen4-hcgpu (PLAN V1-166): the GPU kernels of the hyper-connection (kernels/gfx1151/hc_rows.hip) through host twins
+// that run the kernels' loops (256 "threads" per block, the same strides) on the kernels' own per-element math
+// (kernels/shared/hc_rows.h), pinned against the CPU reference whirl/hc.h for several rows and both inject forms.
+// Tolerances: lo / inject, the gate mean and the combine are the reference's expressions in the reference's order -> bitwise
+// (the host has no FMA contraction here; the device may contract a*b+c into one rounding, <= 1 ulp per element, which
+// the 8060S correctness run covers). The grouped norm sums its squares per thread then over the threads (the device's
+// block_sum order), not sequentially: the f32 sequential sum of E positive squares carries ~sqrt(E) 2^-24 relative error
+// (~3e-6 at E 2048), halved by the sqrt -> bound rel 1e-5 on xn, 5e-5 on the mixer outputs (measured maxima are printed).
+#include "../../kernels/shared/hc_rows.h"
+
+namespace hc_test {
+
+constexpr int kThreads = 256;
+
+// hc_comb_norm: grid (n, hc); op 0 none / 1 combine / 2 init; gamma null: no norm
+void twinCombNorm(std::vector<float>& res, const std::vector<float>& x, const std::vector<float>& inj, const float* gamma,
+                  std::vector<float>& xn, int n, int E, int hc, int op, float eps) {
+    for (int t = 0; t < n; ++t)
+        for (int s = 0; s < hc; ++s) {
+            float* r = res.data() + (static_cast<std::size_t>(t) * hc + s) * E;
+            const float* xr = x.data() + static_cast<std::size_t>(t) * E;
+            if (op == 1) {
+                const float w = hcr_comb_w(inj[static_cast<std::size_t>(t) * hc + s]);
+                for (int i = 0; i < E; ++i) r[i] = hcr_comb(r[i], xr[i], w);
+            } else if (op == 2) {
+                for (int i = 0; i < E; ++i) r[i] = xr[i];
+            }
+            if (gamma == nullptr) continue;
+            float part[kThreads] = {};
+            for (int tid = 0; tid < kThreads; ++tid)
+                for (int i = tid; i < E; i += kThreads) part[tid] += r[i] * r[i];
+            float ss = 0.f;
+            for (int tid = 0; tid < kThreads; ++tid) ss += part[tid];
+            const float sc = hcr_norm_scale(ss, E, eps);
+            for (int i = 0; i < E; ++i) xn[(static_cast<std::size_t>(t) * hc + s) * E + i] = hcr_norm(r[i], sc, gamma[static_cast<std::size_t>(s) * E + i]);
+        }
+}
+
+// hc_lo: grid n
+void twinLo(const std::vector<float>& lo, std::vector<float>& loa, const float* inj_src, float* inj, int n, int nlo, int rank, int hc,
+            int inj_stride) {
+    for (int t = 0; t < n; ++t) {
+        for (int i = 0; i < rank; ++i) loa[static_cast<std::size_t>(t) * rank + i] = hcr_lo(lo[static_cast<std::size_t>(t) * nlo + i], hc);
+        if (inj != nullptr)
+            for (int s = 0; s < hc; ++s)
+                inj[static_cast<std::size_t>(t) * hc + s] = inj_src != nullptr ? hcr_inj(inj_src[static_cast<std::size_t>(t) * inj_stride + s], hc) : 0.f;
+    }
+}
+
+// hc_gate_mean: grid (E / 256, n)
+void twinGateMean(const std::vector<float>& xn, const std::vector<float>& gate, std::vector<float>& out, int n, int E, int hc) {
+    for (int t = 0; t < n; ++t)
+        for (int e = 0; e < E; ++e)
+            out[static_cast<std::size_t>(t) * E + e] = hcr_gate_mean(xn.data() + static_cast<std::size_t>(t) * hc * E, gate.data() + static_cast<std::size_t>(t) * hc * E, hc, E, e);
+}
+
+float relDiff(float a, float b) { return std::fabs(a - b) / (1e-30f + std::fmax(std::fabs(a), std::fabs(b))); }
+
+}  // namespace hc_test
+
+void testQwen4HcKernels() {
+    using namespace hc_test;
+    // E 8 (one partial per stream) and E 2048 = Qwen4-35B-A3B (8 strided partials per thread); merged and split inject forms
+    for (const int E : {8, 2048}) {
+        constexpr int HC = 4, R = 3, N = 3;
+        const float eps = 1e-6f;
+        Lcg g{static_cast<std::uint64_t>(4242 + E)};
+        const std::vector<float> gamma = fill(g, static_cast<std::size_t>(HC) * E, 0.5f, 1.0f);
+        const std::vector<float> down = fill(g, static_cast<std::size_t>(R) * HC * E, 0.05f);
+        const std::vector<float> injw = fill(g, static_cast<std::size_t>(HC) * HC * E, 0.05f);
+        const std::vector<float> up = fill(g, static_cast<std::size_t>(HC) * E * R, 2.0f);
+        std::vector<float> di(down);
+        di.insert(di.end(), injw.begin(), injw.end());
+        std::vector<float> res = fill(g, static_cast<std::size_t>(N) * HC * E, 3.0f);
+        const std::vector<float> res0(res);
+        const std::vector<float> blk = fill(g, static_cast<std::size_t>(N) * E, 2.0f);
+        const std::vector<float> inj_prev = fill(g, static_cast<std::size_t>(N) * HC, 2.0f);
+        const std::size_t W = static_cast<std::size_t>(HC) * E;
+
+        // 1. combine (op 1, no norm) == hc::combine per row (bitwise)
+        std::vector<float> xn(N * W, 0.f), ref(res0);
+        twinCombNorm(res, blk, inj_prev, nullptr, xn, N, E, HC, 1, eps);
+        for (int t = 0; t < N; ++t) whirl::hc::combine(ref.data() + t * W, blk.data() + static_cast<std::size_t>(t) * E, inj_prev.data() + t * HC, HC, E);
+        check(std::memcmp(res.data(), ref.data(), N * W * 4) == 0, E == 8 ? "hc kernels: hc_comb_norm op 1 == hc::combine (bitwise, E 8)" : "hc kernels: hc_comb_norm op 1 == hc::combine (bitwise, E 2048)");
+
+        // 2. combine fused with the next norm: the residual is the same bits as without the norm; the norm == normGrouped
+        std::vector<float> res_f(res0), xn_f(N * W, 0.f), xn_ref(N * W, 0.f);
+        twinCombNorm(res_f, blk, inj_prev, gamma.data(), xn_f, N, E, HC, 1, eps);
+        float worst = 0.f;
+        for (int t = 0; t < N; ++t) whirl::hc::normGrouped(ref.data() + t * W, gamma.data(), HC, static_cast<std::uint32_t>(E), eps, xn_ref.data() + t * W);
+        for (std::size_t i = 0; i < N * W; ++i) worst = std::fmax(worst, relDiff(xn_f[i], xn_ref[i]));
+        std::printf("  hc kernels E %d: grouped norm max rel diff vs normGrouped %.3g\n", E, static_cast<double>(worst));
+        check(std::memcmp(res_f.data(), ref.data(), N * W * 4) == 0, "hc kernels: hc_comb_norm fused norm leaves the combined residual bitwise");
+        check(worst <= 1e-5f, "hc kernels: hc_comb_norm grouped norm == hc::normGrouped (rel 1e-5)");
+
+        // 3. init (op 2) == hc::init (bitwise), and norm-only (op 0) of it == normGrouped
+        {
+            std::vector<float> r2(N * W, -5.f), x2(N * W, 0.f), rr(N * W, 0.f);
+            twinCombNorm(r2, blk, inj_prev, nullptr, x2, N, E, HC, 2, eps);
+            for (int t = 0; t < N; ++t) whirl::hc::init(blk.data() + static_cast<std::size_t>(t) * E, HC, static_cast<std::uint32_t>(E), rr.data() + t * W);
+            check(std::memcmp(r2.data(), rr.data(), N * W * 4) == 0, "hc kernels: hc_comb_norm op 2 == hc::init (bitwise)");
+        }
+
+        // 4. the whole mixer per row, both inject forms: twin norm -> hc::dot (stands for the down / up matmul) -> hc_lo twin
+        // -> hc_gate_mean twin == hc::mix (rel 5e-5, carried from the norm's order)
+        for (const bool merged : {true, false}) {
+            whirl::hc::MixW w;
+            w.hc = HC;
+            w.E = static_cast<std::uint32_t>(E);
+            w.rank = R;
+            w.eps = eps;
+            w.norm = gamma.data();
+            w.up = up.data();
+            if (merged) w.down_inject = di.data();
+            else {
+                w.down = down.data();
+                w.inject = injw.data();
+            }
+            std::vector<float> xk(N * W, 0.f), rk(res0), lo(static_cast<std::size_t>(N) * (R + HC)), gsplit(static_cast<std::size_t>(N) * HC),
+                loa(static_cast<std::size_t>(N) * R), inj(static_cast<std::size_t>(N) * HC, -9.f), gate(N * W), mixed(static_cast<std::size_t>(N) * E);
+            twinCombNorm(rk, blk, inj_prev, gamma.data(), xk, N, E, HC, 0, eps);
+            const int nlo = merged ? R + HC : R;
+            for (int t = 0; t < N; ++t) {
+                whirl::hc::dot(merged ? di.data() : down.data(), xk.data() + t * W, static_cast<std::uint32_t>(W), static_cast<std::uint32_t>(nlo), lo.data() + static_cast<std::size_t>(t) * nlo);
+                if (!merged) whirl::hc::dot(injw.data(), xk.data() + t * W, static_cast<std::uint32_t>(W), HC, gsplit.data() + static_cast<std::size_t>(t) * HC);
+            }
+            twinLo(lo, loa, merged ? lo.data() + R : gsplit.data(), inj.data(), N, nlo, R, HC, merged ? nlo : HC);
+            for (int t = 0; t < N; ++t) whirl::hc::dot(up.data(), loa.data() + static_cast<std::size_t>(t) * R, R, static_cast<std::uint32_t>(W), gate.data() + t * W);
+            twinGateMean(xk, gate, mixed, N, E, HC);
+            float wm = 0.f, wi = 0.f;
+            for (int t = 0; t < N; ++t) {
+                std::vector<float> m(E), ij(HC);
+                whirl::hc::mix(w, res0.data() + t * W, m.data(), ij.data());
+                for (int e = 0; e < E; ++e) wm = std::fmax(wm, std::fabs(mixed[static_cast<std::size_t>(t) * E + e] - m[e]) / (1.f + std::fabs(m[e])));
+                for (int s = 0; s < HC; ++s) wi = std::fmax(wi, std::fabs(inj[static_cast<std::size_t>(t) * HC + s] - ij[s]) / (1.f + std::fabs(ij[s])));
+            }
+            std::printf("  hc kernels E %d %s: mixer max diff mixed %.3g inject %.3g\n", E, merged ? "merged" : "split", static_cast<double>(wm), static_cast<double>(wi));
+            check(wm <= 5e-5f && wi <= 5e-5f, merged ? "hc kernels: mixer (merged down_inject) == hc::mix" : "hc kernels: mixer (split down + inject) == hc::mix");
+            // with xn bitwise equal to normGrouped, the lo / gate-mean twins reproduce hc::mix bit for bit
+            if (E == 8 && merged) {
+                std::vector<float> xr(W), lo1(R + HC), loa1(R), inj1(HC), g1(W), m1(E), mref(E), ijref(HC);
+                whirl::hc::normGrouped(res0.data(), gamma.data(), HC, static_cast<std::uint32_t>(E), eps, xr.data());
+                whirl::hc::dot(di.data(), xr.data(), static_cast<std::uint32_t>(W), R + HC, lo1.data());
+                twinLo(lo1, loa1, lo1.data() + R, inj1.data(), 1, R + HC, R, HC, R + HC);
+                whirl::hc::dot(up.data(), loa1.data(), R, static_cast<std::uint32_t>(W), g1.data());
+                twinGateMean(xr, g1, m1, 1, E, HC);
+                whirl::hc::mix(w, res0.data(), mref.data(), ijref.data());
+                check(std::memcmp(m1.data(), mref.data(), E * 4) == 0 && std::memcmp(inj1.data(), ijref.data(), HC * 4) == 0,
+                      "hc kernels: hc_lo + hc_gate_mean twins == hc::mix given the same norm (bitwise)");
+            }
+        }
+        // 5. head mixer form: no inject output (inj null) leaves the scatter weights alone; a layer mixer without inject
+        // weights writes zeros
+        {
+            std::vector<float> lo = fill(g, static_cast<std::size_t>(N) * R), loa(static_cast<std::size_t>(N) * R), inj(static_cast<std::size_t>(N) * HC, -3.f);
+            twinLo(lo, loa, nullptr, nullptr, N, R, R, HC, HC);
+            bool kept = true;
+            for (float v : inj) kept = kept && v == -3.f;
+            twinLo(lo, loa, nullptr, inj.data(), N, R, R, HC, HC);
+            bool zeros = true;
+            for (float v : inj) zeros = zeros && v == 0.f;
+            check(kept && zeros, "hc kernels: hc_lo without inject source: head form untouched, layer form zeros");
+        }
+    }
+}

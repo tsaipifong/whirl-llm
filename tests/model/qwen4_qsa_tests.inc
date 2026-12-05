@@ -278,7 +278,7 @@ void testQwen4Qsa() {
         plain.q4.qsa = false;
         const std::uint32_t B = 64;
         const std::uint64_t W = c4.q4.hcWidth(c4.n_embd);
-        const std::uint64_t want = B * (W * 4 * 2 + std::max<std::uint64_t>(W, c4.q4.hc_count) * 4 + (c4.q4.hc_rank + c4.q4.hc_count) * 4ull + c4.n_embd * 4ull) +
+        const std::uint64_t want = B * (W * 4 * 2 + std::max<std::uint64_t>(W, c4.q4.hc_count) * 4 + (c4.q4.hc_rank + c4.q4.hc_count) * 4ull * 2 /* lo, then loa + inj */ + c4.n_embd * 4ull) +
                                    B * static_cast<std::uint64_t>(c4.q4.idx_dim) * 4;
         const std::uint64_t got = q::bufferBytes(c4, B, 1024, 1024) - q::bufferBytes(plain, B, 1024, 1024);
         check(got == want, "qsa: bufferBytes adds the hyper-connection buffers and the indexer key rows of a qwen4exp config");

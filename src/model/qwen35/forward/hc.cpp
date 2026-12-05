@@ -5,11 +5,16 @@
 // build_hc_mix / build_hc_combine (progress\v0252-qwen4-hc.PRIOR_ART.md section 1); the CPU reference is whirl/hc.h.
 // SPDX-License-Identifier: Apache-2.0
 //
-// PLUMBING ONLY (V1-160): the grouped norm and the down / inject / up GEMVs run on the existing kernels (rmsnorm with
-// row strides, matmul); the elementwise steps (scaleLo, gateMean, combine, init) run on the host through whirl/hc.h after
-// a stream sync - there is no HC kernel yet (V1-166). So a hyper-connection model never captures the decode graph
-// (run.cpp decodeStep). The blocks keep their "add into x" contract: x is zeroed before each block, so after it x holds
-// exactly the block output (0 + v is exact in f32). Not run on a GPU yet (the first run is V1-165).
+// v0252-qwen4-hcgpu (PLAN V1-166): everything on the device, no host copy and no sync of the streams between layers
+// (V1-160 read the streams back around every sub-block: 654 copies per decode token). Per sub-block: hc_comb_norm
+// (the previous combine fused with this mixer's grouped RMSNorm, as gufo HcCombine; the init of the streams is its op 2),
+// the down(/inject) matmul, hc_lo (scale, silu, inject split), the up matmul, hc_gate_mean (= llama.cpp
+// dsv4_hc_pre_gated); the combine is hc_comb_norm op 1 (= dsv4_hc_post). Kernels: kernels/gfx1151/hc_rows.hip, math
+// kernels/shared/hc_rows.h (progress\v0252-qwen4-hcgpu.PRIOR_ART.md). With WHIRL_Q4PROF on, the combine and the next norm
+// launch separately (same kernel, same arithmetic per element, so the same bits) to keep the hc.comb_* and hc.mix_*
+// stages apart. PLE (forward/ple.cpp) still reads the streams back at its one layer (not this item). The decode graph is
+// still not captured for qwen4exp (run.cpp decodeStep; a later item). The blocks keep their "add into x" contract: x is
+// zeroed before each block, so after it x holds exactly the block output (0 + v is exact in f32).
 
 #include "../forward_internal.h"
 
@@ -18,18 +23,6 @@
 #include "q4prof.h"     // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
 
 namespace whirl::qwen35 {
-
-namespace {
-
-void hcToHost(hip::Stream s, std::vector<float>& v, DevPtr src, u64 count) {
-    if (v.size() < count) v.resize(static_cast<std::size_t>(count));
-    hip::streamSync(s);
-    const auto t = q4prof::on() ? q4prof::Clock::now() : q4prof::Clock::time_point{};
-    hip::download(v.data(), src, static_cast<std::size_t>(count * 4));
-    q4prof::xfer(t);
-}
-
-}  // namespace
 
 void Context::hcToDev(DevPtr dst, const std::vector<float>& v, u64 count) {
     hip::streamSync(stream);
@@ -50,81 +43,58 @@ void Context::hcEnsure() {
     hcb.xn = alloc(B * W * 4);
     hcb.gate = alloc(B * std::max<u64>(W, cfg.q4.hc_count) * 4);
     hcb.lo = alloc(B * lo * 4);
+    hcb.loa = alloc(B * std::max<u64>(cfg.q4.hc_rank, 1) * 4);
+    hcb.inj = alloc(B * std::max<u64>(cfg.q4.hc_count, 1) * 4);
     hcb.zero = allocZero(B * cfg.n_embd * 4);
 }
 
 // The mixer over rows [0, n) of res ([n][hc E] f32 on the device) into out ([n][E] f32 on the device); keep_inject: the
-// [n][hc] scatter weights (already * 1/hc) into hcb.h_inj (the layer mixers; the head mixers have none).
-void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool keep_inject) {
+// [n][hc] scatter weights (already * 1/hc) into hcb.inj (the layer mixers; the head mixers have none). normed: hcb.xn
+// already holds w's grouped norm of these rows (written by the hcCombine before it). Device only: no copy, no sync.
+void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool keep_inject, bool normed) {
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
     const u32 R = cfg.q4.hc_rank;
-    const u64 W = cfg.q4.hcWidth(E);
     if (w.norm == 0 || w.up.ptr == 0 || (w.down.ptr == 0 && w.down_inject.ptr == 0)) throw ModelError("HcUnsupported", "hyper-connection mixer not bound");
     q4prof::subBegin(stream);
-    // grouped RMSNorm: one rmsnorm per stream over the [n][hc][E] rows (row stride hc E), each with its own gamma
-    for (u32 s = 0; s < HC; ++s)
-        rmsnorm(res + static_cast<u64>(s) * E * 4, w.norm + static_cast<u64>(s) * E * 4, hcb.xn + static_cast<u64>(s) * E * 4, E, n,
-                static_cast<u32>(W), static_cast<u32>(W));
+    // hcb.xn / hcb.loa are rewritten by kernels below (or by the combine before): the conversion caches keyed by pointer are stale
+    xq_src = 0;
+    x16_src = 0;
+    if (!normed)
+        hip::launch(k.hc_comb_norm, D(n, HC), D(256), 0, stream, res, DevPtr{0}, DevPtr{0}, w.norm, hcb.xn, I(E), I(HC), I(0), cfg.eps);
     const bool merged = w.down_inject.ptr != 0;
     const u32 nlo = merged ? R + HC : R;
     matmul(merged ? w.down_inject : w.down, hcb.xn, hcb.lo, n, false);
-    q4prof::sub(stream, q4prof::mix_gpu_down);
-    hcToHost(stream, hcb.h_lo, hcb.lo, static_cast<u64>(n) * nlo);
     const bool split_inj = keep_inject && !merged && w.inject.ptr != 0;
-    if (split_inj) {
-        matmul(w.inject, hcb.xn, hcb.gate, n, false);
-        hcToHost(stream, hcb.h_gate, hcb.gate, static_cast<u64>(n) * HC);
-    }
-    if (hcb.h_loa.size() < static_cast<std::size_t>(n) * R) hcb.h_loa.resize(static_cast<std::size_t>(n) * R);
-    if (keep_inject && hcb.h_inj.size() < static_cast<std::size_t>(n) * HC) hcb.h_inj.resize(static_cast<std::size_t>(n) * HC);
-    for (u32 t = 0; t < n; ++t) {
-        float* lo = hcb.h_lo.data() + static_cast<std::size_t>(t) * nlo;
-        hc::scaleLo(lo, R, merged ? HC : 0, HC);
-        std::copy(lo, lo + R, hcb.h_loa.data() + static_cast<std::size_t>(t) * R);
-        if (!keep_inject) continue;
-        float* injv = hcb.h_inj.data() + static_cast<std::size_t>(t) * HC;
-        if (merged) {
-            std::copy(lo + R, lo + R + HC, injv);
-        } else if (split_inj) {
-            std::copy(hcb.h_gate.data() + static_cast<std::size_t>(t) * HC, hcb.h_gate.data() + static_cast<std::size_t>(t + 1) * HC, injv);
-            hc::scaleLo(injv, 0, HC, HC);
-        } else {
-            std::fill(injv, injv + HC, 0.0f);
-        }
-    }
-    hcToDev(hcb.lo, hcb.h_loa, static_cast<u64>(n) * R);
-    q4prof::sub(stream, q4prof::mix_lo_host);
-    matmul(w.up, hcb.lo, hcb.gate, n, false);
+    if (split_inj) matmul(w.inject, hcb.xn, hcb.gate, n, false);
+    q4prof::sub(stream, q4prof::mix_gpu_down);
+    // the inject part: the last HC values of a merged lo row, the split inject GEMV's [n][hc] in gate, or none (zeros)
+    const DevPtr inj_src = merged ? hcb.lo + static_cast<u64>(R) * 4 : split_inj ? hcb.gate : DevPtr{0};
+    const u32 inj_stride = merged ? nlo : HC;
+    hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
+                I(inj_stride));
+    xq_src = 0;
+    x16_src = 0;
+    q4prof::sub(stream, q4prof::mix_gpu_lo);
+    matmul(w.up, hcb.loa, hcb.gate, n, false);
     q4prof::sub(stream, q4prof::mix_gpu_up);
-    hcToHost(stream, hcb.h_xn, hcb.xn, static_cast<u64>(n) * W);
-    hcToHost(stream, hcb.h_gate, hcb.gate, static_cast<u64>(n) * W);
-    q4prof::sub(stream, q4prof::mix_readback);
-    if (hcb.h_x.size() < static_cast<std::size_t>(n) * E) hcb.h_x.resize(static_cast<std::size_t>(n) * E);
-    for (u32 t = 0; t < n; ++t)
-        hc::gateMean(hcb.h_xn.data() + static_cast<std::size_t>(t) * W, hcb.h_gate.data() + static_cast<std::size_t>(t) * W, HC, E,
-                     hcb.h_x.data() + static_cast<std::size_t>(t) * E);
-    q4prof::sub(stream, q4prof::mix_host);
-    hcToDev(out, hcb.h_x, static_cast<u64>(n) * E);
-    q4prof::sub(stream, q4prof::mix_upload);
+    hip::launch(k.hc_gate_mean, D((E + 255) / 256, n), D(256), 0, stream, hcb.xn, hcb.gate, out, I(E), I(HC));
+    if (out == xq_src) xq_src = 0;
+    if (out == x16_src) x16_src = 0;
+    q4prof::sub(stream, q4prof::mix_gpu_gate);
     mark(OpClass::misc);
 }
 
-// res[t][s] += x[t] * 2 sigmoid(inject[t][s]) for rows [0, n); x holds the block output (zeroed before the block).
-void Context::hcCombine(u32 n) {
+// op 1: res[t][s] += x[t] * 2 sigmoid(inj[t][s]) for rows [0, n) (x holds the block output, zeroed before the block);
+// op 2: res[t][s] = x[t] (the start of the streams). next != null: in the same launch also next's grouped norm of the
+// updated rows into hcb.xn (that mixer then runs with normed = true). Device only: no copy, no sync.
+void Context::hcCombine(u32 n, const HcMixW* next, int op) {
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
-    const u64 W = cfg.q4.hcWidth(E);
     q4prof::subBegin(stream);
-    hcToHost(stream, hcb.h_x, x, static_cast<u64>(n) * E);
-    hcToHost(stream, hcb.h_res, hcb.res, static_cast<u64>(n) * W);
-    q4prof::sub(stream, q4prof::comb_readback);
-    for (u32 t = 0; t < n; ++t)
-        hc::combine(hcb.h_res.data() + static_cast<std::size_t>(t) * W, hcb.h_x.data() + static_cast<std::size_t>(t) * E,
-                    hcb.h_inj.data() + static_cast<std::size_t>(t) * HC, HC, E);
-    q4prof::sub(stream, q4prof::comb_host);
-    hcToDev(hcb.res, hcb.h_res, static_cast<u64>(n) * W);
-    q4prof::sub(stream, q4prof::comb_upload);
+    hip::launch(k.hc_comb_norm, D(n, HC), D(256), 0, stream, hcb.res, x, hcb.inj, next != nullptr ? next->norm : DevPtr{0}, hcb.xn, I(E),
+                I(HC), I(op), cfg.eps);
+    q4prof::sub(stream, q4prof::comb_gpu);
     mark(OpClass::misc);
 }
 
@@ -135,30 +105,44 @@ void Context::runHc(u32 n) {
     if (cap_buf) throw ModelError("HcUnsupported", "DFlash2 layer-input capture on a hyper-connection model");
     if (!psegs.empty()) throw ModelError("HcUnsupported", "segmented prefill on a hyper-connection model");
     if (hc_layers.size() != layers.size()) throw ModelError("HcUnsupported", "hyper-connection weights not bound");
+    if (k.hc_comb_norm == nullptr || k.hc_lo == nullptr || k.hc_gate_mean == nullptr)
+        throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (gfx1151 only)");
     const bool qsa_on = qsa::qsaPath(cfg);
     q4prof::begin(stream, n);  // v0252-qwen4-prof: no-op unless WHIRL_Q4PROF
     if (qsa_on) qsaBegin(n);  // v0252-qwen4-qsa: rows past the dense limit are refused here, before any work
     hcEnsure();
     const u32 E = cfg.n_embd;
-    const u32 HC = cfg.q4.hc_count;
     const u64 W = cfg.q4.hcWidth(E);
+    // a combine fuses the next mixer's norm unless the stage timer must keep them apart, or PLE changes the streams in
+    // between (it runs before the mixers of layer ple_layer)
+    const bool fuse = !q4prof::on();
+    auto pleAt = [&](std::size_t i) { return cfg.q4.ple && i == cfg.q4.ple_layer; };
+    // the head mixer runs over all n rows when keep_hidden, else over the last row only: its norm then lands in xn row 0,
+    // which is the row a fused combine wrote only when n == 1
+    const bool head_fuse = fuse && (keep_hidden || n == 1);
+    auto nextOf = [&](std::size_t i) -> const HcMixW* {  // the mixer that follows the FFN combine of layer i
+        if (!fuse) return nullptr;
+        if (i + 1 < layers.size()) return pleAt(i + 1) ? nullptr : &hc_layers[i + 1].attn;
+        return head_fuse ? &hc_head : nullptr;
+    };
     xq_src = 0;
     x16_src = 0;
     hip::launch(k.get_rows[ti(tok_embd.ty)], D(8, n), D(128), 0, stream, tok_embd.ptr, tok_embd.row_bytes, ids, x, I(cfg.n_embd));
     if (n_inj > 0) injectRows();
     mark(OpClass::embed);
-    // the wide residual starts as hc copies of the embedding row
-    hcToHost(stream, hcb.h_x, x, static_cast<u64>(n) * E);
-    if (hcb.h_res.size() < static_cast<std::size_t>(n) * W) hcb.h_res.resize(static_cast<std::size_t>(n) * W);
-    for (u32 t = 0; t < n; ++t) hc::init(hcb.h_x.data() + static_cast<std::size_t>(t) * E, HC, E, hcb.h_res.data() + static_cast<std::size_t>(t) * W);
-    hcToDev(hcb.res, hcb.h_res, static_cast<u64>(n) * W);
+    // the wide residual starts as hc copies of the embedding row (on the device; with the first mixer's norm when fused)
+    const HcMixW* normed = layers.empty() ? (head_fuse ? &hc_head : nullptr) : (fuse && !pleAt(0) ? &hc_layers[0].attn : nullptr);
+    hcCombine(n, normed, 2);  // normed: the mixer whose grouped norm of hcb.res rows [0, n) hcb.xn holds
     q4prof::lap(stream, q4prof::embed_init);
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const Layer& L = layers[i];
         const HcLayerW& H = hc_layers[i];
-        if (cfg.q4.ple && i == cfg.q4.ple_layer) pleBlock(n);  // v0252-qwen4-ple: into hcb.res before this layer's mixers
+        if (pleAt(i)) {
+            pleBlock(n);  // v0252-qwen4-ple: into hcb.res before this layer's mixers
+            normed = nullptr;
+        }
         // token mixer: its input is the mixer output (no RMSNorm, no norm fusion), its output lands in the zeroed x
-        hcMixRows(H.attn, hcb.res, n, h, true);
+        hcMixRows(H.attn, hcb.res, n, h, true, normed == &H.attn);
         q4prof::lap(stream, q4prof::mix_attn);
         plainInput(h, n, fused(n));
         hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);
@@ -169,10 +153,11 @@ void Context::runHc(u32 n) {
         else
             gdnLayer(i, L.gdn, n, false);
         q4prof::lap(stream, L.kind == LayerKind::attn ? q4prof::attn : q4prof::gdn);
-        hcCombine(n);
+        normed = fuse ? &H.ffn : nullptr;
+        hcCombine(n, normed);
         q4prof::lap(stream, q4prof::comb_attn);
         // FFN / MoE: post_norm 0 = h already holds the input (ffn.cpp)
-        hcMixRows(H.ffn, hcb.res, n, h, true);
+        hcMixRows(H.ffn, hcb.res, n, h, true, normed == &H.ffn);
         q4prof::lap(stream, q4prof::mix_ffn);
         hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);
         if (L.moe)
@@ -180,11 +165,12 @@ void Context::runHc(u32 n) {
         else
             ffnBlock(0, L.ffn_gate, L.ffn_up, L.ffn_down, n);
         q4prof::lap(stream, q4prof::moe);
-        hcCombine(n);
+        normed = nextOf(i);
+        hcCombine(n, normed);
         q4prof::lap(stream, q4prof::comb_ffn);
     }
     // the head mixer replaces output_norm
-    if (keep_hidden) hcMixRows(hc_head, hcb.res, n, hn, false);
+    if (keep_hidden) hcMixRows(hc_head, hcb.res, n, hn, false, normed == &hc_head);
     if (keep_hidden && all_logits && n <= small_max) {
         head_phase = true;
         matmul(output, hn, logits, n, false);
@@ -193,7 +179,8 @@ void Context::runHc(u32 n) {
         q4prof::end(stream);
         return;
     }
-    hcMixRows(hc_head, hcb.res + static_cast<u64>(n - 1) * W * 4, 1, h, false);
+    // the last row only: xn row 0 holds its head norm only in a one-row forward (fused combine, or the mixer just above)
+    hcMixRows(hc_head, hcb.res + static_cast<u64>(n - 1) * W * 4, 1, h, false, n == 1 && (normed == &hc_head || keep_hidden));
     head_phase = true;
     matmul(output, h, logits, 1, false);
     head_phase = false;

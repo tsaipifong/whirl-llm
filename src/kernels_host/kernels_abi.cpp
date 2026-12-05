@@ -682,6 +682,9 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::spec_accept_relax_rows, "spec_accept_relax_rows"},  // v0252-e1fast (gfx1151 only)
         {&KernelTable::argmax_rows_to_mb, "argmax_rows_to_mb"},  // v0252-f1arg (gfx1201 only)
         {&KernelTable::argmax_rank_rows_to_mb, "argmax_rank_rows_to_mb"},  // v0252-f1arg (gfx1201 only)
+        {&KernelTable::hc_comb_norm, "hc_comb_norm"},  // v0252-qwen4-hcgpu (gfx1151 only): qwen4exp hyper-connection kernels
+        {&KernelTable::hc_lo, "hc_lo"},
+        {&KernelTable::hc_gate_mean, "hc_gate_mean"},
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     k.copy_rows_map = L.opt("copy_rows_map");
