@@ -38,6 +38,7 @@ src       src/model/qwen35/layer_subset.cpp
 # declared dependency sources
 src       src/model/qwen35/forward/run.cpp
 src       src/model/qwen35/forward/hc.cpp
+src       src/model/qwen35/forward/ple.cpp
 src       src/model/qwen35/forward/mtp_verify.cpp
 src       src/model/qwen35/forward/prefill.cpp
 src       src/model/qwen35/forward/vision_rows.cpp
@@ -85,6 +86,7 @@ hdr       include/whirl/dflash_policy.h
 hdr       include/whirl/dump.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/hc.h
+hdr       include/whirl/ple.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/gpu_select.h
 hdr       include/whirl/gpu_select.h

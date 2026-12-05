@@ -1,0 +1,505 @@
+// v0252-qwen4-ple (PLAN V1-161): the PLE n-gram embedding of qwen4exp - the CPU reference whirl/ple.h (gate, gated value,
+// grouped norm, dilated causal conv with its per-sequence state, injection into the hc residual, the history keyed by
+// position) against values computed here by plain loops written from the upstream formulas (llama.cpp b12969
+// src/models/qwen4exp.cpp build_ple :1442-1514, progress\v0252-qwen4-ple.PRIOR_ART.md section 1): the conv state carried
+// across calls equals one long call, batch prefill equals token by token, two interleaved sequences equal separate runs, a
+// rolled-back verify equals the straight run, the n-gram rows of split calls equal ngram::rowsOf of the whole sequence, and
+// the route (qwen35 / qwen35moe never take the PLE path). Optional: real weights and the llama.cpp reference dump.
+// Included by model_tests.cpp after qwen4_hc_tests.inc (uses Qwen4Tiny, TinyModel, hc_test::Lcg / fill / f16f, check).
+// SPDX-License-Identifier: Apache-2.0
+
+namespace ple_test {
+
+namespace P = whirl::ple;
+
+// The independent reference: a whole sequence of T tokens at once, [t][stream][elem] indexing, double sums, the conv over a
+// zero-padded array of every conv input (no state object).
+struct Ref {
+    int hc, E, K, dil;
+    double eps;
+    std::vector<double> gate, gated, conv, out;  // [T][hc], [T][W], [T][W], [T][W]
+    void run(int T, const std::vector<float>& key, const std::vector<float>& value, const std::vector<float>& res,
+             const std::vector<float>& nk, const std::vector<float>& nq, const std::vector<float>& nc, const std::vector<float>& w) {
+        const int W = hc * E;
+        auto rms = [&](const double* x, const float* g, double* y) {
+            for (int s = 0; s < hc; ++s) {
+                double ss = 0;
+                for (int e = 0; e < E; ++e) ss += x[s * E + e] * x[s * E + e];
+                const double r = 1.0 / std::sqrt(ss / E + eps);
+                for (int e = 0; e < E; ++e) y[s * E + e] = x[s * E + e] * r * g[s * E + e];
+            }
+        };
+        gate.assign(static_cast<std::size_t>(T) * hc, 0);
+        gated.assign(static_cast<std::size_t>(T) * W, 0);
+        conv.assign(static_cast<std::size_t>(T) * W, 0);
+        out.assign(static_cast<std::size_t>(T) * W, 0);
+        std::vector<double> xin(static_cast<std::size_t>(T) * W);  // the conv inputs of every token
+        std::vector<double> kd(W), qd(W), kn(W), qn(W);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < W; ++i) {
+                kd[i] = key[t * W + i];
+                qd[i] = res[t * W + i];
+            }
+            rms(kd.data(), nk.data(), kn.data());
+            rms(qd.data(), nq.data(), qn.data());
+            for (int s = 0; s < hc; ++s) {
+                double a = 0;
+                for (int e = 0; e < E; ++e) a += kn[s * E + e] * qn[s * E + e];
+                const double sc = a / std::sqrt(static_cast<double>(E));
+                const double mag = std::sqrt(std::max(std::fabs(sc), 1e-6));
+                const double sg = sc > 0 ? 1.0 : (sc < 0 ? -1.0 : 0.0);
+                gate[t * hc + s] = 1.0 / (1.0 + std::exp(-sg * mag));
+                for (int e = 0; e < E; ++e) gated[t * W + s * E + e] = value[t * E + e] * gate[t * hc + s];
+            }
+            rms(gated.data() + static_cast<std::size_t>(t) * W, nc.data(), xin.data() + static_cast<std::size_t>(t) * W);
+        }
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < W; ++i) {
+                double a = 0;
+                for (int k = 0; k < K; ++k) {
+                    const int src = t - (K - 1 - k) * dil;  // out[c, t] = sum_k w[k, c] x[c, t - (K-1-k) dil] (qwen4exp.cpp:1484)
+                    if (src >= 0) a += static_cast<double>(w[i * K + k]) * xin[static_cast<std::size_t>(src) * W + i];
+                }
+                conv[t * W + i] = a / (1.0 + std::exp(-a));
+                out[t * W + i] = res[t * W + i] + (gated[t * W + i] + conv[t * W + i]);
+            }
+    }
+};
+
+struct Case {
+    P::Dims d;
+    int T = 0;
+    std::vector<float> key, value, res, nk, nq, nc, w;
+    P::LayerW lw() const { return {nk.data(), nq.data(), nc.data(), w.data()}; }
+};
+
+Case makeCase(int T, std::uint64_t seed) {
+    Case c;
+    c.d.hc = 2;
+    c.d.E = 8;
+    c.d.kernel = 4;
+    c.d.dil = 3;
+    c.d.ngram = 3;
+    c.d.eps = 1e-6f;
+    c.T = T;
+    hc_test::Lcg g{seed};
+    const std::size_t W = c.d.W();
+    c.key = hc_test::fill(g, T * W);
+    c.value = hc_test::fill(g, static_cast<std::size_t>(T) * c.d.E, 2.0f);
+    c.res = hc_test::fill(g, T * W, 0.5f);
+    c.nk = hc_test::fill(g, W, 0.5f, 1.0f);
+    c.nq = hc_test::fill(g, W, 0.5f, 1.0f);
+    c.nc = hc_test::fill(g, W, 0.5f, 1.0f);
+    c.w = hc_test::fill(g, W * c.d.kernel);
+    return c;
+}
+
+std::vector<P::RowMeta> metas(int t0, int t1, std::uint32_t seq) {
+    std::vector<P::RowMeta> m;
+    for (int t = t0; t < t1; ++t) m.push_back({seq, t, 100 + t});
+    return m;
+}
+
+// runs rows [t0, t1) of case c on history h; res_out gets the updated rows
+void runSpan(const Case& c, int t0, int t1, std::vector<P::History>& h, std::vector<float>& res_out, P::Trace* tr = nullptr,
+             std::uint32_t seq = 0) {
+    const std::size_t W = c.d.W();
+    const std::vector<P::RowMeta> m = metas(t0, t1, seq);
+    std::copy(c.res.begin() + t0 * W, c.res.begin() + t1 * W, res_out.begin() + t0 * W);
+    P::applyRows(c.d, c.lw(), m, h, c.key.data() + t0 * W, c.value.data() + static_cast<std::size_t>(t0) * c.d.E,
+                 res_out.data() + t0 * W, tr);
+}
+
+std::vector<P::History> hist1(const P::Dims& d, std::size_t n = 1) {
+    std::vector<P::History> h(n);
+    for (auto& x : h) x.init(d);
+    return h;
+}
+
+double relErr(double got, double want) { return std::fabs(got - want) / std::max(1e-3, std::fabs(want)); }
+
+// ---- the reference dump comparison (optional, section 9 of testQwen4Ple)
+struct DumpT {
+    std::string file;
+    std::array<long long, 4> ne{};
+};
+
+// name -> its occurrences in order (one per ubatch: a chunked run writes each ubatch's rows separately)
+std::map<std::string, std::vector<DumpT>> readIndex(const std::string& dir) {
+    std::map<std::string, std::vector<DumpT>> m;
+    std::ifstream in(std::filesystem::path(widen(dir)) / "index.tsv");
+    std::string line;
+    std::getline(in, line);
+    while (std::getline(in, line)) {
+        std::istringstream ss(line);
+        std::string name, occ, op, ty;
+        DumpT t;
+        ss >> name >> occ >> op >> ty >> t.ne[0] >> t.ne[1] >> t.ne[2] >> t.ne[3] >> t.file;
+        if (ty == "f32") m[name].push_back(t);
+    }
+    return m;
+}
+
+// every occurrence of `name` concatenated (tokens are the slowest axis), exactly `want` floats
+std::vector<float> readDump(const std::string& dir, const std::map<std::string, std::vector<DumpT>>& ix, const std::string& name, std::size_t want) {
+    const auto it = ix.find(name);
+    if (it == ix.end()) throw std::runtime_error("dump has no " + name);
+    std::vector<float> v;
+    v.reserve(want);
+    for (const DumpT& t : it->second) {
+        const std::size_t cnt = static_cast<std::size_t>(t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+        const std::size_t at = v.size();
+        v.resize(at + cnt);
+        std::ifstream in(std::filesystem::path(widen(dir)) / t.file, std::ios::binary);
+        in.read(reinterpret_cast<char*>(v.data() + at), static_cast<std::streamsize>(cnt * 4));
+        if (static_cast<std::size_t>(in.gcount()) != cnt * 4) throw std::runtime_error(name + ": short read");
+    }
+    if (v.size() != want) throw std::runtime_error(name + ": " + std::to_string(v.size()) + " values, expected " + std::to_string(want));
+    return v;
+}
+
+// max |a - b|, max |b| and max elementwise |a - b| / max(|b|, floor) over n values
+struct Diff {
+    double max_abs = 0, max_ref = 0, max_rel = 0;
+    std::size_t n = 0, equal = 0;
+    void add(double a, double b, double floor = 1e-6) {
+        const double d = std::fabs(a - b);
+        max_abs = std::max(max_abs, d);
+        max_ref = std::max(max_ref, std::fabs(b));
+        max_rel = std::max(max_rel, d / std::max(std::fabs(b), floor));
+        ++n;
+        equal += a == b ? 1 : 0;
+    }
+    void print(const char* what) const {
+        std::printf("  ple dump: %-44s n=%zu bitwise-equal=%zu max_abs=%.3e max|ref|=%.3e normwise=%.3e max_rel=%.3e\n", what, n,
+                    equal, max_abs, max_ref, max_ref > 0 ? max_abs / max_ref : 0.0, max_rel);
+    }
+};
+
+void qwen4PleDump(const std::string& gpath, const std::string& npath, const std::string& dir) {
+    namespace N = whirl::ngram;
+    const gguf::File f = gguf::File::open(gpath);
+    const q::Config cfg = q::Config::fromGguf(f);
+    if (!P::plePath(cfg)) throw std::runtime_error("the model has no PLE layer");
+    const P::Dims d = P::dimsOf(cfg);
+    const std::uint32_t E = d.E, W = d.W(), L = cfg.q4.ple_layer;
+    const N::HashParams hp = N::hashParamsOf(cfg.q4);
+    const N::Table tb = N::Table::open(npath, hp);
+    std::vector<std::int64_t> toks;
+    {
+        std::ifstream in(std::filesystem::path(widen(dir)) / "tokens.txt");
+        long long t = 0;
+        while (in >> t) toks.push_back(t);
+    }
+    const std::size_t T = toks.size();
+    if (T == 0) throw std::runtime_error("no tokens.txt");
+    const auto ix = readIndex(dir);
+    const std::string sL = std::to_string(L), sP = std::to_string(L - 1);
+    std::printf("  ple dump: %s, %zu tokens, PLE layer %u, table %s (%s), E %u, hc %u, K %u, dil %u\n", dir.c_str(), T, L,
+                tb.info().base.c_str(), std::string(gguf::typeName(tb.info().type)).c_str(), E, d.hc, d.kernel, d.dil);
+    // the rows: ours (rowsOf + Table::fetch, Q8_0 decoded) against ple_embd (llama.cpp's get_rows of the same table)
+    // through the forward's row source (ngram::TableSource, ple::tableRows with the history), checked against rowsOf
+    const N::TableSource src(hp, tb);
+    std::vector<P::RowMeta> m;
+    for (std::size_t t = 0; t < T; ++t) m.push_back({0, static_cast<std::int64_t>(t), toks[t]});
+    std::vector<std::uint32_t> rows(T * src.heads());
+    {
+        std::vector<P::History> h0(1);
+        h0[0].init(d);
+        P::tableRows(d, m, h0, src.heads(),
+                     [&](std::int64_t t, std::span<const std::int64_t> prev, std::span<std::uint32_t> out) { src.rowsAt(t, prev, out); },
+                     rows.data());
+    }
+    check(rows == N::rowsOf(hp, toks), "ple dump: tableRows through TableSource equals rowsOf");
+    std::vector<float> emb(T * E);
+    src.fetch(rows, emb);
+    const std::vector<float> emb_ll = readDump(dir, ix, "ple_embd", T * E);
+    Diff de;
+    for (std::size_t i = 0; i < emb.size(); ++i) de.add(emb[i], emb_ll[i]);
+    de.print("ple_embd (rows + Q8_0 decode)");
+    check(de.equal == de.n, "ple dump: our n-gram rows and Q8_0 decode equal llama.cpp's ple_embd bitwise");
+    // weights at their offsets
+    std::ifstream in(std::filesystem::path(widen(gpath)), std::ios::binary);
+    auto tensorOf = [&](const std::string& n) {
+        const gguf::TensorInfo* t = f.tensor(n);
+        if (t == nullptr) throw std::runtime_error("missing " + n);
+        return t;
+    };
+    auto readF32 = [&](const std::string& n) {
+        const gguf::TensorInfo* t = tensorOf(n);
+        if (t->type != gguf::GgmlType::f32) throw std::runtime_error(n + ": not f32");
+        std::vector<float> v(t->nbytes() / 4);
+        in.seekg(static_cast<std::streamoff>(f.absOffset(*t)));
+        in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(t->nbytes()));
+        return v;
+    };
+    auto readMat = [&](const std::string& n, std::uint32_t cols, std::uint32_t nrows) {
+        const gguf::TensorInfo* t = tensorOf(n);
+        std::vector<std::uint8_t> raw(t->nbytes());
+        in.seekg(static_cast<std::streamoff>(f.absOffset(*t)));
+        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        const std::size_t rb = raw.size() / nrows;
+        std::vector<float> v(static_cast<std::size_t>(nrows) * cols);
+        for (std::uint32_t r = 0; r < nrows; ++r) N::decodeRow(t->type, raw.data() + r * rb, cols, v.data() + static_cast<std::size_t>(r) * cols);
+        return v;
+    };
+    const std::string pre = "blk." + sL + ".";
+    const std::vector<float> nk = readF32(pre + "ple_norm_key.weight"), nq = readF32(pre + "ple_norm_query.weight"),
+                             nc = readF32(pre + "ple_norm_conv.weight"), cw = readF32(pre + "ple_conv1d.weight");
+    const std::vector<float> wk = readMat(pre + "ple_key.weight", E, W), wv = readMat(pre + "ple_value.weight", E, E);
+    const P::LayerW lw{nk.data(), nq.data(), nc.data(), cw.data()};
+    // our f32 GEMVs against llama.cpp's (which quantizes the activations to 8 bits per 32-block first): the derived bound per
+    // output is sum_j |w_j| * d_blk(j) / 2 with d_blk = max|x| of the block / 127 (the activation rounding alone)
+    std::vector<float> key(T * W), val(T * E);
+    const std::vector<float> key_ll = readDump(dir, ix, "ple_key_mm-" + sL, T * W), val_ll = readDump(dir, ix, "ple_value_mm-" + sL, T * E);
+    auto gemv = [&](const std::vector<float>& w, std::uint32_t nrows, std::vector<float>& y, const std::vector<float>& yll, const char* what) {
+        Diff df;
+        std::size_t within = 0;
+        double worst = 0;
+        for (std::size_t t = 0; t < T; ++t) {
+            const float* x = emb.data() + t * E;
+            std::vector<double> half(E);
+            for (std::uint32_t b = 0; b < E; b += 32) {
+                float amax = 0;
+                for (std::uint32_t j = b; j < b + 32; ++j) amax = std::max(amax, std::fabs(x[j]));
+                for (std::uint32_t j = b; j < b + 32; ++j) half[j] = amax / 127.0 / 2.0;
+            }
+            for (std::uint32_t r = 0; r < nrows; ++r) {
+                const float* wr = w.data() + static_cast<std::size_t>(r) * E;
+                float a = 0;
+                double bound = 0;
+                for (std::uint32_t j = 0; j < E; ++j) {
+                    a += wr[j] * x[j];
+                    bound += std::fabs(wr[j]) * half[j];
+                }
+                y[t * nrows + r] = a;
+                const double dd = std::fabs(static_cast<double>(a) - yll[t * nrows + r]);
+                within += dd <= bound ? 1 : 0;
+                worst = std::max(worst, bound > 0 ? dd / bound : 0.0);
+                df.add(a, yll[t * nrows + r]);
+            }
+        }
+        df.print(what);
+        std::printf("  ple dump: %-44s within the 8-bit activation bound: %zu / %zu, worst |diff| / bound = %.3f\n", what, within, df.n, worst);
+    };
+    gemv(wk, W, key, key_ll, "ple_key GEMV (ours f32 vs llama.cpp)");
+    gemv(wv, E, val, val_ll, "ple_value GEMV (ours f32 vs llama.cpp)");
+    // the residual entering the PLE block = layer L-1's output
+    const std::vector<float> res_in = readDump(dir, ix, "l_last-" + sP, T * W);
+    const std::vector<float> gate_ll = readDump(dir, ix, "ple_gate-" + sL, T * d.hc), gated_ll = readDump(dir, ix, "ple_gated_value-" + sL, T * W),
+                             conv_ll = readDump(dir, ix, "ple_conv_out-" + sL, T * W);
+    // (a) llama.cpp's own GEMV outputs as inputs: isolates the elementwise ops; (b) the whole CPU reference from the rows
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<P::History> h(1);
+        h[0].init(d);
+        std::vector<float> res = res_in;
+        P::Trace tr;
+        P::applyRows(d, lw, m, h, pass == 0 ? key_ll.data() : key.data(), pass == 0 ? val_ll.data() : val.data(), res.data(), &tr);
+        Diff dg, dv, dc, dr;
+        for (std::size_t i = 0; i < T * d.hc; ++i) dg.add(tr.gate[i], gate_ll[i]);
+        for (std::size_t i = 0; i < T * W; ++i) {
+            dv.add(tr.gated[i], gated_ll[i]);
+            dc.add(tr.conv_out[i], conv_ll[i]);
+            dr.add(res[i], res_in[i] + (gated_ll[i] + conv_ll[i]));
+        }
+        const char* tag = pass == 0 ? "[llama GEMV in]" : "[ours from rows]";
+        dg.print((std::string("ple_gate ") + tag).c_str());
+        dv.print((std::string("ple_gated_value ") + tag).c_str());
+        dc.print((std::string("ple_conv_out ") + tag).c_str());
+        dr.print((std::string("residual after PLE ") + tag).c_str());
+        check(std::isfinite(dr.max_abs), std::string("ple dump: CPU reference finite ") + tag);
+    }
+}
+
+}  // namespace ple_test
+
+static void testQwen4Ple() {
+    using namespace ple_test;
+    const int T = 14;
+    const Case c = makeCase(T, 4242);
+    const std::size_t W = c.d.W();
+
+    // 1. the whole forward against the independent loop (gate, gated value, conv out, the injected residual)
+    {
+        std::vector<P::History> h = hist1(c.d);
+        std::vector<float> res(c.res.size());
+        P::Trace tr;
+        runSpan(c, 0, T, h, res, &tr);
+        Ref r{static_cast<int>(c.d.hc), static_cast<int>(c.d.E), static_cast<int>(c.d.kernel), static_cast<int>(c.d.dil), c.d.eps, {}, {}, {}, {}};
+        r.run(T, c.key, c.value, c.res, c.nk, c.nq, c.nc, c.w);
+        double eg = 0, ev = 0, ec = 0, eo = 0;
+        for (std::size_t i = 0; i < r.gate.size(); ++i) eg = std::max(eg, relErr(tr.gate[i], r.gate[i]));
+        for (std::size_t i = 0; i < r.gated.size(); ++i) {
+            ev = std::max(ev, relErr(tr.gated[i], r.gated[i]));
+            ec = std::max(ec, relErr(tr.conv_out[i], r.conv[i]));
+            // the sum res + (g + c) can cancel: relative to the operands' magnitude (two f32 adds on top of g / c's own error)
+            const std::size_t t = i / W, j = i % W;
+            const double mag = std::fabs(c.res[i]) + std::fabs(r.gated[t * W + j]) + std::fabs(r.conv[t * W + j]);
+            eo = std::max(eo, std::fabs(res[i] - r.out[i]) / std::max(1e-3, mag));
+        }
+        check(eg < 1e-5 && ev < 1e-5, "ple: gate and gated value match the upstream formula (rel " + std::to_string(eg) + ", " + std::to_string(ev) + ")");
+        check(ec < 1e-5, "ple: dilated causal conv out matches the zero-padded loop (rel " + std::to_string(ec) + ")");
+        check(eo < 1e-5, "ple: injected residual res + (gated + conv) matches (rel " + std::to_string(eo) + ")");
+        // the conv reached back hist() rows: token hist() is the first with every tap present (its output differs from a
+        // run without history), so the state is really read
+        bool any_nonzero = false;
+        for (std::size_t i = 0; i < W; ++i) any_nonzero = any_nonzero || tr.conv_out[(c.d.hist()) * W + i] != 0.0f;
+        check(any_nonzero, "ple: conv output after hist() rows is not zero");
+    }
+
+    // 2. the conv state carried across two calls equals one long call (bitwise); 3. token by token equals the batch
+    {
+        std::vector<float> one(c.res.size()), two(c.res.size()), tok(c.res.size());
+        auto h1 = hist1(c.d), h2 = hist1(c.d), h3 = hist1(c.d);
+        runSpan(c, 0, T, h1, one);
+        runSpan(c, 0, 5, h2, two);
+        runSpan(c, 5, T, h2, two);
+        for (int t = 0; t < T; ++t) runSpan(c, t, t + 1, h3, tok);
+        check(std::memcmp(one.data(), two.data(), one.size() * 4) == 0, "ple: conv state across two calls equals one call (bitwise)");
+        check(std::memcmp(one.data(), tok.data(), one.size() * 4) == 0, "ple: token-by-token decode equals the batch prefill (bitwise)");
+    }
+
+    // 4. two sequences interleaved in one batch equal separate runs (each its own history)
+    {
+        Case c2 = makeCase(T, 99);  // other inputs, the same layer weights
+        c2.nk = c.nk;
+        c2.nq = c.nq;
+        c2.nc = c.nc;
+        c2.w = c.w;
+        std::vector<float> sep1(c.res.size()), sep2(c2.res.size());
+        auto ha = hist1(c.d), hb = hist1(c.d);
+        runSpan(c, 0, T, ha, sep1);
+        runSpan(c2, 0, T, hb, sep2);
+        // batch: rows alternate seq 0 (case c) and seq 1 (case c2)
+        auto hh = hist1(c.d, 2);
+        std::vector<P::RowMeta> m;
+        std::vector<float> key, val, res;
+        for (int t = 0; t < T; ++t)
+            for (std::uint32_t s = 0; s < 2; ++s) {
+                const Case& cc = s == 0 ? c : c2;
+                m.push_back({s, t, 7});
+                key.insert(key.end(), cc.key.begin() + t * W, cc.key.begin() + (t + 1) * W);
+                val.insert(val.end(), cc.value.begin() + t * c.d.E, cc.value.begin() + (t + 1) * c.d.E);
+                res.insert(res.end(), cc.res.begin() + t * W, cc.res.begin() + (t + 1) * W);
+            }
+        P::applyRows(c.d, c.lw(), m, hh, key.data(), val.data(), res.data());
+        bool same = true;
+        for (int t = 0; t < T; ++t) {
+            same = same && std::memcmp(res.data() + (2 * t) * W, sep1.data() + t * W, W * 4) == 0;
+            same = same && std::memcmp(res.data() + (2 * t + 1) * W, sep2.data() + t * W, W * 4) == 0;
+        }
+        check(same, "ple: two interleaved sequences equal separate runs (bitwise)");
+    }
+
+    // 5. a verify that kept only some rows: rows 0..5, then a verify of rows 6..10 whose rows 7..10 are garbage, then the
+    // real rows 7..13 from position 7 -> equals the straight run (the history is keyed by position)
+    {
+        std::vector<float> straight(c.res.size()), rolled(c.res.size());
+        auto hs = hist1(c.d), hr = hist1(c.d);
+        runSpan(c, 0, T, hs, straight);
+        runSpan(c, 0, 6, hr, rolled);
+        Case bad = c;
+        hc_test::Lcg g{31337};
+        for (int t = 7; t < 11; ++t)
+            for (std::size_t i = 0; i < W; ++i) bad.key[t * W + i] = g.next() * 3.0f;
+        std::vector<float> scratch(c.res.size());
+        runSpan(bad, 6, 11, hr, scratch);
+        std::copy(scratch.begin() + 6 * W, scratch.begin() + 7 * W, rolled.begin() + 6 * W);  // row 6 was accepted
+        runSpan(c, 7, T, hr, rolled);
+        check(std::memcmp(straight.data(), rolled.data(), straight.size() * 4) == 0, "ple: restart inside a verify equals the straight run (bitwise)");
+        // a position never written reads as zero / no token
+        P::History e;
+        e.init(c.d);
+        check(e.row(3) == nullptr && e.tok(3) == P::History::kNone && e.row(-1) == nullptr, "ple: missing history reads as zero row / no token");
+        // after clear() the old rows are gone
+        hr.front().clear();
+        check(hr.front().row(12) == nullptr && hr.front().tok(12) == P::History::kNone, "ple: History::clear drops every entry");
+    }
+
+    // 6. gate edge cases: zero key -> score 0 -> sgn 0 -> sigmoid(0) = 0.5 exactly; a tiny score is clamped to 1e-6 first
+    {
+        P::Dims d = c.d;
+        std::vector<float> key(W, 0.0f), gt(d.hc);
+        P::gate(d, c.lw(), key.data(), c.res.data(), gt.data());
+        check(gt[0] == 0.5f && gt[1] == 0.5f, "ple: gate of a zero score is exactly 0.5");
+    }
+
+    // 7. n-gram rows through the history: split calls equal ngram::rowsOf of the whole sequence; a rolled-back verify too
+    {
+        const Qwen4Tiny m;
+        const std::vector<std::uint8_t> img = m.build();
+        const q::Config cfg = q::Config::fromGguf(gguf::File::parse(img));
+        const whirl::ngram::HashParams hp = whirl::ngram::hashParamsOf(cfg.q4);
+        const P::Dims d = P::dimsOf(cfg);
+        std::vector<std::int64_t> toks = {3, 4, 10, 5, 6, 7, 10, 10, 8, 9, 2, 1};
+        const std::vector<std::uint32_t> whole = whirl::ngram::rowsOf(hp, toks);
+        auto rowsAt = [&](std::int64_t t, std::span<const std::int64_t> prev, std::span<std::uint32_t> out) {
+            whirl::ngram::rowsAt(hp, t, prev, out);
+        };
+        const std::uint32_t H = hp.heads();
+        auto hh = hist1(d);
+        std::vector<std::uint32_t> got(toks.size() * H);
+        std::vector<P::RowMeta> m1, m2, bad;
+        for (int t = 0; t < 5; ++t) m1.push_back({0, t, toks[t]});
+        for (int t = 5; t < 9; ++t) bad.push_back({0, t, t == 5 ? toks[t] : 77});  // verify: row 5 right, 6..8 wrong drafts
+        for (int t = 6; t < static_cast<int>(toks.size()); ++t) m2.push_back({0, t, toks[t]});
+        std::vector<std::uint32_t> junk(bad.size() * H);
+        P::tableRows(d, m1, hh, H, rowsAt, got.data());
+        P::tableRows(d, bad, hh, H, rowsAt, junk.data());
+        std::copy(junk.begin(), junk.begin() + H, got.begin() + 5 * H);
+        P::tableRows(d, m2, hh, H, rowsAt, got.data() + 6 * H);
+        check(got == whole, "ple: n-gram rows of split calls (with a rolled-back verify) equal rowsOf of the whole sequence");
+        check(d.hc == 2 && d.E == 256 && d.kernel == 4 && d.dil == 3 && d.hist() == 9, "ple: dims from the config (dilation = n-gram size)");
+    }
+
+    // 8. the route: qwen4exp with ple.layers takes the PLE path; qwen35 / qwen35moe never; qwen4exp without ple.layers neither
+    {
+        const Qwen4Tiny m;
+        const std::vector<std::uint8_t> img = m.build();
+        check(P::plePath(q::Config::fromGguf(gguf::File::parse(img))), "ple: qwen4exp config with ple.layers takes the PLE path");
+        for (bool moe : {false, true}) {
+            const TinyModel t(moe);
+            const std::vector<std::uint8_t> im = t.build();
+            check(!P::plePath(q::Config::fromGguf(gguf::File::parse(im))), moe ? "ple: qwen35moe never takes the PLE path" : "ple: qwen35 never takes the PLE path");
+        }
+        Qwen4Tiny np;
+        np.arrays.erase("ple.layers");
+        for (const char* k : {"ple.ngram_size", "ple.heads_per_ngram", "ple.conv_kernel", "ple.eos_token_id", "ple.image_token_id",
+                              "embedding_length_per_layer_input"})
+            np.hp.erase(k);
+        for (const char* k : {"ple.layer_multipliers", "ple.head_offsets", "ple.head_vocab_sizes"}) np.arrays.erase(k);
+        np.makeTensors();
+        const std::vector<std::uint8_t> im2 = np.build();
+        bool ok = false;
+        try {
+            ok = !P::plePath(q::Config::fromGguf(gguf::File::parse(im2)));
+        } catch (const std::exception& e) {
+            ok = false;
+            std::printf("  ple: qwen4exp without ple keys did not parse: %s\n", e.what());
+        }
+        check(ok, "ple: qwen4exp without ple.layers never takes the PLE path");
+    }
+
+    // 9. optional: the llama.cpp b12969 reference dump (scratch\qwen4_ref\dump_*, run_dumps.bat) with our file and the Q8_0
+    // table: WHIRL_TEST_QWEN4_GGUF (main file), WHIRL_TEST_QWEN4_NGRAM (table), WHIRL_TEST_QWEN4_DUMP (one dump folder).
+    // Reads the PLE tensors at their offsets (~22 MB) and only the table rows the prompt hashes to; prints the measured
+    // differences (no threshold: the report compares them with the derived rounding); checks only that the inputs agree.
+    auto env = [](const char* k) {
+        char* p = nullptr;
+        std::size_t l = 0;
+        std::string v;
+        if (_dupenv_s(&p, &l, k) == 0 && p != nullptr) {
+            v = p;
+            std::free(p);
+        }
+        return v;
+    };
+    const std::string gpath = env("WHIRL_TEST_QWEN4_GGUF"), npath = env("WHIRL_TEST_QWEN4_NGRAM"), dpath = env("WHIRL_TEST_QWEN4_DUMP");
+    if (!gpath.empty() && !npath.empty() && !dpath.empty()) {
+        try {
+            qwen4PleDump(gpath, npath, dpath);
+        } catch (const std::exception& e) {
+            check(false, std::string("ple dump: ") + e.what());
+        }
+    }
+}

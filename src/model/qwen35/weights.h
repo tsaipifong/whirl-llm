@@ -110,6 +110,14 @@ struct HcLayerW {
     HcMixW attn, ffn;
 };
 
+// v0252-qwen4-ple (qwen4exp): the PLE block of layer cfg.q4.ple_layer (forward/ple.cpp, whirl/ple.h): key [hc E rows of E],
+// value [E rows of E], the three grouped-norm gammas [hc E] f32 and the depthwise conv [hc E][ple.conv_kernel] f32. Names:
+// blk.L.ple_key / ple_value / ple_norm_key / ple_norm_query / ple_norm_conv / ple_conv1d .weight (WeightLoader::pleBlock).
+struct PleW {
+    Mat key, value;
+    DevPtr norm_key = 0, norm_query = 0, norm_conv = 0, conv = 0;
+};
+
 struct MatList {
     std::array<Mat, 8> items{};
     std::size_t len = 0;
@@ -133,6 +141,8 @@ struct Weights {
     // trunk layer, and the head mixer output_hc_* that replaces output_norm (WeightLoader::hcTrunk)
     std::vector<HcLayerW> hc_layers;
     HcMixW hc_head;
+    // v0252-qwen4-ple: the PLE block's weights (unbound, key.ptr == 0, for qwen35 / qwen35moe and until the loader binds them)
+    PleW ple_w;
     // bytes uploaded per GGUF type (WeightLoader; a DFlash2 drafter's tensors are counted too)
     std::array<std::uint64_t, n_types> type_bytes{};
     // MXFP4 repack (WeightLoader::uploadMx, kernels::repackMxfp4Row): folded blocks that were rounded (tune.cpp log)

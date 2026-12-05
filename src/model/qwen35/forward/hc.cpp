@@ -135,6 +135,7 @@ void Context::runHc(u32 n) {
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const Layer& L = layers[i];
         const HcLayerW& H = hc_layers[i];
+        if (cfg.q4.ple && i == cfg.q4.ple_layer) pleBlock(n);  // v0252-qwen4-ple: into hcb.res before this layer's mixers
         // token mixer: its input is the mixer output (no RMSNorm, no norm fusion), its output lands in the zeroed x
         hcMixRows(H.attn, hcb.res, n, h, true);
         plainInput(h, n, fused(n));

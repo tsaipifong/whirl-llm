@@ -308,6 +308,18 @@
    "kernels.sample"
   ],
   [
+   "forward.ple",
+   "forward.dispatch"
+  ],
+  [
+   "forward.ple",
+   "forward.hc"
+  ],
+  [
+   "forward.ple",
+   "model.types"
+  ],
+  [
    "forward.prefill",
    "forward.dispatch"
   ],
@@ -682,6 +694,10 @@
   [
    "model.ngram",
    "contract.abi"
+  ],
+  [
+   "model.ngram",
+   "forward.ple"
   ],
   [
    "model.ngram",
