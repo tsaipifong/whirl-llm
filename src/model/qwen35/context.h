@@ -638,6 +638,23 @@ protected:
     void visCommit(std::uint32_t n);
     void visRowsCur(std::uint32_t n, std::uint32_t pos0);
     void injectRows();
+    // ---- v0252-qwen4-hc (forward/hc.cpp): the hyper-connection residual of a qwen4exp model (hc::hcPath(cfg)). Device:
+    // res / xn / gate [max_batch][hc E] f32 (gate also holds a split inject's [n][hc]), lo [max_batch][rank + hc], zero
+    // [max_batch][E] zeros (x is cleared from it before each block); allocated at the first runHc. Host: the round-trip
+    // copies of the elementwise steps (whirl/hc.h) until the HC kernels exist (V1-166).
+    struct HcBufs {
+        DevPtr res = 0, xn = 0, gate = 0, lo = 0, zero = 0;
+        std::vector<float> h_res, h_xn, h_gate, h_lo, h_loa, h_x, h_inj;
+    };
+    HcBufs hcb;
+    void runHc(std::uint32_t n);
+    void hcEnsure();
+    void hcMixRows(const HcMixW& w, DevPtr res, std::uint32_t n, DevPtr out, bool keep_inject);
+    void hcCombine(std::uint32_t n);
+    void hcToDev(DevPtr dst, const std::vector<float>& v, std::uint64_t count);
+    // a block input written straight into `in` (no norm in front: the hyper-connection mixer output): drop the conversion
+    // caches and, when quant (the fused / int8 decode path), quantize it into xq / xd as rmsnormQ8 would have (forward/dispatch.cpp)
+    void plainInput(DevPtr in, std::uint32_t n, bool quant);
 };
 
 }  // namespace whirl::qwen35

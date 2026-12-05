@@ -747,6 +747,19 @@ void Context::rmsnormQ8(DevPtr xin, DevPtr w, DevPtr out, u32 n) {
     mark(OpClass::norm);
 }
 
+// v0252-qwen4-hc: a block input with no norm in front (context.h). Only the hyper-connection forward calls it (runHc, and
+// ffnBlock / moeBlock with post_norm 0); the qwen35 path never does.
+void Context::plainInput(DevPtr in, u32 n, bool quant) {
+    xq_src = 0;
+    x16_src = 0;
+    if (!quant) return;
+    const u32 cnt = n * cfg.n_embd;
+    hip::launch(k.quantize_q8, D((cnt + 255) / 256), D(256), 0, stream, in, xq, xd, I(cnt));
+    xq_src = in;
+    xq_n = n;
+    mark(OpClass::quant);
+}
+
 void Context::elementwise(hip::Function f, DevPtr a, DevPtr b, u32 n) {
     xq_src = 0;
     x16_src = 0;

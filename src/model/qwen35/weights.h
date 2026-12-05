@@ -97,6 +97,19 @@ struct Layer {
     std::optional<MoeW> moe;
 };
 
+// v0252-qwen4-hc (qwen4exp): one hyper-connection mixer (forward/hc.cpp, whirl/hc.h): gamma [hc E] f32, either the merged
+// down_inject [rank + hc rows of hc E] or the split down [rank rows] + inject [hc rows] (no inject: the head mixers), and
+// up [hc E rows of rank]. Names: <prefix>_norm / _down_inject / _down / _inject / _up .weight (WeightLoader::hcMixer).
+struct HcMixW {
+    DevPtr norm = 0;
+    Mat down, inject, down_inject, up;
+};
+
+// The two mixers of one qwen4exp trunk layer: before the token mixer (blk.N.hc_attn_*) and before the MoE (blk.N.hc_ffn_*).
+struct HcLayerW {
+    HcMixW attn, ffn;
+};
+
 struct MatList {
     std::array<Mat, 8> items{};
     std::size_t len = 0;
@@ -116,6 +129,10 @@ struct Weights {
     DevPtr output_norm = 0;
     std::vector<Layer> layers;
     std::optional<MtpW> mtp;
+    // v0252-qwen4-hc: the hyper-connection mixers of a qwen4exp file (empty / unbound for qwen35 and qwen35moe): one pair per
+    // trunk layer, and the head mixer output_hc_* that replaces output_norm (WeightLoader::hcTrunk)
+    std::vector<HcLayerW> hc_layers;
+    HcMixW hc_head;
     // bytes uploaded per GGUF type (WeightLoader; a DFlash2 drafter's tensors are counted too)
     std::array<std::uint64_t, n_types> type_bytes{};
     // MXFP4 repack (WeightLoader::uploadMx, kernels::repackMxfp4Row): folded blocks that were rounded (tune.cpp log)

@@ -6,6 +6,8 @@
 
 #include "../forward_internal.h"
 
+#include "whirl/hc.h"  // v0252-qwen4-hc: hc::hcPath (the hyper-connection route, forward/hc.cpp)
+
 namespace whirl::qwen35 {
 
 void Context::forward(std::span<const u32> tokens, u32 pos0) {
@@ -34,7 +36,8 @@ void Context::step(u32 token, u32 pos) {
 // its position pos_buf[0] (both written by the previous argmax), so the launch
 // sequence is identical every step and never waits on the host.
 void Context::decodeStep() {
-    if (!nf().use_graph || prof != nullptr) return decodeStepLaunches();
+    // v0252-qwen4-hc: a hyper-connection model syncs the stream inside run (host steps until V1-166): never captured
+    if (!nf().use_graph || prof != nullptr || hc::hcPath(cfg)) return decodeStepLaunches();
     if (!decode_graph) {
         hip::Graph::beginCapture(stream);
         try {
@@ -97,6 +100,7 @@ void Context::run(u32 n) {
             clearSel(cur_seq);
         }
     }
+    if (hc::hcPath(cfg)) return runHc(n);  // v0252-qwen4-hc: qwen4exp (forward/hc.cpp); qwen35 / qwen35moe go on below
     xq_src = 0;
     x16_src = 0;
     hip::launch(k.get_rows[ti(tok_embd.ty)], D(8, n), D(128), 0, stream, tok_embd.ptr, tok_embd.row_bytes, ids, x, I(cfg.n_embd));

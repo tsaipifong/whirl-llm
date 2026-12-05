@@ -210,6 +210,11 @@
                              "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
                              "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
                              "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
+   "forward.hc": {"metrics": ["stage.decode_step", "stage.verify", "stage.prefill_chunk"],
+                  "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
+                            "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
+                            "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
+                            "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
    "forward.mtp_verify": {"metrics": ["stage.verify"],
                           "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
                                     "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
@@ -595,6 +600,13 @@
               "V-srv: server golden + srv_mt + parallel-4 launch table == S0b B2 whitelist, both GPUs",
               "V-stage: whirl-stage-bench decode_step / verify / prefill_chunk, golden equal + GPU time in distribution, both GPUs (quiet window)",
               "I5 host time (no cross-TU inlining without /GL): F8 server chat decode A/B after F7"]
+  },
+  "forward.hc": {
+   "id": "V1-160", "desc": "qwen4exp hyper-connection residual (v0252-qwen4-hc, ADR-0028 amendment 1): the CPU reference of the mixer / combine / head mixer (include/whirl/hc.h, tests in whirl-model-tests testQwen4Hc) and the forward plumbing Context::runHc / hcMixRows / hcCombine (forward/hc.cpp) that Model::run takes only when hc::hcPath(cfg) (qwen4exp); qwen35 / qwen35moe never enter it. Not run on a GPU yet (V1-165); its elementwise steps are host round trips until the HC kernels (V1-166)",
+   "paths": ["src/model/qwen35/forward/hc.cpp", "include/whirl/hc.h"], "lands_on": "v0252-qwen4-hc (V1-160)",
+   "callers": "rdeps",
+   "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
+   "manual": ["V1-165: first 8060S correctness run of the qwen4exp forward (main session, after V1-159 / V1-161 / V1-162)"]
   },
   "forward.mtp_verify": {
    "id": "F4b", "desc": "Model forward MTP drafting and speculative verify: token upload (setTokens / setTokensDev / ctlSlot), the MTP block (mtpForward / mtpEnqueue / mtpBatchStepEx), DFlash2 layer-input capture, batched and single verify (verifyBatchEnqueue / verifyEnqueueEx / verify), the replay commit commitSeq, snapshot restore, draft-head logits and argmax / cycle readback",

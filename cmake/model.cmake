@@ -41,6 +41,7 @@ if(WHIRL_WITH_HIP)
     ${CMAKE_SOURCE_DIR}/src/model/qwen35/forward/attn.cpp
     ${CMAKE_SOURCE_DIR}/src/model/qwen35/forward/ffn.cpp
     ${CMAKE_SOURCE_DIR}/src/model/qwen35/forward/gdn.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/qwen35/forward/hc.cpp
     ${CMAKE_SOURCE_DIR}/src/model/tune.cpp
     ${CMAKE_SOURCE_DIR}/src/model/exec_dump.cpp
     ${CMAKE_SOURCE_DIR}/src/model/device.cpp
