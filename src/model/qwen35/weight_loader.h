@@ -94,6 +94,9 @@ public:
     // every trunk layer's two mixers into w.hc_layers and the head mixer into w.hc_head (not called by Model::load yet: it
     // refuses qwen4exp until attention / PLE / BF16 loading are in, progress\v0252-qwen4-hc.HANDOFF.md)
     void hcTrunk();
+    // v0252-qwen4-ple: the PLE block of layer cfg.q4.ple_layer into w.ple (nothing when !cfg.q4.ple; not called by Model::load
+    // yet, like hcTrunk)
+    void pleBlock();
     // ---- Model::loadDrafter: the DFlash2 drafter's tensors (cfg = the drafter's config, validated)
     std::unique_ptr<DFlashW> dflash(const DFlashConfig& dc);
 

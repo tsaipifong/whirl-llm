@@ -49,6 +49,10 @@
 #include "model/qwen35/load_types.h"
 #include "model/qwen35/model_error.h"
 
+namespace whirl::ple {
+class RowSource;  // v0252-qwen4-ple: the n-gram table side of the PLE block (whirl/ple.h)
+}  // namespace whirl::ple
+
 namespace whirl::ops {
 struct GdnDecodePlan;  // whirl/ops/gdn.h (v0252-e1s8 round 2: Context::gdnDecodeFns; only forward/gdn.cpp needs the body)
 }  // namespace whirl::ops
@@ -655,6 +659,15 @@ protected:
     // a block input written straight into `in` (no norm in front: the hyper-connection mixer output): drop the conversion
     // caches and, when quant (the fused / int8 decode path), quantize it into xq / xd as rmsnormQ8 would have (forward/dispatch.cpp)
     void plainInput(DevPtr in, std::uint32_t n, bool quant);
+    // ---- v0252-qwen4-ple (forward/ple.cpp): the PLE n-gram block of a qwen4exp model (ple::plePath(cfg)), run by runHc on
+    // hcb.res before layer cfg.q4.ple_layer's mixers. ple_src: the table rows (set by the loader with the mode's table file,
+    // V1-165; null = the block refuses with PleUnsupported); ple_st: the device buffers, the host copies of the norms / conv
+    // weights and every sequence's history (whirl/ple.h History: conv input rows and tokens by position), made at the first
+    // block. Host round trip for the elementwise steps until the PLE kernels exist (V1-166).
+    const whirl::ple::RowSource* ple_src = nullptr;
+    struct PleState;
+    std::shared_ptr<PleState> ple_st;
+    void pleBlock(std::uint32_t n);
 };
 
 }  // namespace whirl::qwen35

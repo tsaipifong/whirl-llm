@@ -302,6 +302,18 @@ void WeightLoader::hcTrunk() {
     w_.hc_head = hcMixer("output_hc", false);
 }
 
+void WeightLoader::pleBlock() {
+    const Config& cfg = cfg_;
+    if (!cfg.q4.ple) return;
+    const u32 il = cfg.q4.ple_layer;
+    w_.ple_w.key = mat(bn(il, "ple_key.weight"));
+    w_.ple_w.value = mat(bn(il, "ple_value.weight"));
+    w_.ple_w.norm_key = vec(bn(il, "ple_norm_key.weight"));
+    w_.ple_w.norm_query = vec(bn(il, "ple_norm_query.weight"));
+    w_.ple_w.norm_conv = vec(bn(il, "ple_norm_conv.weight"));
+    w_.ple_w.conv = vec(bn(il, "ple_conv1d.weight"));
+}
+
 std::unique_ptr<DFlashW> WeightLoader::dflash(const DFlashConfig& dc) {
     auto d = std::make_unique<DFlashW>();
     d->cfg = dc;
