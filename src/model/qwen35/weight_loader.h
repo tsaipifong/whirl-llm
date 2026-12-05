@@ -88,6 +88,12 @@ public:
     void layer(std::uint32_t il);
     // the nextn block (block n_layer); the caller decides whether the model has one
     std::optional<MtpW> mtpBlock();
+    // v0252-qwen4-hc (qwen4exp): one hyper-connection mixer from <prefix>_norm / _down_inject (or _down + _inject) / _up
+    // .weight (prefix e.g. "blk.3.hc_attn", "output_hc", "blk.40.nextn.hc_head"; with_inject false: the head mixers)
+    HcMixW hcMixer(const std::string& prefix, bool with_inject);
+    // every trunk layer's two mixers into w.hc_layers and the head mixer into w.hc_head (not called by Model::load yet: it
+    // refuses qwen4exp until attention / PLE / BF16 loading are in, progress\v0252-qwen4-hc.HANDOFF.md)
+    void hcTrunk();
     // ---- Model::loadDrafter: the DFlash2 drafter's tensors (cfg = the drafter's config, validated)
     std::unique_ptr<DFlashW> dflash(const DFlashConfig& dc);
 

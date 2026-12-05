@@ -9,7 +9,9 @@ namespace whirl::qwen35 {
 // Post-attention norm + SwiGLU FFN on x, residual added into x.
 void Context::ffnBlock(DevPtr post_norm, const Mat& gate_w, const Mat& up, const Mat& down, u32 n) {
     const Mat gu[2] = {gate_w, up};
-    if (fused(n))
+    if (post_norm == 0)  // v0252-qwen4-hc: h already holds the input (the hyper-connection mixer, forward/hc.cpp)
+        plainInput(h, n, fused(n));
+    else if (fused(n))
         rmsnormQ8(x, post_norm, h, n);
     else
         rmsnormIn(x, post_norm, h, n, gu, 2);
@@ -117,7 +119,9 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
     // the precise matmul path (no int8 activations); a token's output is the same alone or in
     // a verify / concurrent batch
     const bool small_q8 = pl.small_q8;
-    if (small_q8)
+    if (post_norm == 0)  // v0252-qwen4-hc: h already holds the input (the hyper-connection mixer, forward/hc.cpp)
+        plainInput(h, n, small_q8);
+    else if (small_q8)
         rmsnormQ8(x, post_norm, h, n);
     else
         rmsnorm(x, post_norm, h, E, n, E, E);

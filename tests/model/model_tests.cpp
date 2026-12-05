@@ -12,6 +12,7 @@
 #include "whirl/dump.h"
 #include "model/exec_dump.h"  // arch025-lane2 N3: execDump moved out of whirl/dump.h
 #include "whirl/gguf.h"
+#include "whirl/hc.h"  // v0252-qwen4-hc: the hyper-connection CPU reference (qwen4_hc_tests.inc)
 #include "whirl/kernels_abi.h"
 #include "whirl/kv_layout.h"
 #include "whirl/model.h"
@@ -482,6 +483,7 @@ void testLoadValidation() {
 }
 
 #include "qwen4_config_tests.inc"  // v0252-qwen4-w1: testQwen4Config (Qwen4Tiny uses TinyModel / loadCheck above)
+#include "qwen4_hc_tests.inc"  // v0252-qwen4-hc: testQwen4Hc (the hyper-connection CPU reference, whirl/hc.h)
 
 // Optional: WHIRL_TEST_GGUF="a.gguf;b.gguf" runs the load-time validation on
 // real model files (header + tensor directory only; no GPU, no weight reads).
@@ -5246,6 +5248,7 @@ int main(int argc, char** argv) {
     testLoadEstimate();
     testLoadValidation();
     testQwen4Config();  // v0252-qwen4-w1
+    testQwen4Hc();  // v0252-qwen4-hc
     testRealFiles();
     testTables();
     testDraftModel();

@@ -278,6 +278,30 @@ std::optional<MtpW> WeightLoader::mtpBlock() {
     return w;
 }
 
+HcMixW WeightLoader::hcMixer(const std::string& prefix, bool with_inject) {
+    HcMixW m;
+    m.norm = vec(prefix + "_norm.weight");
+    if (with_inject && f_.tensor(prefix + "_down_inject.weight") != nullptr) {
+        m.down_inject = mat(prefix + "_down_inject.weight");
+    } else {
+        m.down = mat(prefix + "_down.weight");
+        if (with_inject) m.inject = mat(prefix + "_inject.weight");
+    }
+    m.up = mat(prefix + "_up.weight");
+    return m;
+}
+
+void WeightLoader::hcTrunk() {
+    const Config& cfg = cfg_;
+    if (!cfg.q4.hc) return;
+    w_.hc_layers.resize(cfg.n_layer);
+    for (u32 il = 0; il < cfg.n_layer; ++il) {
+        w_.hc_layers[il].attn = hcMixer(bn(il, "hc_attn"), true);
+        w_.hc_layers[il].ffn = hcMixer(bn(il, "hc_ffn"), true);
+    }
+    w_.hc_head = hcMixer("output_hc", false);
+}
+
 std::unique_ptr<DFlashW> WeightLoader::dflash(const DFlashConfig& dc) {
     auto d = std::make_unique<DFlashW>();
     d->cfg = dc;

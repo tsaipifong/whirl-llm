@@ -292,6 +292,14 @@
    "forward.dispatch"
   ],
   [
+   "forward.hc",
+   "forward.dispatch"
+  ],
+  [
+   "forward.hc",
+   "model.types"
+  ],
+  [
    "forward.mtp_verify",
    "forward.dispatch"
   ],
@@ -306,6 +314,10 @@
   [
    "forward.run",
    "forward.dispatch"
+  ],
+  [
+   "forward.run",
+   "forward.hc"
   ],
   [
    "forward.state",
@@ -468,12 +480,12 @@
    "kernels.abi"
   ],
   [
-   "kernels.gemm",
-   "kernels.abi"
-  ],
-  [
    "kernels.gdn",
    "kernels.norm"
+  ],
+  [
+   "kernels.gemm",
+   "kernels.abi"
   ],
   [
    "kernels.gemv",

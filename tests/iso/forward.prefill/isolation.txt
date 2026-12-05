@@ -17,6 +17,7 @@ mutsym    log
 src       src/model/qwen35/forward/prefill.cpp
 # declared dependency sources
 src       src/model/qwen35/forward/run.cpp
+src       src/model/qwen35/forward/hc.cpp
 src       src/model/qwen35/forward/mtp_verify.cpp
 src       src/model/qwen35/forward/attn.cpp
 src       src/model/qwen35/forward/ffn.cpp
@@ -43,6 +44,7 @@ hdr       include/whirl/common.h
 hdr       include/whirl/device_mem.h
 hdr       include/whirl/device_profile.h
 hdr       include/whirl/gguf.h
+hdr       include/whirl/hc.h
 hdr       include/whirl/hip.h
 hdr       include/whirl/kernels_abi.h
 hdr       include/whirl/kernels_abi_layout.h

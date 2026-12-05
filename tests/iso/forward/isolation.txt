@@ -15,6 +15,7 @@ mutsym    engine
 mutsym    log
 # module sources
 src       src/model/qwen35/forward/run.cpp
+src       src/model/qwen35/forward/hc.cpp
 src       src/model/qwen35/forward/mtp_verify.cpp
 src       src/model/qwen35/forward/prefill.cpp
 src       src/model/qwen35/forward/vision_rows.cpp
@@ -43,6 +44,7 @@ hdr       include/whirl/common.h
 hdr       include/whirl/device_mem.h
 hdr       include/whirl/device_profile.h
 hdr       include/whirl/gguf.h
+hdr       include/whirl/hc.h
 hdr       include/whirl/hip.h
 hdr       include/whirl/kernels_abi.h
 hdr       include/whirl/kv_format.h
