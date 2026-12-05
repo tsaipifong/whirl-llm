@@ -140,6 +140,101 @@ void testTokenizerByteTokens() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v0252-qwen4-tok: the `qwen4` pre-tokenizer = qwen35's split + ignore_merges (llama.cpp b12969
+// src/llama-vocab.cpp:2585-2589, 739-742). Synthetic vocabulary {a, b, c, bc, abc} with the single merge "b c":
+// merging reaches only a + bc for the word "abc"; with ignore_merges the whole word is one token.
+std::vector<std::uint8_t> makeMergeGguf(std::string_view pre) {
+    GgufBuilder g;
+    g.put<std::uint32_t>(0x46554747);
+    g.put<std::uint32_t>(3);
+    g.put<std::uint64_t>(0);  // tensors
+    g.put<std::uint64_t>(4);  // kv
+    auto key = [&](std::string_view k, gguf::ValueType t) {
+        g.str(k);
+        g.put<std::uint32_t>(static_cast<std::uint32_t>(t));
+    };
+    key("tokenizer.ggml.model", gguf::ValueType::string), g.str("gpt2");
+    key("tokenizer.ggml.pre", gguf::ValueType::string), g.str(pre);
+    key("tokenizer.ggml.tokens", gguf::ValueType::array), g.put<std::uint32_t>(8), g.put<std::uint64_t>(5), g.str("a"),
+        g.str("b"), g.str("c"), g.str("bc"), g.str("abc");
+    key("tokenizer.ggml.merges", gguf::ValueType::array), g.put<std::uint32_t>(8), g.put<std::uint64_t>(1), g.str("b c");
+    while (g.b.size() % 32) g.b.push_back(0);
+    return g.b;
+}
+
+void testTokenizerQwen4IgnoreMerges() {
+    auto load = [](std::string_view pre) {
+        const auto bytes = makeMergeGguf(pre);
+        const gguf::File f = gguf::File::parse(bytes);
+        return Tokenizer::fromGguf(f);
+    };
+    const Tokenizer t35 = load("qwen35");
+    CHECK(t35.encode("abc", true) == (std::vector<TokenId>{0, 3}));
+    CHECK(t35.encode("bc", true) == (std::vector<TokenId>{3}));
+    const Tokenizer t4 = load("qwen4");
+    CHECK(t4.encode("abc", true) == (std::vector<TokenId>{4}));
+    // a word that is not a token still goes through the merges
+    CHECK(t4.encode("abcbc", true) == (std::vector<TokenId>{0, 3, 3}));
+    CHECK(t4.encode("ab", true) == (std::vector<TokenId>{0, 1}));
+    CHECK_EQ(t4.pre(), std::string("qwen4"));
+    // other pre-tokenizers are still refused
+    CHECK(throws([&] { (void)load("qwen5"); }));
+    CHECK(throws([&] { (void)load("qwen2"); }));
+}
+
+// Token ids of a fixed corpus (Chinese, English, code, special tokens, edge cases, and every vocabulary token plain
+// merging cannot reach) from llama.cpp b12969 llama-tokenize (tests/qwen4_text/gen_tok_vectors.py), for the Qwen4
+// GGUF (WHIRL_TEST_QWEN4_GGUF, pre qwen4) and a qwen35 GGUF (WHIRL_TEST_QWEN35_GGUF, e.g. the Swift-1.5 gate file;
+// pins the qwen35 path). Each part is skipped when its file is not set or absent.
+struct TokVec {
+    const char* name;
+    std::string_view text;
+    std::vector<TokenId> q4, q35;
+};
+const std::vector<TokVec>& tokVectors() {
+    static const std::vector<TokVec> v = {
+#include "qwen4_tok_vectors.inc"
+    };
+    return v;
+}
+
+std::optional<std::string> testGguf(const char* var) {
+    const char* p = std::getenv(var);
+    std::error_code ec;
+    if (!p || !*p || !std::filesystem::exists(std::filesystem::path(p), ec)) return std::nullopt;
+    return std::string(p);
+}
+
+void testTokenizerQwen4Vectors() {
+    std::size_t diff_q4_q35 = 0;
+    for (const TokVec& v : tokVectors()) diff_q4_q35 += v.q4 != v.q35;
+    CHECK(tokVectors().size() >= 40);
+    CHECK(diff_q4_q35 >= 20);  // the corpus exercises ignore_merges
+    for (const auto& [var, is_q4] : {std::pair{"WHIRL_TEST_QWEN4_GGUF", true}, std::pair{"WHIRL_TEST_QWEN35_GGUF", false}}) {
+        const auto path = testGguf(var);
+        if (!path) {
+            std::printf("qwen4 tokenizer vectors: %s not set or missing, %s part skipped\n", var, is_q4 ? "qwen4" : "qwen35");
+            continue;
+        }
+        const gguf::File f = gguf::File::open(*path);
+        const Tokenizer t = Tokenizer::fromGguf(f);
+        CHECK_EQ(t.pre(), std::string(is_q4 ? "qwen4" : "qwen35"));
+        std::size_t n = 0, bad = 0;
+        for (const TokVec& v : tokVectors()) {
+            const std::vector<TokenId> got = t.encode(v.text, true);
+            const std::vector<TokenId>& want = is_q4 ? v.q4 : v.q35;
+            ++n;
+            if (got != want) {
+                ++bad;
+                std::printf("  MISMATCH %s [%s]: %zu ids, reference %zu\n", var, v.name, got.size(), want.size());
+            }
+        }
+        CHECK_EQ(bad, std::size_t{0});
+        std::printf("qwen4 tokenizer vectors: %s %zu cases, %zu mismatches\n", var, n, bad);
+    }
+}
+
 }  // namespace
 
 // the old main()'s calls of this module, in their order (tests/unit/unit_tests.cpp ORDER lists all modules)
@@ -148,6 +243,8 @@ const whirl::test::Suite& unitSuite_tokenizer() {
                                       {
                                           {"testUnicode", [] { testUnicode(); }},
                                           {"testTokenizerByteTokens", [] { testTokenizerByteTokens(); }},
+                                          {"testTokenizerQwen4IgnoreMerges", [] { testTokenizerQwen4IgnoreMerges(); }},
+                                          {"testTokenizerQwen4Vectors", [] { testTokenizerQwen4Vectors(); }},
                                       },
                                       nullptr};
     return s;

@@ -322,6 +322,165 @@ void testJsonFields() {
     std::printf("json fields: %zu value cases, %zu object cases, %zu trim cases vs the chat_template / protocol copies\n", n, objs, nt);
 }
 
+// ---------------------------------------------------------------------------
+// v0252-qwen4-tok: the Qwen4 chat template (TemplateKind::qwen4). Request options and the deliberate leniencies.
+std::string renderQ4(const char* req, bool media = false) {
+    chat::ChatRequest r = chat::parseChatRequest(json::parse(req), chat::TemplateKind::qwen4);
+    r.options.allow_media = media;
+    return chat::renderChat(chat::TemplateKind::qwen4, r.messages, r.tools, r.options);
+}
+
+void testChatQwen4() {
+    using chat::TemplateKind;
+    CHECK(std::string(chat::templateName(TemplateKind::qwen4)) == "qwen4");
+    CHECK(std::string(chat::templateDescription(TemplateKind::qwen4)).find("off") != std::string::npos);
+    // detection: a phrase only the Qwen4 template has; the qwen35 templates keep their kinds
+    CHECK(chat::detectTemplate("{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported "
+                               "efforts are xhigh, high, low and off.') -}}") == TemplateKind::qwen4);
+    CHECK(chat::detectTemplate("{% if reasoning_effort %}") == TemplateKind::a);
+    const std::string sys = "<|im_start|>system\nReasoning effort is set to ";
+    const std::string tail = "<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>";
+    auto q = [](std::string extra) {
+        return std::string(R"({"messages":[{"role":"user","content":"q"}])") + extra + "}";
+    };
+    CHECK_EQ(renderQ4(q("").c_str()), sys + "high." + tail);
+    // effort sources and aliases (WHIRL leniency: the template itself raises for the aliases)
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":"xhigh")").c_str()), sys + "xhigh." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":" MAX ")").c_str()), sys + "xhigh." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":"ultra")").c_str()), sys + "xhigh." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":"medium")").c_str()), sys + "high." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":"minimal")").c_str()), sys + "low." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning":{"effort":"low"})").c_str()), sys + "low." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning":"xhigh")").c_str()), sys + "xhigh." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":"off")").c_str()), sys + "off." + tail + "</think>");
+    CHECK_EQ(renderQ4(q(R"(,"reasoning_effort":"none")").c_str()), sys + "off." + tail + "</think>");
+    CHECK_EQ(renderQ4(q(R"(,"enable_thinking":false)").c_str()), sys + "off." + tail + "</think>");
+    CHECK_EQ(renderQ4(q(R"(,"reasoning":{"enabled":false})").c_str()), sys + "off." + tail + "</think>");
+    // a later source overrides an earlier one (the template raises on the conflict; llama.cpp's server also lets
+    // reasoning_effort "off" turn thinking off)
+    CHECK_EQ(renderQ4(q(R"(,"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"off")").c_str()),
+             sys + "off." + tail + "</think>");
+    CHECK_EQ(renderQ4(q(R"(,"chat_template_kwargs":{"reasoning_effort":"off"},"enable_thinking":true)").c_str()),
+             sys + "high." + tail);
+    CHECK_EQ(renderQ4(q(R"(,"enable_thinking":false,"reasoning_effort":"low")").c_str()), sys + "low." + tail);
+    {
+        const auto r = chat::parseChatRequest(json::parse(q(R"(,"reasoning_effort":"off")")), TemplateKind::qwen4);
+        CHECK(!r.options.think);
+        CHECK(r.warnings.empty());
+        const auto r2 = chat::parseChatRequest(json::parse(q(R"(,"reasoning_effort":"turbo")")), TemplateKind::qwen4);
+        CHECK(r2.options.think && !r2.options.effort && r2.warnings.size() == 1);
+        const auto r3 = chat::parseChatRequest(json::parse(q(R"(,"reasoning_effort":"high")")), TemplateKind::qwen4);
+        CHECK(r3.options.effort == std::optional<std::string>("high"));
+        // the qwen35 kinds keep their own effort table: "high" is xhigh there, "off" is unknown
+        const auto r4 = chat::parseChatRequest(json::parse(q(R"(,"reasoning_effort":"high")")), TemplateKind::a);
+        CHECK(r4.options.effort == std::optional<std::string>("xhigh"));
+        const auto r5 = chat::parseChatRequest(json::parse(q(R"(,"reasoning_effort":"off")")), TemplateKind::a);
+        CHECK(r5.options.think && r5.warnings.size() == 1);
+        CHECK(chat::canonicalEffortQwen4("Minimal") == std::optional<std::string>("low"));
+        CHECK(chat::canonicalEffortQwen4("none") == std::optional<std::string>("off"));
+        CHECK(!chat::canonicalEffortQwen4("hi"));
+        // direct callers: thinking on with effort off is the template's conflict error; an unknown effort is an error
+        chat::ChatOptions o;
+        o.effort = "off";
+        CHECK(throws([&] { (void)chat::renderChat(TemplateKind::qwen4, r.messages, {}, o); }));
+        o.effort = "turbo";
+        CHECK(throws([&] { (void)chat::renderChat(TemplateKind::qwen4, r.messages, {}, o); }));
+        o.think = false;
+        o.effort.reset();
+        CHECK_EQ(chat::renderChat(TemplateKind::qwen4, r.messages, {}, o), sys + "off." + tail + "</think>");
+    }
+    // tool_call arguments given as a JSON string are parsed (the template raises; llama.cpp parses them too); an
+    // empty string means no arguments
+    const char* str_args = R"({"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{\"x\": 1}"}},{"id":"2","type":"function","function":{"name":"g","arguments":" "}}]}]})";
+    CHECK_EQ(renderQ4(str_args),
+             sys + "high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n"
+                   "<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n"
+                   "</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>");
+    CHECK(throws([&] { (void)renderQ4(R"({"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"f","arguments":"[1]"}}]}]})"); }));
+    // WHIRL rules kept for every kind: an empty message list, media without an image encoder, audio
+    CHECK(throws([&] { (void)renderQ4(R"({"messages":[]})"); }));
+    CHECK(throws([&] { (void)renderQ4(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]})"); }));
+    CHECK(throws([&] { (void)renderQ4(R"({"messages":[{"role":"user","content":[{"type":"audio","audio":"x"}]}]})", true); }));
+    CHECK(throws([&] { (void)renderQ4(R"({"messages":[{"role":"user","content":[{"type":"bogus"}]}]})", true); }));
+    // tool_choice "none" drops the tools as for every kind
+    CHECK_EQ(renderQ4(q(R"(,"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none")").c_str()),
+             sys + "high." + tail);
+}
+
+// Rendered prompts vs the Qwen4 GGUF's own tokenizer.chat_template rendered by llama.cpp b12969's Jinja engine
+// (tests/qwen4_text/gen_tmpl_vectors.py), character for character; plus pins of kinds a / b / b_pyargs taken before
+// the qwen4 change (the qwen35 renderers are unchanged).
+struct TmplVec {
+    const char* name;
+    std::string_view request;
+    std::optional<std::string_view> q4, a, b, b_pyargs;
+};
+const std::vector<TmplVec>& tmplVectors() {
+    static const std::vector<TmplVec> v = {
+#include "qwen4_tmpl_vectors.inc"
+    };
+    return v;
+}
+
+void testChatQwen4Vectors() {
+    using chat::TemplateKind;
+    // cases where WHIRL deliberately differs from the template (chat.h): the expected WHIRL output instead
+    const std::map<std::string, std::string> diverge = {
+        // enable_thinking=true + reasoning_effort=off: the template raises; WHIRL lets the later source (effort) win
+        {"error_effort_conflict_template",
+         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n"
+         "<|im_start|>assistant\n<think></think>"},
+    };
+    auto outcome = [](auto&& fn) -> std::optional<std::string> {
+        try {
+            return fn();
+        } catch (const chat::RequestError&) {
+            return std::nullopt;
+        }
+    };
+    std::size_t n = 0, bad = 0, pins = 0, pin_bad = 0;
+    for (const TmplVec& v : tmplVectors()) {
+        const json::Value root = json::parse(v.request);
+        const bool media = std::string_view(v.name).starts_with("media_");
+        const std::optional<std::string> got = outcome([&] {
+            chat::ChatRequest r = chat::parseChatRequest(root, TemplateKind::qwen4);
+            r.options.allow_media = media;
+            return chat::renderChat(TemplateKind::qwen4, r.messages, r.tools, r.options);
+        });
+        std::optional<std::string> want = v.q4 ? std::optional<std::string>(std::string(*v.q4)) : std::nullopt;
+        if (const auto it = diverge.find(v.name); it != diverge.end()) want = it->second;
+        ++n;
+        if (got != want) {
+            ++bad;
+            std::printf("  QWEN4 MISMATCH [%s]\n    got:  %s\n    want: %s\n", v.name, got ? json::dumpPython(json::Value(*got)).c_str() : "(error)",
+                        want ? json::dumpPython(json::Value(*want)).c_str() : "(error)");
+        }
+        // pins: the old one-argument parser + kinds a / b / b_pyargs (media off, as whirl-tool rendered them)
+        const std::pair<TemplateKind, const std::optional<std::string_view>*> kinds[] = {
+            {TemplateKind::a, &v.a}, {TemplateKind::b, &v.b}, {TemplateKind::b_pyargs, &v.b_pyargs}};
+        for (const auto& [k, pin] : kinds) {
+            const std::optional<std::string> old = outcome([&] {
+                const chat::ChatRequest r = chat::parseChatRequest(root);
+                return chat::renderChat(k, r.messages, r.tools, r.options);
+            });
+            const std::optional<std::string> old2 = outcome([&] {
+                const chat::ChatRequest r = chat::parseChatRequest(root, k);
+                return chat::renderChat(k, r.messages, r.tools, r.options);
+            });
+            const std::optional<std::string> p = *pin ? std::optional<std::string>(std::string(**pin)) : std::nullopt;
+            ++pins;
+            if (old != p || old2 != p) {
+                ++pin_bad;
+                std::printf("  PIN MISMATCH [%s] kind %s\n", v.name, chat::templateName(k));
+            }
+        }
+    }
+    CHECK(n >= 30);
+    CHECK_EQ(bad, std::size_t{0});
+    CHECK_EQ(pin_bad, std::size_t{0});
+    std::printf("qwen4 template vectors: %zu cases, %zu mismatches; qwen35 kind pins: %zu, %zu mismatches\n", n, bad, pins, pin_bad);
+}
+
 }  // namespace
 
 // the old main()'s calls of this module, in their order (tests/unit/unit_tests.cpp ORDER lists all modules)
@@ -330,6 +489,8 @@ const whirl::test::Suite& unitSuite_chat() {
                                       {
                                           {"testChat", [] { testChat(); }},
                                           {"testJsonFields", [] { testJsonFields(); }},
+                                          {"testChatQwen4", [] { testChatQwen4(); }},
+                                          {"testChatQwen4Vectors", [] { testChatQwen4Vectors(); }},
                                       },
                                       nullptr};
     return s;

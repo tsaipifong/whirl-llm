@@ -1,6 +1,9 @@
 // Byte-level BPE tokenizer for the GGUF `gpt2` tokenizer model with the
 // `qwen35` pre-tokenizer, producing exactly the token ids of llama.cpp's
-// llama-tokenize (no BOS/EOS added).
+// llama-tokenize (no BOS/EOS added). `qwen4` (v0252-qwen4-tok; llama.cpp b12969
+// src/llama-vocab.cpp:2585-2589) is the same split with ignore_merges: a
+// pre-tokenized word that is itself a vocabulary token is that token, without
+// merging (llama-vocab.cpp:739-742).
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
@@ -40,7 +43,7 @@ using TokenId = std::int32_t;
 class Tokenizer {
 public:
     // Loads vocab, types and merges from the GGUF metadata. Only
-    // tokenizer.ggml.model = "gpt2" with pre = "qwen35" is supported.
+    // tokenizer.ggml.model = "gpt2" with pre = "qwen35" or "qwen4" is supported.
     static Tokenizer fromGguf(const gguf::File& f);
 
     // parse_special = true (llama-tokenize default): CONTROL and
@@ -89,6 +92,7 @@ private:
     std::unordered_map<std::uint32_t, std::uint8_t> char_byte_;  // inverse, by code point
     TokenId bos_ = -1, eos_ = -1, pad_ = -1;
     bool add_bos_ = false;
+    bool ignore_merges_ = false;  // pre "qwen4"
     std::string pre_;
 };
 

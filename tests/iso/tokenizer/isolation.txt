@@ -30,3 +30,4 @@ testsrc   tests/unit/tokenizer_tests.cpp
 testhdr   tests/unit/gguf_builder.h
 testhdr   tests/test_check.h
 testhdr   tests/test_env.h
+testhdr   tests/unit/qwen4_tok_vectors.inc

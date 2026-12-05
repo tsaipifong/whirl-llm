@@ -85,7 +85,10 @@ Tokenizer Tokenizer::fromGguf(const gguf::File& f) {
     if (model != "gpt2") throw TokenizerError("unsupported tokenizer model '" + std::string(model) + "' (only gpt2)");
     Tokenizer t;
     t.pre_ = std::string(f.getStringOr("tokenizer.ggml.pre", "default"));
-    if (t.pre_ != "qwen35") throw TokenizerError("unsupported pre-tokenizer '" + t.pre_ + "' (only qwen35)");
+    // qwen4 = the qwen35 split + ignore_merges (llama.cpp b12969 src/llama-vocab.cpp:2585-2589)
+    if (t.pre_ != "qwen35" && t.pre_ != "qwen4")
+        throw TokenizerError("unsupported pre-tokenizer '" + t.pre_ + "' (only qwen35 / qwen4)");
+    t.ignore_merges_ = t.pre_ == "qwen4";
 
     const auto tokens = f.stringArray("tokenizer.ggml.tokens");
     if (tokens.empty() || tokens.size() > 0x7FFFFFFF) throw TokenizerError("bad vocabulary size");
@@ -199,6 +202,13 @@ int Tokenizer::rankByText(std::string_view left, std::string_view right) const {
 
 // BPE over one pre-tokenized word given in byte-level encoding.
 void Tokenizer::bpeWord(std::string_view w, std::vector<TokenId>& out) const {
+    // ignore_merges (llama.cpp src/llama-vocab.cpp:739-742): a word that is a token is used as is
+    if (ignore_merges_) {
+        if (const TokenId whole = find(w); whole >= 0) {
+            out.push_back(whole);
+            return;
+        }
+    }
     std::vector<Symbol> sym;
     sym.reserve(w.size());
     for (std::size_t off = 0; off < w.size();) {

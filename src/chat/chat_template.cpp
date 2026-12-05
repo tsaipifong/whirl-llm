@@ -115,6 +115,9 @@ constexpr std::string_view k_effort_low =
 }  // namespace
 
 TemplateKind detectTemplate(std::string_view chat_template) {
+    // v0252-qwen4-tok: the Qwen4-35B-A3B template's effort check (no qwen35 template has the "off" effort)
+    if (chat_template.find("Supported efforts are xhigh, high, low and off") != std::string_view::npos)
+        return TemplateKind::qwen4;
     if (chat_template.find("reasoning_effort") != std::string_view::npos) return TemplateKind::a;
     // `... | tojson | safe if args_value is mapping or (args_value is sequence and args_value is not string) else
     // args_value | string`: only containers are tojson (Qwen3-Coder / Qwen3.5 / original Ornith-1.5 GGUFs)
@@ -127,12 +130,14 @@ const char* templateName(TemplateKind k) {
         case TemplateKind::a: return "a";
         case TemplateKind::b: return "b";
         case TemplateKind::b_pyargs: return "b-pyargs";
+        case TemplateKind::qwen4: return "qwen4";
     }
     return "?";
 }
 
 // (729c080 src/server/server_main.cpp:431-433, verbatim)
 const char* templateDescription(TemplateKind k) {
+    if (k == TemplateKind::qwen4) return "Qwen4: reasoning effort xhigh / high / low / off, tool role, preserve_thinking";
     return k == TemplateKind::a ? "reasoning effort, merged system, preserve_thinking"
            : k == TemplateKind::b ? "system + tools, <think> in history"
                                   : "system + tools, <think> in history, scalar tool arguments as True / False / None";
@@ -140,6 +145,7 @@ const char* templateDescription(TemplateKind k) {
 
 std::string renderChat(TemplateKind kind, const json::Array& msgs, const json::Array& tools, const ChatOptions& opt) {
     if (msgs.empty()) bad("messages must be a non-empty array");
+    if (kind == TemplateKind::qwen4) return detail::renderChatQwen4(msgs, tools, opt);  // v0252-qwen4-tok
     std::string w;
 
     // leading system / developer messages
@@ -350,34 +356,57 @@ std::optional<std::string> canonicalEffort(std::string_view value) {
     return std::nullopt;
 }
 
-ChatRequest parseChatRequest(const json::Value& root) {
+std::optional<std::string> canonicalEffortQwen4(std::string_view value) {
+    std::string v(trimWs(value));
+    for (char& c : v)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (v == "xhigh" || v == "max" || v == "ultra") return std::string("xhigh");
+    if (v == "high" || v == "medium") return std::string("high");
+    if (v == "low" || v == "minimal") return std::string("low");
+    if (v == "off" || v == "none") return std::string("off");
+    return std::nullopt;
+}
+
+ChatRequest parseChatRequest(const json::Value& root) { return parseChatRequest(root, TemplateKind::a); }
+
+ChatRequest parseChatRequest(const json::Value& root, TemplateKind kind) {
     if (!root.isObject()) bad("request body must be a JSON object");
     ChatRequest req;
     const json::Value* mv = getField(root, "messages");
     if (!mv) bad("'messages' is required");
     if (!mv->isArray()) bad("'messages' must be an array");
     req.messages = mv->asArray();
+    const bool q4 = kind == TemplateKind::qwen4;
 
     // a client's effort value: canonical, "none" = thinking off, unknown = ignored (default effort)
-    const auto applyEffort = [&req](const std::string& value, std::string_view field) {
-        const std::optional<std::string> c = canonicalEffort(value);
+    // (qwen4: canonicalEffortQwen4, "off" = thinking off, a known effort turns thinking on)
+    const auto applyEffort = [&req, q4](const std::string& value, std::string_view field) {
+        const std::optional<std::string> c = q4 ? canonicalEffortQwen4(value) : canonicalEffort(value);
         if (!c) {
             std::string w = "unknown ";
             w += field;
             w += " \"";
             w += value.size() > 64 ? value.substr(0, 64) + "..." : value;
-            w += "\" ignored (supported: xhigh / high / max / ultra, medium, low / minimal, none); default effort used";
+            w += q4 ? "\" ignored (supported: xhigh / max / ultra, high / medium, low / minimal, off / none); default effort used"
+                    : "\" ignored (supported: xhigh / high / max / ultra, medium, low / minimal, none); default effort used";
             req.warnings.push_back(std::move(w));
-        } else if (*c == "none") {
+        } else if (*c == (q4 ? "off" : "none")) {
             req.options.think = false;
+            if (q4) req.options.effort.reset();
         } else {
             req.options.effort = *c;
+            if (q4) req.options.think = true;
         }
+    };
+    // enable_thinking from any source (qwen4: false also drops a stored effort, so a later "true" gets the default)
+    const auto applyThink = [&req, q4](bool on) {
+        req.options.think = on;
+        if (q4 && !on) req.options.effort.reset();
     };
 
     if (const json::Value* kw = getField(root, "chat_template_kwargs")) {
         if (!kw->isObject()) bad("chat_template_kwargs must be an object");
-        if (auto b = getBool(*kw, "enable_thinking", "enable_thinking must be a boolean")) req.options.think = *b;
+        if (auto b = getBool(*kw, "enable_thinking", "enable_thinking must be a boolean")) applyThink(*b);
         if (const std::string* s = getStr(*kw, "reasoning_effort")) applyEffort(*s, "chat_template_kwargs.reasoning_effort");
         if (auto b = getBool(*kw, "preserve_thinking", "preserve_thinking must be a boolean"))
             req.options.preserve_thinking = *b;
@@ -385,15 +414,15 @@ ChatRequest parseChatRequest(const json::Value& root) {
     // OpenRouter / OpenAI Responses style: "reasoning": {"effort": "...", "enabled": bool}
     if (const json::Value* rv = getField(root, "reasoning")) {
         if (rv->isObject()) {
-            if (const json::Value* en = getField(*rv, "enabled"); en && en->isBool()) req.options.think = en->asBool();
+            if (const json::Value* en = getField(*rv, "enabled"); en && en->isBool()) applyThink(en->asBool());
             if (const std::string* s = getStr(*rv, "effort")) applyEffort(*s, "reasoning.effort");
         } else if (rv->isString()) {
             applyEffort(rv->asString(), "reasoning");
         } else if (rv->isBool()) {
-            req.options.think = rv->asBool();
+            applyThink(rv->asBool());
         }
     }
-    if (auto b = getBool(root, "enable_thinking", "enable_thinking must be a boolean")) req.options.think = *b;
+    if (auto b = getBool(root, "enable_thinking", "enable_thinking must be a boolean")) applyThink(*b);
     if (const std::string* s = getStr(root, "reasoning_effort")) applyEffort(*s, "reasoning_effort");
 
     if (const json::Value* tv = getField(root, "tools")) {

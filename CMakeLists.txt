@@ -132,6 +132,7 @@ add_library(whirl STATIC
   src/tokenizer/tokenizer.cpp
   src/chat/json.cpp
   src/chat/chat_template.cpp
+  src/chat/chat_template_qwen4.cpp
   src/chat/chat_tokens.cpp
 )
 target_include_directories(whirl PUBLIC ${CMAKE_SOURCE_DIR}/include)

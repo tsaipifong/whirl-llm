@@ -23,6 +23,7 @@ src       src/server/http.cpp
 src       src/server/base64.cpp
 # declared dependency sources
 src       src/chat/chat_template.cpp
+src       src/chat/chat_template_qwen4.cpp
 src       src/chat/json.cpp
 src       src/tokenizer/tokenizer.cpp
 src       src/tokenizer/unicode.cpp
