@@ -70,6 +70,9 @@ public:
     // qs[8][16] (same byte count), plus each row's reference exponent (its
     // largest block exponent) for the fp8 prefill GEMM.
     DevPtr uploadMx(const gguf::TensorInfo& t, DevPtr* ref_out);
+    // v0252-qwen4-qsa (V1-159): a BF16 tensor widened to F32 (whirl/bf16.h, exact) into a new allocation of 2x its bytes.
+    // mat() takes this for BF16 matrices (the Mat says f32, row_bytes = ncols * 4), vec() for BF16 vectors.
+    DevPtr uploadBf16(const gguf::TensorInfo& t);
     Mat mat(const std::string& name);
     // Two matrices with the same row layout in one allocation: a's rows, then
     // b's (a.ptr / b.ptr point at the two parts; bytes are unchanged, so a GEMV
@@ -97,6 +100,10 @@ public:
     // v0252-qwen4-ple: the PLE block of layer cfg.q4.ple_layer into w.ple (nothing when !cfg.q4.ple; not called by Model::load
     // yet, like hcTrunk)
     void pleBlock();
+    // v0252-qwen4-qsa (qwen4exp): the lightning indexer of every attention layer (blk.N.indexer.q_proj / k_proj / q_norm /
+    // k_norm .weight; BF16 projections widened to F32) into w.qsa_layers[N] (other layers stay unbound). Not called by
+    // Model::load yet (it refuses qwen4exp until the PLE forward is in; progress\v0252-qwen4-qsa.HANDOFF.md).
+    void qsaTrunk();
     // ---- Model::loadDrafter: the DFlash2 drafter's tensors (cfg = the drafter's config, validated)
     std::unique_ptr<DFlashW> dflash(const DFlashConfig& dc);
 

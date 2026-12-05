@@ -103,6 +103,7 @@ LoadEstimate estimateLoad(const gguf::File& f, const Config& cfg, bool embd_on_h
         if (r.embd_on_host && t.name == "token_embd.weight") continue;
         if (no_mtp && cfg.n_nextn > 0 && t.name.starts_with(nextn_prefix)) continue;
         r.weights += t.nbytes();
+        if (t.type == GgmlType::bf16) r.weights += t.nbytes();  // v0252-qwen4-qsa (V1-159): uploaded widened to F32 (2x)
         if (t.type == GgmlType::mxfp4) r.weights += t.rows();  // per-row reference exponents
         // layer matrices of the main blocks (not the nextn block): scratch sizes
         if (t.n_dims != 2 || t.name.rfind("blk.", 0) != 0) continue;
@@ -162,11 +163,18 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     const Config& cfg = m.cfg;
     // every tensor's type and shape against cfg, before any GPU allocation
     cfg.validateTensors(f);
-    // v0252-qwen4-w1: a qwen4exp file passes the config and tensor checks, but this build has no forward pass for its
-    // hyper-connection / QSA / PLE layers yet (ADR-0028 amendment 1, W5+): refuse before any GPU work
+    // v0252-qwen4-w1: a qwen4exp file passes the config and tensor checks, but this build has no complete forward pass for it
+    // yet (ADR-0028 amendment 1): refuse before any GPU work. In place: the hyper-connection forward (V1-160: forward/hc.cpp,
+    // WeightLoader::hcTrunk), BF16 -> F32 upload and the QSA first version (V1-159 / V1-162: forward/qsa.cpp,
+    // WeightLoader::qsaTrunk, contexts up to qsa::denseLimit) and the PLE forward plumbing (V1-161: forward/ple.cpp,
+    // WeightLoader::pleBlock). Still missing before this refusal can go: the PLE table rows (Context::ple_src with the mode's
+    // table file, V1-165), the sigmoid output gate of Qwen4's DeltaNet layers (qwen35 uses silu;
+    // progress/v0252-qwen4-qsa.PRIOR_ART.md section 1.2), and here: ld.hcTrunk() / ld.pleBlock() / ld.qsaTrunk() after the
+    // layers and max_ctx capped at qsa::denseLimit(cfg).
     if (cfg.q4.hc)
         throw ModelError("UnsupportedArch", "general.architecture = 'qwen4exp': recognised (config and tensors valid), but this build "
-                                            "cannot run it yet (no qwen4exp forward pass)");
+                                            "cannot run it yet (no complete qwen4exp forward pass: the PLE table and the loader "
+                                            "binding are missing)");
     // integrated GPU (Radeon 8060S): the weights, buffers and a minimal KV cache must fit the BIOS
     // carve-out, checked before the first device-memory call (a tiny carve-out makes the runtime fail
     // with hipError 719 in hipModuleLoadData; UMA-1). Discrete GPUs: umaMemory reads nothing else.

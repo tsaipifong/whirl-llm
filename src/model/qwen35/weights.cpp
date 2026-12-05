@@ -7,6 +7,7 @@
 #include "model/qwen35/weight_loader.h"
 
 #include "platform/fs.h"
+#include "whirl/bf16.h"  // v0252-qwen4-qsa: BF16 -> F32 upload
 #include "whirl/common.h"
 
 #include <algorithm>
@@ -121,9 +122,44 @@ DevPtr WeightLoader::uploadMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
     return dst;
 }
 
+// v0252-qwen4-qsa (PLAN V1-159): a BF16 tensor goes to the device as F32 (whirl/bf16.h: the 16 bits shifted up, exact for
+// every value), read and widened in staging-sized chunks. type_bytes[bf16] counts the F32 bytes uploaded, bf16_src_bytes
+// the file's bytes.
+DevPtr WeightLoader::uploadBf16(const gguf::TensorInfo& t) {
+    const u64 n_el = t.nbytes() / 2;
+    if (n_el == 0) throw ModelError("UnsupportedTensorType", std::string(t.name));
+    const u64 out_bytes = n_el * 4;
+    const DevPtr dst = dev_.alloc(out_bytes);
+    const u64 base = f_.absOffset(t);
+    const u64 per = std::max<u64>(1, staging_len_ / 6);  // 2 bytes in + 4 bytes out per element in the staging buffer
+    std::uint8_t* in = staging_;
+    float* out = reinterpret_cast<float*>(staging_ + ((per * 2 + 3) & ~u64(3)));
+    for (u64 e0 = 0; e0 < n_el;) {
+        const u64 ne = std::min(per, n_el - e0);
+        file_.read(in, static_cast<std::size_t>(ne * 2), base + e0 * 2);
+        bf16::toF32Row(in, out, static_cast<std::size_t>(ne));
+        dev_.upload(dst + e0 * 4, out, static_cast<std::size_t>(ne * 4));
+        e0 += ne;
+    }
+    stats_.bytes += out_bytes;
+    stats_.tensors += 1;
+    w_.type_bytes[ti(GgmlType::bf16) % n_types] += out_bytes;
+    w_.bf16_src_bytes += t.nbytes();
+    return dst;
+}
+
 Mat WeightLoader::mat(const std::string& name) {
     const gguf::TensorInfo* t = f_.tensor(name);
     if (!t) throw ModelError("MissingTensor", name);
+    if (t->type == GgmlType::bf16 && k_.gemv1[ti(GgmlType::f32)] != nullptr) {
+        Mat r;
+        r.ty = GgmlType::f32;
+        r.ncols = static_cast<u32>(t->ne[0]);
+        r.nrows = static_cast<u32>(t->rows());
+        r.row_bytes = static_cast<u64>(t->ne[0]) * 4;
+        r.ptr = uploadBf16(*t);
+        return r;
+    }
     if (k_.gemv1[ti(t->type) % n_types] == nullptr)
         throw ModelError("UnsupportedTensorType", name + ": no kernel for type " + gguf::typeName(t->type));
     Mat r;
@@ -167,6 +203,7 @@ std::pair<Mat, Mat> WeightLoader::matPair(const std::string& na, const std::stri
 DevPtr WeightLoader::vec(const std::string& name) {
     const gguf::TensorInfo* t = f_.tensor(name);
     if (!t) throw ModelError("MissingTensor", name);
+    if (t->type == GgmlType::bf16) return uploadBf16(*t);  // v0252-qwen4-qsa: widened to f32, exact
     if (t->type != GgmlType::f32) throw ModelError("UnsupportedTensorType", name + ": expected f32, got " + gguf::typeName(t->type));
     return upload(*t);
 }
@@ -185,6 +222,10 @@ MoeW WeightLoader::moe(u32 il) {
     w.router.ncols = cfg.n_embd;
     w.router.nrows = cfg.n_expert;
     w.router.row_bytes = static_cast<u64>(cfg.n_embd) * 4;
+    // v0252-qwen4-qsa: mat() would widen BF16 experts to F32 (2x the bytes) and then find no MoE kernel: refuse first
+    for (const char* e : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+        if (const gguf::TensorInfo* te = f_.tensor(bn(il, e)); te != nullptr && te->type == GgmlType::bf16)
+            throw ModelError("UnsupportedTensorType", bn(il, e) + ": no MoE kernel for type bf16");
     w.gate = mat(bn(il, "ffn_gate_exps.weight"));
     w.up = mat(bn(il, "ffn_up_exps.weight"));
     w.down = mat(bn(il, "ffn_down_exps.weight"));
@@ -312,6 +353,20 @@ void WeightLoader::pleBlock() {
     w_.ple_w.norm_query = vec(bn(il, "ple_norm_query.weight"));
     w_.ple_w.norm_conv = vec(bn(il, "ple_norm_conv.weight"));
     w_.ple_w.conv = vec(bn(il, "ple_conv1d.weight"));
+}
+
+void WeightLoader::qsaTrunk() {
+    const Config& cfg = cfg_;
+    if (!cfg.q4.qsa) return;
+    w_.qsa_layers.assign(cfg.n_layer, IdxW{});
+    for (u32 il = 0; il < cfg.n_layer; ++il) {
+        if (!cfg.isAttn(il)) continue;
+        IdxW& x = w_.qsa_layers[il];
+        x.q_proj = mat(bn(il, "indexer.q_proj.weight"));
+        x.k_proj = mat(bn(il, "indexer.k_proj.weight"));
+        x.q_norm = vec(bn(il, "indexer.q_norm.weight"));
+        x.k_norm = vec(bn(il, "indexer.k_norm.weight"));
+    }
 }
 
 std::unique_ptr<DFlashW> WeightLoader::dflash(const DFlashConfig& dc) {

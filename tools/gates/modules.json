@@ -220,6 +220,11 @@
                             "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
                             "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
                             "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
+   "forward.qsa": {"metrics": ["stage.decode_step", "stage.verify", "stage.prefill_chunk"],
+                   "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
+                             "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
+                             "balance": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"],
+                             "fast": ["task_accuracy", "kl_guard", "stage_time", "speed_ab"]}},
    "forward.mtp_verify": {"metrics": ["stage.verify"],
                           "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_golden", "stage_time"],
                                     "precise": ["golden_exact", "stage_golden", "stage_time", "speed_ab"],
@@ -620,6 +625,13 @@
    "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
    "manual": ["V1-165: first 8060S correctness run of the qwen4exp forward (main session, after V1-159 / V1-162; loader binds WeightLoader::pleBlock and Context::ple_src)"]
   },
+  "forward.qsa": {
+   "id": "V1-162", "desc": "qwen4exp Qwen Sparse Attention, first version (v0252-qwen4-qsa, ADR-0028 amendment 1): the rules and CPU reference of the lightning indexer (include/whirl/qsa.h: qsaPath, denseLimit = c * (top_k / c) + c - 1 = 2051, contextRefusal, selectBlocks / selectedCells, poolKey / indexerQ / score, the indexer cache writeRow; tests in whirl-model-tests testQwen4Qsa) and the forward plumbing Context::qsaBegin / qsaAttn / qsaEnsure / qsaSeq (forward/qsa.cpp) that runHc takes on the attention layers when qsa::qsaPath(cfg) (qwen4exp only): rows past the dense limit refused, the indexer cache written per position, the attention itself the existing dense attnBlock (equal to QSA up to the limit). Not run on a GPU yet (V1-165); the sparse kernels are V1-166",
+   "paths": ["src/model/qwen35/forward/qsa.cpp", "include/whirl/qsa.h"], "lands_on": "v0252-qwen4-qsa (V1-162)",
+   "callers": "rdeps",
+   "steps": ["cpu_model", "cpu_iso_forward_run", "cpu_iso_forward"],
+   "manual": ["V1-165: first 8060S correctness run of the qwen4exp forward (main session)", "V1-166: the block-sparse kernels read the indexer cache this module writes"]
+  },
   "forward.mtp_verify": {
    "id": "F4b", "desc": "Model forward MTP drafting and speculative verify: token upload (setTokens / setTokensDev / ctlSlot), the MTP block (mtpForward / mtpEnqueue / mtpBatchStepEx), DFlash2 layer-input capture, batched and single verify (verifyBatchEnqueue / verifyEnqueueEx / verify), the replay commit commitSeq, snapshot restore, draft-head logits and argmax / cycle readback",
    "paths": ["src/model/qwen35/forward/mtp_verify.cpp"], "lands_on": "arch025-f4 (F4)",
@@ -657,7 +669,7 @@
   },
   "model.weights": {
    "id": "M1", "desc": "qwen35 weights (R-8a): qwen35::Weights (tok_embd, embd_host, output, output_norm, layers, mtp, type_bytes, mx_fold_lossy; Model's base) and the weight types (Mat, Layer, ...); WeightLoader + Reader: file reads, MXFP4 repack, name -> field binding, type / kernel / shape checks for Model::load and Model::loadDrafter (device side injected: Model::alloc ledger, hip::upload); what it fills besides Weights: LoadStats and the DFlash2 drafter types (load_types.h; arch025-lane2 N9 S2c: weight_loader.h no longer includes whirl/model.h)",
-   "paths": ["src/model/qwen35/weights.h", "src/model/qwen35/weights.cpp", "src/model/qwen35/weight_loader.h", "src/model/qwen35/load_types.h"], "lands_on": "arch025-m1 (M1)",
+   "paths": ["src/model/qwen35/weights.h", "src/model/qwen35/weights.cpp", "src/model/qwen35/weight_loader.h", "src/model/qwen35/load_types.h", "include/whirl/bf16.h"], "lands_on": "arch025-m1 (M1)",
    "steps": ["cpu_iso_model_weights", "cpu_model", "alloc_seq", "st_swift_precise", "st_swift_balance", "st_swift_fast", "st_moe_precise", "st_moe_balance", "st_moe_fast", "golden_swift", "golden_moe"],
    "gpus": {"alloc_seq": 2, "st_swift_precise": 2, "st_swift_balance": 2, "st_swift_fast": 2, "st_moe_precise": 2, "st_moe_balance": 2, "st_moe_fast": 2,
             "golden_swift": 2, "golden_moe": 2},

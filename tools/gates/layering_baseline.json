@@ -297,6 +297,10 @@
   ],
   [
    "forward.hc",
+   "forward.qsa"
+  ],
+  [
+   "forward.hc",
    "model.types"
   ],
   [
@@ -322,6 +326,14 @@
   [
    "forward.prefill",
    "forward.dispatch"
+  ],
+  [
+   "forward.qsa",
+   "forward.dispatch"
+  ],
+  [
+   "forward.qsa",
+   "model.types"
   ],
   [
    "forward.run",

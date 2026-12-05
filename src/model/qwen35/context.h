@@ -668,6 +668,29 @@ protected:
     struct PleState;
     std::shared_ptr<PleState> ple_st;
     void pleBlock(std::uint32_t n);
+    // ---- v0252-qwen4-qsa (forward/qsa.cpp): Qwen Sparse Attention of a qwen4exp model, first version (whirl/qsa.h): kraw
+    // [max_batch][D] f32 (the forward's raw indexer keys); per sequence slot the indexer cache [qsa layer][denseLimit][2 D]
+    // f32 on the device + its host mirror; slot[i] = the qsa layer index of trunk layer i (-1: DeltaNet); h_pos / h_seq the
+    // forward's row positions and sequences (qsaBegin). Allocated at the first QSA forward.
+    struct QsaSeqCache {
+        DevPtr dev = 0;
+        std::vector<float> host;
+    };
+    struct QsaBufs {
+        DevPtr kraw = 0;
+        std::uint32_t n_slots = 0;
+        std::vector<std::int32_t> slot;
+        std::vector<QsaSeqCache> seqs;
+        std::vector<std::vector<float>> h_knorm;
+        std::vector<float> h_kraw;
+        std::vector<std::int32_t> h_pos;
+        std::vector<std::uint32_t> h_seq;
+    };
+    QsaBufs qsab;
+    void qsaEnsure();
+    QsaSeqCache& qsaSeq(std::uint32_t s);
+    void qsaBegin(std::uint32_t n);
+    void qsaAttn(std::size_t i, std::uint32_t n);
 };
 
 }  // namespace whirl::qwen35

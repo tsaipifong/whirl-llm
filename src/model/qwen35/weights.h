@@ -105,6 +105,13 @@ struct HcMixW {
     Mat down, inject, down_inject, up;
 };
 
+// v0252-qwen4-qsa (qwen4exp): the lightning indexer of one attention layer (whirl/qsa.h, forward/qsa.cpp): q_proj [E ->
+// heads x D] and k_proj [E -> D] (BF16 in the file, F32 on the device), q_norm / k_norm gamma [D] f32.
+struct IdxW {
+    Mat q_proj, k_proj;
+    DevPtr q_norm = 0, k_norm = 0;
+};
+
 // The two mixers of one qwen4exp trunk layer: before the token mixer (blk.N.hc_attn_*) and before the MoE (blk.N.hc_ffn_*).
 struct HcLayerW {
     HcMixW attn, ffn;
@@ -143,8 +150,13 @@ struct Weights {
     HcMixW hc_head;
     // v0252-qwen4-ple: the PLE block's weights (unbound, key.ptr == 0, for qwen35 / qwen35moe and until the loader binds them)
     PleW ple_w;
-    // bytes uploaded per GGUF type (WeightLoader; a DFlash2 drafter's tensors are counted too)
+    // v0252-qwen4-qsa: the indexer of each qwen4exp attention layer (index = trunk layer; DeltaNet layers unbound; empty for
+    // qwen35 / qwen35moe; WeightLoader::qsaTrunk)
+    std::vector<IdxW> qsa_layers;
+    // bytes uploaded per GGUF type (WeightLoader; a DFlash2 drafter's tensors are counted too). v0252-qwen4-qsa (V1-159): a
+    // BF16 tensor is uploaded as F32, so type_bytes[bf16] counts its VRAM (F32) bytes and bf16_src_bytes its file bytes
     std::array<std::uint64_t, n_types> type_bytes{};
+    std::uint64_t bf16_src_bytes = 0;
     // MXFP4 repack (WeightLoader::uploadMx, kernels::repackMxfp4Row): folded blocks that were rounded (tune.cpp log)
     std::uint64_t mx_fold_lossy = 0;
 };

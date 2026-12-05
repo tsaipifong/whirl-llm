@@ -41,6 +41,7 @@ hdr       src/platform/env.h
 hdr       src/platform/fs.h
 hdr       src/platform/fs_fake.h
 hdr       include/whirl/kernels_abi_layout.h
+hdr       include/whirl/bf16.h
 # test program (fake_hip.cpp: the HIP layer's link double)
 testsrc   tests/iso/model.weights/weights_tests.cpp
 testsrc   tests/iso/fake_hip.cpp
