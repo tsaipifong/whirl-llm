@@ -43,6 +43,9 @@ struct Options {
     std::string device;
     // vision: encoder, idle release seconds, weight mode, embedding cache MiB
     std::optional<std::string> mmproj;
+    // v0252-qwen4-ngram: the Qwen4 PLE n-gram table files (ngram::Files; the file by mode is ngram::choose)
+    std::optional<std::string> ngram;       // --ngram FILE: Q8_0 table (precise, balance; fast when no 4-bit table)
+    std::optional<std::string> ngram_fast;  // --ngram-fast FILE: 4-bit table (fast)
     std::uint32_t vis_idle_s = 60;
     std::string vis_mode = "auto";
     std::uint64_t vis_cache_mb = 1024;

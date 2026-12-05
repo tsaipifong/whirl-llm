@@ -21,6 +21,8 @@ std::uint64_t tierFingerprint(const FingerprintInputs& in) {
                                      in.model_base, in.tensors, in.bytes, in.kv_name, in.use_mtp, in.n_gdn, in.ck_bytes,
                                      in.page_bytes, in.max_batch));
     h = tier::hashStr(h, "numerics " + in.numerics);
+    // v0252-qwen4-ngram: the n-gram table file (only when one is read: no table = the key before this field)
+    if (!in.ngram.empty()) h = tier::hashStr(h, "ngram " + in.ngram);
     // legacy_no_gpu: the format before FIX-NUM P2-2 (tests compare with it). Otherwise the GPU identity
     // is required: no silent fallback to the old format when it is empty (FIX-TEST-A, FR-TEST P2-3).
     if (in.legacy_no_gpu) {
@@ -66,6 +68,7 @@ FingerprintInputs serverFingerprintInputs(const ServerIdentity& s) {
     in.gpu_name = s.gpu_name;
     in.kernel_set = std::format("{} co {}", s.kernel_arch, s.kernel_co_bytes);
     in.env = s.env;
+    in.ngram = s.ngram;
     return in;
 }
 

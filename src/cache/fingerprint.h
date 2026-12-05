@@ -31,6 +31,9 @@ struct FingerprintInputs {
     std::string numerics;
     // WHIRL_* environment (any order; filtered by fingerprintEnvKept)
     std::vector<std::pair<std::string, std::string>> env;
+    // v0252-qwen4-ngram: the n-gram table file this process reads (ngram::identity: name, size, type, rows, header hash);
+    // "" = no table (every model without PLE: the key is then exactly the format before this field)
+    std::string ngram;
     // tests only: hash the format from before FIX-NUM P2-2 (no GPU identity; the three GPU fields
     // must then be empty). Without it an empty gpu_arch or kernel_set is an error (FIX-TEST-A,
     // FR-TEST P2-3: an empty GPU identity used to fall back silently to the old format, so two GPUs
@@ -55,6 +58,7 @@ struct ServerIdentity {
     std::string kernel_arch;            // hip::archName of the code object the model loaded
     std::uint64_t kernel_co_bytes = 0;  // that code object's size (0: none embedded)
     std::vector<std::pair<std::string, std::string>> env;
+    std::string ngram;  // v0252-qwen4-ngram: ngram::identity of the table file read ("" = none)
 };
 
 // The server's fingerprint inputs (FIX-TEST-A, FR-TEST P2-3: this assembly was inline in

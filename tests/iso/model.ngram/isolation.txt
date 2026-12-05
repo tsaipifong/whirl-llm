@@ -1,0 +1,47 @@
+# ARCH-1 8.5 isolation check of model.ngram (v0252-qwen4-ngram, PLAN V1-158): the Qwen4 PLE n-gram table module (src/model/ngram:
+# row hash, table file, row fetch, file by mode) built with its own tests (tests/iso/model.ngram/ngram_tests.cpp).
+# Declared dependencies: gguf (the reader + util.cpp's MappedFile, platform args / fs), platform.sys (prefetch), numerics
+# (contract.abi: Mode, Plan, ngram_prec_by_mode; with dump.cpp + platform env). Format: tests/sampling/isolation.txt.
+module    model.ngram
+exe       whirl-iso-model-ngram-tests
+mutate    src/model/ngram/hash.cpp
+mutate    src/model/ngram/table.cpp
+mutsym    hip
+mutsym    engine
+mutsym    model
+# module sources
+src       src/model/ngram/hash.cpp
+src       src/model/ngram/table.cpp
+# declared dependency sources
+src       src/gguf/gguf.cpp
+src       src/common/util.cpp
+src       src/common/numerics.cpp
+src       src/common/dump.cpp
+src       src/platform/args_win.cpp
+src       src/platform/fs_win.cpp
+src       src/platform/env_win.cpp
+src       src/platform/sys_win.cpp
+# headers (include closure of the files above)
+hdr       src/model/ngram/ngram.h
+hdr       include/whirl/common.h
+hdr       include/whirl/gguf.h
+hdr       include/whirl/numerics.h
+hdr       include/whirl/kv_format.h
+hdr       include/whirl/dump.h
+hdr       include/whirl/kernels_abi.h
+hdr       include/whirl/kernels_abi_layout.h
+hdr       include/whirl/small_helpers.h
+hdr       include/whirl/hip.h
+hdr       include/whirl/device_mem.h
+hdr       include/whirl/uma_mem.h
+hdr       include/whirl/thread_annotations.h
+hdr       src/platform/args.h
+hdr       src/platform/fs.h
+hdr       src/platform/fs_fake.h
+hdr       src/platform/env.h
+hdr       src/platform/sys.h
+# test program
+testsrc   tests/iso/model.ngram/ngram_tests.cpp
+testhdr   tests/iso/model.ngram/ngram_vectors.inc
+testhdr   tests/iso/iso_test.h
+testhdr   tests/test_check.h

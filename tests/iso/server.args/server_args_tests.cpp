@@ -33,6 +33,15 @@ void testFlags() {
     ISO_THROWS(parseServerArgs({"m.gguf", "--no-such-option"}, visOk), ArgError);
 }
 
+// v0252-qwen4-ngram (PLAN V1-158): --ngram FILE (Q8_0 n-gram table) / --ngram-fast FILE (4-bit table); unset by default
+void testNgramOptions() {
+    const Options d = parseServerArgs({"m.gguf"}, visOk);
+    ISO_CHECK(!d.ngram && !d.ngram_fast);
+    const Options o = parseServerArgs({"m.gguf", "--ngram", "C:\\t\\engram-Q8_0.gguf", "--ngram-fast", "C:\\t\\engram-IQ4_NL.gguf"}, visOk);
+    ISO_CHECK(o.ngram && *o.ngram == "C:\\t\\engram-Q8_0.gguf" && o.ngram_fast && *o.ngram_fast == "C:\\t\\engram-IQ4_NL.gguf");
+    ISO_THROWS(parseServerArgs({"m.gguf", "--ngram"}, visOk), ArgError);
+}
+
 void testResolve() {
     Options o;
     const ResolvedConfig r = resolveServerConfig(o, std::nullopt);
@@ -280,5 +289,5 @@ void testCliOverEnv() {
 }
 
 int main(int argc, char** argv) {
-    return iso::run("server.args", {{"defaults", testDefaults}, {"flags", testFlags}, {"resolve", testResolve}, {"served_model_name", testServedModelName}, {"kv_ssd_mode", testKvSsdMode}, {"kv_tier_setup", testKvTierSetup}, {"cli_over_env", testCliOverEnv}, {"ssd_dir_for_exe_id", testSsdDirForExeId}, {"kv_ssd_dir_budget", testKvSsdDirBudget}}, argc, argv);
+    return iso::run("server.args", {{"defaults", testDefaults}, {"flags", testFlags}, {"resolve", testResolve}, {"served_model_name", testServedModelName}, {"kv_ssd_mode", testKvSsdMode}, {"kv_tier_setup", testKvTierSetup}, {"cli_over_env", testCliOverEnv}, {"ssd_dir_for_exe_id", testSsdDirForExeId}, {"kv_ssd_dir_budget", testKvSsdDirBudget}, {"ngram_options", testNgramOptions}}, argc, argv);
 }

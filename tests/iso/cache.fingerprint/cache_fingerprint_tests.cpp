@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
                      {"dump_env", testFingerprintDumpEnv},
                      {"platform_env", testFingerprintPlatformEnv},
                      {"vis_copy_delay_env", testFingerprintVisCopyDelayEnv},
-                     {"server_inputs", testServerFingerprintInputs}},
+                     {"server_inputs", testServerFingerprintInputs},
+                     {"ngram", testFingerprintNgram}},
                     argc, argv);
 }

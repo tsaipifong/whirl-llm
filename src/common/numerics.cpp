@@ -34,6 +34,7 @@ constexpr std::array<ItemInfo, n_items> k_items = {{
     {"moeskip", "skip low-weight MoE experts"},
     {"a8", "int8 activations for K-quant prefill (W4A8)"},
     {"a4", "int4 activations for prefill (W4A4)"},
+    {"ngram4", "4-bit n-gram table file"},
 }};
 
 // v0252-headq: the plan note of headq (no parenthesis or semicolon: tests cut an item entry at its closing one and the
@@ -1098,6 +1099,13 @@ Plan plan(const Request& r_in, const Target& t) {
     // Target::moeskip_default (moeskip_fast_default_r9700 / _8060s), for MoE models with MXFP4 experts only (a dense model's
     // log line stays as it was)
     if (r.mode == Mode::fast && !r.custom && t.moeskip_default && t.moe && t.moe_mxfp4) r.items |= bit(Item::moeskip);
+    // v0252-qwen4-ngram: ngram4 by the per-mode table (ngram_prec_by_mode) for a plain mode; on a model without a PLE table
+    // never requested, also not by an explicit list (its plan and log line stay exactly as they were)
+    if (!t.ple) r.items &= ~bit(Item::ngram4);
+    else if (!r.custom) {
+        if (ngram_prec_by_mode[static_cast<std::size_t>(r.mode)] == NgramPrec::q4) r.items |= bit(Item::ngram4);
+        else r.items &= ~bit(Item::ngram4);
+    }
     Plan p;
     p.mode = r.mode;
     p.source = r.source;
@@ -1184,6 +1192,13 @@ Plan plan(const Request& r_in, const Target& t) {
                 // v0252-headq (PLAN V1-143): the Model builds the copy at load from this item (Model::applyHeadq)
                 why = headqWhy(t);
                 if (why.empty()) note = k_headq_note;
+                break;
+            case Item::ngram4:
+                // v0252-qwen4-ngram: the loader passes Target::ngram_q4_file; ngram::choose() takes the file (no note text with
+                // parentheses or semicolons: tests cut an item entry at its closing one)
+                if (!t.ple) why = "no PLE n-gram table in this model";
+                else if (!t.ngram_q4_file) why = "no 4-bit n-gram file given with --ngram-fast: the Q8_0 file is used";
+                else note = "4-bit n-gram table file from --ngram-fast";
                 break;
             case Item::moeskip:
                 // v0252-f5 (feat027-moeskip-r1 4b6474b): the routing entry points in this code object; the per-path decode /
@@ -1315,7 +1330,8 @@ std::string logLine(const Plan& p) {
         l += std::string(" - f16/f32 prefill activations, ") + (p.q8dec ? "" : "f16 decode / verify activations, ") + "f32 DeltaNet, f16 KV";
     else l += " - enabled: " + (en.empty() ? std::string("none") : en);
     if (p.mode != Mode::precise || !sk.empty()) l += "; skipped: " + (sk.empty() ? std::string("none") : sk);
-    if (p.mode == Mode::fast && !p.on(Item::kvq4) && !p.on(Item::relaxacc) && !p.on(Item::moeskip) && !p.on(Item::headq))
+    if (p.mode == Mode::fast && !p.on(Item::kvq4) && !p.on(Item::relaxacc) && !p.on(Item::moeskip) && !p.on(Item::headq) &&
+        !p.on(Item::ngram4))
         l += "; no fast item applies here: fast runs as balance";
     for (const std::string& o : p.overrides) l += "; " + o;
     l += std::string("; decode: ") + (p.q8dec ? k_q8dec : k_f16dec);

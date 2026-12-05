@@ -46,6 +46,9 @@ if(WHIRL_WITH_HIP)
     ${CMAKE_SOURCE_DIR}/src/model/device.cpp
     ${CMAKE_SOURCE_DIR}/src/model/dflash.cpp
     ${CMAKE_SOURCE_DIR}/src/model/draft_vocab_embed.cpp
+    # v0252-qwen4-ngram: the Qwen4 PLE n-gram table (hash, table file, row fetch, file by mode; CPU only)
+    ${CMAKE_SOURCE_DIR}/src/model/ngram/hash.cpp
+    ${CMAKE_SOURCE_DIR}/src/model/ngram/table.cpp
     "${WHIRL_DRAFT_VOCAB_CC}")
   target_include_directories(whirl_model PUBLIC ${CMAKE_SOURCE_DIR}/include)
   # whirl_device: device::hipBackend() and the src/device RAII handles that own the model buffers (arch024 S11)

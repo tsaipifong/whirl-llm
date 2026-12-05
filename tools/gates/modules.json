@@ -137,6 +137,8 @@
    "chat": {"metrics": [], "metrics_none": "template rendering once per request, no bench key", "proof": {"refactor": ["exit_rule", "golden_exact", "server_log_scan"]}},
    "json": {"metrics": ["host.sched.request_ms"], "proof": {"refactor": ["exit_rule", "golden_exact", "move_equal"]}},
    "gguf": {"metrics": [], "metrics_none": "model file parse at load, no bench key", "proof": {"refactor": ["exit_rule", "golden_exact", "startup_sizing"]}},
+   "model.ngram": {"metrics": [], "metrics_none": "v0252-qwen4-ngram: the Qwen4 n-gram table rows on the CPU; no forward reads it yet (W6), its cost is the CPU micro-benchmark in tests/iso/model.ngram (QWEN4_NGRAM_BENCH=1)",
+                   "proof": {"refactor": ["exit_rule", "golden_exact"]}},
    "ops.*": {"metrics": ["stage.decode_step", "stage.verify", "stage.prefill_chunk"], "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "stage_time"]}},
    "hip.*": {"metrics": [], "metrics_none": "HIP runtime layer: its cost shows in the forward stage times", "proof": {"refactor": ["exit_rule", "golden_exact", "work_trace", "alloc_sequence"]}},
    "release": {"metrics": [], "metrics_none": "release front-end runs once per process, no bench key", "proof": {"refactor": ["exit_rule", "golden_exact"]}},
@@ -1302,6 +1304,12 @@
    "callers": "rdeps",
    "manual": ["V-move: scratch/a25_m5/move_check.py (server_model.cpp == backend_qwen35.cpp with the named lines)",
               "V-work both GPUs: code objects cuid-equivalent; golden server and srv_mt_precise / _moe == the exe before the change"]
+  },
+  "model.ngram": {
+   "id": "V1-158", "desc": "Qwen4 (qwen4exp) PLE n-gram table on the CPU (v0252-qwen4-ngram; DISCOVERY qwen4-whirl W3 / 1.1; ADR-0027 amendments 2 / 4 / 5): the row hash exactly as llama.cpp b12969 qwen4exp.cpp:1311-1373 (EOS reset, image token), the separate table GGUF (own single-tensor file and the llama.cpp split 2/2 form), row prefetch (platform::sys::prefetch) and decode (Q8_0 / IQ4_NL / Q4_0 / F16 / BF16 / F32), the table file identity for the prefix-cache fingerprint and the file by numerics mode (ngram::choose over numerics::ngram_prec_by_mode, item ngram4). Ends at the row indices and the decoded rows; the PLE forward is W6",
+   "paths": ["src/model/ngram/*"], "lands_on": "v0252-qwen4-ngram",
+   "steps": ["cpu_iso_model_ngram", "cpu_model", "cpu_server"],
+   "callers": "rdeps"
   }
  }
 }

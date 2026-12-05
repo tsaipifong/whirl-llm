@@ -54,6 +54,7 @@ int main() {
     testFingerprintDumpEnv();
     testFingerprintPlatformEnv();  // arch025 PL1
     testFingerprintVisCopyDelayEnv();  // arch025-i6vis (I6, X4 K4)
+    testFingerprintNgram();  // v0252-qwen4-ngram (fails to build before the change: no FingerprintInputs::ngram)
 #ifndef WHIRL_ISO_NO_SOURCE_TREE  // arch025-iso4: the isolated program (tests/iso/cache) has no source tree to scan; the case runs in whirl-cache-tests
     testFingerprintEnvClassified();    // arch025-i6vis: every WHIRL_* read is classified
 #endif

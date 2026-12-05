@@ -664,3 +664,33 @@ static void testFingerprintPlatformEnv() {
     CHECK(fingerprintEnv() == baseFingerprintEnv());
 #endif
 }
+// v0252-qwen4-ngram (PLAN V1-158): the n-gram table file identity (ngram::identity) is part of the key when a table is
+// used; no table (every qwen35 / qwen35moe run) keeps the key of the format before it (the pinned values above).
+static void testFingerprintNgram() {
+    FingerprintInputs in;
+    in.exe_id = 0x1234abcd;
+    in.model_base = "Qwen4-35B-A3B-MXFP4-candB-expertsonly.gguf";
+    in.tensors = 1500;
+    in.bytes = 21'000'000'000ull;
+    in.kv_name = "f16";
+    in.numerics = "precise";
+    in.legacy_no_gpu = true;
+    const std::uint64_t none = tierFingerprint(in);
+    CHECK(none == oldFingerprint(in, {}));  // empty ngram: the old format
+    FingerprintInputs a = in, b = in;
+    a.ngram = "Qwen4-engram-Q8_0.gguf bytes 21760490336 type q8_0 rows 160003584 hdr 0123456789abcdef";
+    b.ngram = "Qwen4-engram-Q8_0.gguf bytes 21760490336 type q8_0 rows 160003584 hdr 0123456789abcdee";
+    CHECK(tierFingerprint(a) != none);
+    CHECK(tierFingerprint(a) == tierFingerprint(a));
+    CHECK(tierFingerprint(a) != tierFingerprint(b));  // same name and size, other header: another table
+    // the server assembly carries it through
+    ServerIdentity s;
+    s.model_path = "C:\m\Qwen4.gguf";
+    s.gpu_arch = "gfx1151";
+    s.kernel_arch = "gfx1151";
+    s.kernel_co_bytes = 1;
+    s.ngram = a.ngram;
+    CHECK(serverFingerprintInputs(s).ngram == a.ngram);
+    s.ngram.clear();
+    CHECK(serverFingerprintInputs(s).ngram.empty());
+}
