@@ -28,6 +28,7 @@ src       src/model/qwen35/model_scratch.cpp
 src       src/model/qwen35/layer_subset.cpp
 src       src/model/qwen35/forward/run.cpp
 src       src/model/qwen35/forward/hc.cpp
+src       src/model/qwen35/forward/qsa.cpp
 src       src/model/qwen35/forward/mtp_verify.cpp
 src       src/model/qwen35/forward/prefill.cpp
 src       src/model/qwen35/forward/vision_rows.cpp
@@ -76,6 +77,7 @@ hdr       include/whirl/dflash_policy.h
 hdr       include/whirl/dump.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/hc.h
+hdr       include/whirl/qsa.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/gpu_select.h
 hdr       include/whirl/gpu_select.h
@@ -160,6 +162,7 @@ hdr       include/whirl/small_helpers.h
 hdr       include/whirl/device_pick.h
 hdr       src/config/run_settings.h
 hdr       src/platform/path_budget.h
+hdr       include/whirl/bf16.h
 # test program (fake_hip.cpp: the HIP layer's link double)
 testsrc   tests/iso/model.qwen35.arch/arch_table_tests.cpp
 testsrc   tests/iso/fake_hip.cpp

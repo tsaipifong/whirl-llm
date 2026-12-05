@@ -13,6 +13,8 @@
 #include "model/exec_dump.h"  // arch025-lane2 N3: execDump moved out of whirl/dump.h
 #include "whirl/gguf.h"
 #include "whirl/hc.h"  // v0252-qwen4-hc: the hyper-connection CPU reference (qwen4_hc_tests.inc)
+#include "whirl/bf16.h"  // v0252-qwen4-qsa: BF16 -> F32 (qwen4_qsa_tests.inc)
+#include "whirl/qsa.h"  // v0252-qwen4-qsa: the QSA rules and CPU reference (qwen4_qsa_tests.inc)
 #include "whirl/kernels_abi.h"
 #include "whirl/kv_layout.h"
 #include "whirl/model.h"
@@ -43,6 +45,7 @@
 #include <memory>
 #include <fstream>
 #include <functional>
+#include <sstream>  // v0252-qwen4-qsa: index.tsv of a reference dump (qwen4_qsa_tests.inc)
 #include <format>
 #include <iterator>
 #include <regex>
@@ -3756,6 +3759,8 @@ void testWeightBinding() {
     }
 }
 
+#include "qwen4_qsa_tests.inc"  // v0252-qwen4-qsa: testQwen4Qsa (QSA first version, BF16 upload)
+
 
 // arch025-M2 (R-8b): qwen35::KvPool / SeqTable / kvArrays (src/model/qwen35/kv.h) on the host. A fake device side
 // (alloc_zero hands out distinct addresses and logs the size, free logs the address) stands for the Model's ledger.
@@ -5249,6 +5254,7 @@ int main(int argc, char** argv) {
     testLoadValidation();
     testQwen4Config();  // v0252-qwen4-w1
     testQwen4Hc();  // v0252-qwen4-hc
+    testQwen4Qsa();  // v0252-qwen4-qsa
     testRealFiles();
     testTables();
     testDraftModel();

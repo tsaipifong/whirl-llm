@@ -14,6 +14,7 @@
 #include "../forward_internal.h"
 
 #include "whirl/hc.h"
+#include "whirl/qsa.h"  // v0252-qwen4-qsa: qsaPath
 
 namespace whirl::qwen35 {
 
@@ -118,6 +119,8 @@ void Context::runHc(u32 n) {
     if (cap_buf) throw ModelError("HcUnsupported", "DFlash2 layer-input capture on a hyper-connection model");
     if (!psegs.empty()) throw ModelError("HcUnsupported", "segmented prefill on a hyper-connection model");
     if (hc_layers.size() != layers.size()) throw ModelError("HcUnsupported", "hyper-connection weights not bound");
+    const bool qsa_on = qsa::qsaPath(cfg);
+    if (qsa_on) qsaBegin(n);  // v0252-qwen4-qsa: rows past the dense limit are refused here, before any work
     hcEnsure();
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
@@ -139,7 +142,9 @@ void Context::runHc(u32 n) {
         hcMixRows(H.attn, hcb.res, n, h, true);
         plainInput(h, n, fused(n));
         hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);
-        if (L.kind == LayerKind::attn)
+        if (L.kind == LayerKind::attn && qsa_on)
+            qsaAttn(i, n);  // v0252-qwen4-qsa (forward/qsa.cpp): indexer cache write + the dense attention
+        else if (L.kind == LayerKind::attn)
             attnBlock(L.attn, kvLayer(i), n);
         else
             gdnLayer(i, L.gdn, n, false);

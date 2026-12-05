@@ -84,6 +84,17 @@ u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits
         n += B * Kx * E * f4;                             // moe_yd
         n += B * Kx * f4;                                 // moe_sx
     }
+    // v0252-qwen4-qsa: a qwen4exp model's buffers allocated at its first forward (forward/hc.cpp hcEnsure, forward/qsa.cpp
+    // qsaEnsure) count here too, so the pre-load fit checks see them (about 0.4 GiB at B 4096 for Qwen4-35B-A3B). The
+    // per-sequence indexer caches (qsa::denseLimit rows per attention layer) are allocated per sequence and not counted.
+    if (cfg.q4.hc) {
+        const u64 W = cfg.q4.hcWidth(cfg.n_embd);
+        n += B * W * f4 * 2;                                       // hcb.res, hcb.xn
+        n += B * std::max<u64>(W, cfg.q4.hc_count) * f4;           // hcb.gate
+        n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.lo
+        n += B * cfg.n_embd * f4;                                  // hcb.zero
+    }
+    if (cfg.q4.qsa) n += B * static_cast<u64>(cfg.q4.idx_dim) * f4;  // qsab.kraw (indexer raw keys of a forward)
     return n;
 }
 
