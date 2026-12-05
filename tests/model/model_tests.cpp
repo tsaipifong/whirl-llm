@@ -4267,6 +4267,8 @@ void testArchRegistry() {
               qm.sizing.mtpDefaults == &q::mtpDefaults && qm.sizing.max_small_batch == q::max_small_batch,
           "arch table: the qwen35 sizing functions (the ones server_main called before M5)");
     check(m::findArch("qwen35") == &qm && m::findArch("qwen35moe") == &qm, "findArch: both names -> the qwen35 module");
+    check(m::findArch("qwen4exp") == &qm, "findArch: qwen4exp -> the qwen35 module (extra name, V1-165)");
+    check(m::supportedArchs(m::builtinArchs()) == "qwen35 and qwen35moe", "supportedArchs: the extra name is not listed");
     check(m::findArchName("qwen35moe") && m::findArchName("qwen35moe")->moe && m::findArchName("qwen35") && !m::findArchName("qwen35")->moe,
           "findArchName: the variant");
     for (const char* bad : {"", "llama", "qwen3", "QWEN35", "qwen35 ", "qwen35moe2", "dflash"})

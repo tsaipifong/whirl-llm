@@ -10,6 +10,9 @@ const ArchModule* findArch(std::string_view name, const ArchTable& table) {
     for (const ArchModule& m : table)
         for (const ArchName& n : m.names)
             if (n.name == name) return &m;
+    for (const ArchModule& m : table)
+        for (const ArchName& x : m.extra_names)
+            if (x.name == name) return &m;  // V1-165
     return nullptr;
 }
 

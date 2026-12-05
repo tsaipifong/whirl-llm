@@ -30,7 +30,7 @@ constexpr ArchModule builtin_modules[] = {
     {"qwen35", qwen35::arch_names, &qwen35::Config::fromGguf, &validateQwen35,
      {&qwen35::estimateLoad, &qwen35::bufferBytes, &qwen35::resolveFdSplits, &qwen35::dflashWeightBytes, qwen35::max_small_batch,
       &qwen35::mtpDefaults},
-     &loadQwen35},
+     &loadQwen35, qwen35::qwen4_arch_names},
 };
 
 constexpr ArchTable builtin_table{builtin_modules};

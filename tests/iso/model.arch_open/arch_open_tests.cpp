@@ -55,11 +55,12 @@ qwen35::Config cfgB(const gguf::File&) {
 
 const std::array<model::ArchName, 2> kNamesA{{{"famA", false}, {"famAmoe", true}}};
 const std::array<model::ArchName, 1> kNamesB{{{"famB", false}}};
-const std::array<model::ArchModule, 2> kTable{{{"A", kNamesA, cfgA}, {"B", kNamesB, cfgB}}};
+const std::array<model::ArchName, 1> kExtraB{{{"famBexp", true}}};  // loads through B, not listed in the UnsupportedArch text
+const std::array<model::ArchModule, 2> kTable{{{"A", kNamesA, cfgA}, {"B", kNamesB, cfgB, nullptr, {}, nullptr, kExtraB}}};
 
 void testKnownName() {
     const model::ArchTable t(kTable);
-    for (const auto& [name, family, layers] : {std::tuple<const char*, const char*, int>{"famA", "A", 7}, {"famAmoe", "A", 7}, {"famB", "B", 11}}) {
+    for (const auto& [name, family, layers] : {std::tuple<const char*, const char*, int>{"famA", "A", 7}, {"famAmoe", "A", 7}, {"famB", "B", 11}, {"famBexp", "B", 11}}) {
         const auto bytes = archGguf(name);
         const gguf::File f = gguf::File::parse(bytes);
         const model::OpenedArch o = model::openArch(f, t);

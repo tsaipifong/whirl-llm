@@ -85,7 +85,10 @@ struct ArchModule {
     qwen35::Config (*fromGguf)(const gguf::File& f) = nullptr;
     void (*validateTensors)(const qwen35::Config& cfg, const gguf::File& f) = nullptr;
     ArchSizing sizing;
-    LoadFn load = nullptr;  // (last member: rows without a load, the GGUF-name tables, leave it out)
+    LoadFn load = nullptr;  // (rows without a load, the GGUF-name tables, leave it out)
+    // V1-165: names this module also loads that are not product names yet: findArch finds them, findArchName /
+    // supportedArchs / the UnsupportedArch text do not list them (qwen4exp while its support is being brought up)
+    std::span<const ArchName> extra_names{};
 };
 
 using ArchTable = std::span<const ArchModule>;
