@@ -22,4 +22,11 @@ inline constexpr model::ArchName arch_names[] = {{"qwen35", false}, {"qwen35moe"
 // The family's names as a one-row table without functions, for findArchName / unsupportedArchText.
 inline constexpr model::ArchModule arch_names_table[] = {{"qwen35", arch_names}};
 
+// v0252-qwen4-w1 (ADR-0028 amendment 1): qwen4exp, the third name of the family (feature flags in Config::q4). Config::fromGguf
+// reads and checks it; it is NOT in the product table yet (module.cpp lists arch_names only), so whirl-server / whirl.exe
+// (model::openArch) still refuse it with the unchanged text and Model::load refuses it after the checks until the forward
+// pass exists (W5). `moe` here is not used: a qwen4exp file is MoE when it has qwen4exp.expert_count (PR #33626 dense branch).
+inline constexpr model::ArchName qwen4_arch_names[] = {{"qwen4exp", true}};
+inline constexpr model::ArchModule qwen4_arch_names_table[] = {{"qwen35", qwen4_arch_names}};
+
 }  // namespace whirl::qwen35

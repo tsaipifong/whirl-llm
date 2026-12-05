@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace whirl {
 
@@ -50,6 +52,11 @@ GemvR defaultGemvWHead() {
     return t;
 }
 
+// v0252-qwen4-w1: the qwen4exp parts (defined after validateTensors)
+static void readQwen4(const gguf::File& f, const std::string& arch, Config& c, std::uint32_t n_all);
+using Qwen4TensorCheck = std::function<void(const std::string& name, std::array<std::uint64_t, 4> want)>;
+static void validateQwen4Tensors(const Config& c, const gguf::File& f, const Qwen4TensorCheck& expect);
+
 Config Config::fromGguf(const gguf::File& f) {
     const std::string arch(f.getStringOr("general.architecture", ""));
     // the GGUF names and their variant come from the qwen35 family's names (src/model/qwen35/arch_names.h, the same array
@@ -57,9 +64,13 @@ Config Config::fromGguf(const gguf::File& f) {
     // arch025-lane2 leg 5); the message lists the names ("qwen35 and qwen35moe", as v0.2.4)
     const model::ArchTable names(arch_names_table);
     const model::ArchName* const an = model::findArchName(arch, names);
-    if (!an) throw ModelError("UnsupportedArch", model::unsupportedArchText(arch, names));
-    const bool moe = an->moe;
+    // v0252-qwen4-w1: qwen4exp is the family's third name, kept out of the product names (arch_names.h), so the text for
+    // an unknown name stays the same bytes
+    const model::ArchTable q4names(qwen4_arch_names_table);
+    const bool qwen4 = !an && model::findArchName(arch, q4names) != nullptr;
+    if (!an && !qwen4) throw ModelError("UnsupportedArch", model::unsupportedArchText(arch, names));
     auto K = [&](const char* s) { return arch + "." + s; };
+    const bool moe = qwen4 ? f.has(K("expert_count")) : an->moe;
     auto u32 = [&](const char* s) { return static_cast<std::uint32_t>(f.getUint(K(s))); };
     auto u32or = [&](const char* s, std::uint64_t d) { return static_cast<std::uint32_t>(f.getUintOr(K(s), d)); };
     Config c;
@@ -148,7 +159,319 @@ Config Config::fromGguf(const gguf::File& f) {
         inRange("expert_feed_forward_length", c.n_ff_exp, 256, 65536);
         if (c.n_ff_exp % 256 != 0) bad("expert_feed_forward_length " + std::to_string(c.n_ff_exp) + " is not a multiple of 256");
     }
+    if (qwen4) readQwen4(f, arch, c, n_all);
     return c;
+}
+
+// v0252-qwen4-w1 (ADR-0028 amendment 1): the qwen4exp keys, read and range-checked like upstream llama.cpp's
+// llama_model_qwen4exp::load_arch_hparams (src/models/qwen4exp.cpp:26-169) plus WHIRL's limits; the differences and why:
+// progress\v0252-qwen4-w1.PRIOR_ART.md §4. Called after the qwen35 checks (n_layer, interval, vocabulary are valid).
+static void detectQwen4Names(const gguf::File& f, Config& c);
+
+static void readQwen4(const gguf::File& f, const std::string& arch, Config& c, std::uint32_t n_all) {
+    Qwen4Config& q = c.q4;
+    auto K = [&](const char* s) { return arch + "." + s; };
+    auto bad = [&](const std::string& what) { throw ModelError("UnsupportedConfig", arch + ": " + what); };
+    auto inRange = [&](const std::string& name, std::uint64_t v, std::uint64_t lo, std::uint64_t hi) {
+        if (v < lo || v > hi) bad(name + " = " + std::to_string(v) + " (supported " + std::to_string(lo) + ".." + std::to_string(hi) + ")");
+    };
+    auto need = [&](const char* s) {
+        if (!f.has(K(s))) throw ModelError("MissingKey", K(s) + " (required for " + arch + ")");
+    };
+    auto u32k = [&](const char* s) -> std::uint32_t {
+        need(s);
+        std::uint64_t v = 0;
+        try {
+            v = f.getUint(K(s));
+        } catch (const gguf::Error&) {
+            bad(std::string(s) + " is not a non-negative integer");
+        }
+        if (v > 0xFFFFFFFFull) bad(std::string(s) + " does not fit in 32 bits");
+        return static_cast<std::uint32_t>(v);
+    };
+    auto arr = [&](const char* s) -> std::vector<std::int64_t> {
+        need(s);
+        std::vector<std::int64_t> v;
+        try {
+            v = f.intArray(K(s));
+        } catch (const gguf::Error&) {
+            bad(std::string(s) + " is not an integer array");
+        }
+        return v;
+    };
+    const std::uint32_t n_layer = c.n_layer;
+    const std::string n_all_s = std::to_string(n_all);
+    q.hc = true;
+    q.qsa = true;
+
+    // layer pattern: attention.recurrent_layers (one flag per block) instead of full_attention_interval; WHIRL's isAttn is
+    // periodic, so the array must be the pattern of one interval (upstream q4x:149-156)
+    if (f.has(K("attention.recurrent_layers"))) {
+        const std::vector<std::int64_t> r = arr("attention.recurrent_layers");
+        if (r.size() != n_all) bad("attention.recurrent_layers has " + std::to_string(r.size()) + " entries, block_count is " + n_all_s);
+        std::uint32_t iv = 0;
+        for (std::uint32_t i = 0; i < n_layer && iv == 0; ++i)
+            if (r[i] == 0) iv = i + 1;
+        if (iv == 0) bad("attention.recurrent_layers marks every trunk layer recurrent (no attention layer)");
+        for (std::uint32_t i = 0; i < n_layer; ++i)
+            if ((r[i] != 0) != ((i + 1) % iv != 0))
+                bad("attention.recurrent_layers is not periodic (layer " + std::to_string(i) + "; WHIRL supports one attention layer every N)");
+        if (f.has(K("full_attention_interval")) && f.getUint(K("full_attention_interval")) != iv)
+            bad("attention.recurrent_layers (every " + std::to_string(iv) + ") differs from full_attention_interval");
+        c.interval = iv;
+    }
+    detectQwen4Names(f, c);
+
+    // hyper-connections (q4x:44-54)
+    q.hc_count = u32k("hyper_connection.count");
+    inRange("hyper_connection.count", q.hc_count, 2, 16);
+    q.hc_rank = u32k("hyper_connection.low_rank");
+    inRange("hyper_connection.low_rank", q.hc_rank, 1, q.hcWidth(c.n_embd));
+
+    // QSA indexer (q4x:56-79)
+    q.idx_heads = u32k("attention.indexer.head_count");
+    inRange("attention.indexer.head_count", q.idx_heads, 1, 64);
+    q.idx_dim = u32k("attention.indexer.key_length");
+    inRange("attention.indexer.key_length", q.idx_dim, 2, 256);
+    if (q.idx_dim % 2 != 0) bad("attention.indexer.key_length " + std::to_string(q.idx_dim) + " is odd (RoPE rotates pairs)");
+    q.idx_top_k = u32k("attention.indexer.top_k");
+    inRange("attention.indexer.top_k", q.idx_top_k, 1, 1u << 20);
+    // attention.compress_ratios: one value per block (0 on DeltaNet layers, one shared ratio on every attention layer and the
+    // MTP block), or one scalar for all attention layers; required here (WHIRL refuses contexts the dense path cannot cover)
+    need("attention.compress_ratios");
+    if (f.find(K("attention.compress_ratios"))->type != gguf::ValueType::array) {
+        q.compress = u32k("attention.compress_ratios");
+    } else {
+        const std::vector<std::int64_t> r = arr("attention.compress_ratios");
+        if (r.size() != n_all) bad("attention.compress_ratios has " + std::to_string(r.size()) + " entries, block_count is " + n_all_s);
+        for (std::uint32_t i = 0; i < n_all; ++i) {
+            const bool attn = i >= n_layer || c.isAttn(i);
+            const std::string at = "attention.compress_ratios[" + std::to_string(i) + "] = " + std::to_string(r[i]);
+            if (!attn && r[i] != 0) bad(at + " on a DeltaNet layer (must be 0)");
+            if (!attn) continue;
+            if (r[i] <= 0) bad(at + " on an attention layer (must be the QSA ratio)");
+            if (q.compress != 0 && static_cast<std::uint64_t>(r[i]) != q.compress)
+                bad(at + ": the attention layers must share one ratio (" + std::to_string(q.compress) + ")");
+            if (static_cast<std::uint64_t>(r[i]) > 0xFFFFFFFFull) bad(at + " does not fit in 32 bits");
+            q.compress = static_cast<std::uint32_t>(r[i]);
+        }
+    }
+    inRange("attention.compress_ratios", q.compress, 2, 64);
+    if (q.idx_top_k % q.compress != 0)
+        bad("attention.indexer.top_k " + std::to_string(q.idx_top_k) + " is not a multiple of attention.compress_ratios " + std::to_string(q.compress));
+
+    // PLE n-gram hash embedding (q4x:85-146, 158-163); no ple.layers = no PLE (an MTP-only file, converter qwen4exp.py:91-96)
+    if (!f.has(K("ple.layers"))) return;
+    q.ple = true;
+    const std::vector<std::int64_t> pl = arr("ple.layers");
+    if (pl.size() != 1) bad("ple.layers lists " + std::to_string(pl.size()) + " layers (one PLE layer supported)");
+    if (pl[0] < 0 || pl[0] >= static_cast<std::int64_t>(n_layer))
+        bad("ple.layers = " + std::to_string(pl[0]) + " is not a trunk layer (0.." + std::to_string(n_layer - 1) + ")");
+    q.ple_layer = static_cast<std::uint32_t>(pl[0]);
+    if (c.isAttn(q.ple_layer)) bad("ple.layers = " + std::to_string(q.ple_layer) + " is an attention layer (PLE needs a DeltaNet layer)");
+    q.ple_ngram = u32k("ple.ngram_size");
+    inRange("ple.ngram_size", q.ple_ngram, 2, qwen4_max_ple_ngram);
+    q.ple_heads_per_ngram = u32k("ple.heads_per_ngram");
+    const std::uint64_t heads = static_cast<std::uint64_t>(q.ple_ngram - 1) * q.ple_heads_per_ngram;
+    inRange("ple.heads_per_ngram x (ple.ngram_size - 1)", heads, 1, qwen4_max_ple_heads);
+    q.ple_heads = static_cast<std::uint32_t>(heads);
+    q.ple_conv = u32k("ple.conv_kernel");
+    inRange("ple.conv_kernel", q.ple_conv, 1, 16);
+    q.ple_eos = u32k("ple.eos_token_id");
+    inRange("ple.eos_token_id", q.ple_eos, 0, c.n_vocab - 1);
+    q.ple_image = q.ple_eos;  // optional: files written before the key fall back to EOS (q4x:110-111)
+    if (f.has(K("ple.image_token_id"))) {
+        q.ple_image = u32k("ple.image_token_id");
+        inRange("ple.image_token_id", q.ple_image, 0, c.n_vocab - 1);
+    }
+    q.ple_dim = u32k("embedding_length_per_layer_input");
+    inRange("embedding_length_per_layer_input", q.ple_dim, 1, c.n_embd);
+    // ple_key reads the gathered rows as one n_embd-wide vector (q4x:267)
+    if (static_cast<std::uint64_t>(q.ple_heads) * q.ple_dim != c.n_embd)
+        bad("embedding_length_per_layer_input " + std::to_string(q.ple_dim) + " x " + std::to_string(q.ple_heads) +
+            " PLE heads != embedding_length " + std::to_string(c.n_embd));
+    const std::vector<std::int64_t> mult = arr("ple.layer_multipliers");
+    if (mult.size() < q.ple_ngram)
+        bad("ple.layer_multipliers has " + std::to_string(mult.size()) + " entries, ple.ngram_size needs " + std::to_string(q.ple_ngram));
+    for (std::uint32_t j = 0; j < q.ple_ngram; ++j) {
+        if (mult[j] < 0) bad("ple.layer_multipliers[" + std::to_string(j) + "] is negative");
+        q.ple_mult[j] = static_cast<std::uint64_t>(mult[j]);
+    }
+    const std::vector<std::int64_t> off = arr("ple.head_offsets");
+    const std::vector<std::int64_t> voc = arr("ple.head_vocab_sizes");
+    if (off.size() < q.ple_heads) bad("ple.head_offsets has " + std::to_string(off.size()) + " entries, " + std::to_string(q.ple_heads) + " PLE heads");
+    if (voc.size() < q.ple_heads) bad("ple.head_vocab_sizes has " + std::to_string(voc.size()) + " entries, " + std::to_string(q.ple_heads) + " PLE heads");
+    constexpr std::int64_t i32max = 0x7FFFFFFF;
+    for (std::uint32_t h = 0; h < q.ple_heads; ++h) {
+        // the gather indexes rows with int32 (q4x:136-145)
+        if (voc[h] <= 0 || off[h] < 0 || voc[h] > i32max || off[h] > i32max || off[h] + voc[h] > i32max)
+            bad("ple.head_offsets / ple.head_vocab_sizes: head " + std::to_string(h) + " range " + std::to_string(off[h]) + " + " +
+                std::to_string(voc[h]) + " does not fit the int32 row index (vocab size must be > 0)");
+        q.ple_off[h] = static_cast<std::uint32_t>(off[h]);
+        q.ple_vocab[h] = static_cast<std::uint32_t>(voc[h]);
+        q.ple_rows = std::max<std::uint64_t>(q.ple_rows, static_cast<std::uint64_t>(off[h] + voc[h]));
+    }
+}
+
+// v0252-qwen4-w1: the tensor-name form of a qwen4exp file, from the first layer of each kind (one form per file; the
+// validation then requires it on every layer). Upstream tries the merged name first on every layer (llama-model.cpp:3829-3878,
+// master qwen4exp.cpp create_merged).
+static void detectQwen4Names(const gguf::File& f, Config& c) {
+    auto bn = [](std::uint32_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+    Qwen4Names& n = c.q4.merged;
+    for (std::uint32_t l = 0; l < c.n_layer; ++l)
+        if (!c.isAttn(l)) {
+            n.gdn_qkv_gate = f.tensor(bn(l, "attn_qkv_gate.weight")) != nullptr;
+            n.gdn_beta_alpha = f.tensor(bn(l, "ssm_beta_alpha.weight")) != nullptr;
+            break;
+        }
+    for (std::uint32_t l = 0; l < c.n_layer; ++l)
+        if (c.isAttn(l)) {
+            n.attn_qkv = f.tensor(bn(l, "attn_qkv.weight")) != nullptr;
+            break;
+        }
+    n.gate_up_exps = c.moe && f.tensor(bn(0, "ffn_gate_up_exps.weight")) != nullptr;
+    n.hc_down_inject = f.tensor(bn(0, "hc_attn_down_inject.weight")) != nullptr;
+}
+
+static void validateQwen4Tensors(const Config& c, const gguf::File& f, const Qwen4TensorCheck& expect) {
+    using u64 = std::uint64_t;
+    using Shape = std::array<u64, 4>;
+    const Qwen4Config& q = c.q4;
+    const Qwen4Names& n = q.merged;
+    const u64 E = c.n_embd, V = c.n_vocab, HD = c.head_dim, HC = q.hc_count, R = q.hc_rank, HCE = q.hcWidth(c.n_embd);
+    auto bn = [](std::uint32_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+    auto opt = [&](const std::string& name, Shape want) {
+        if (f.tensor(name)) expect(name, want);
+    };
+    // per-stream gammas: [E, hc], or flat [E * hc] (upstream TENSOR_ALLOW_RESHAPE)
+    auto gamma = [&](const std::string& name) {
+        const gguf::TensorInfo* t = f.tensor(name);
+        if (t && t->ne[0] == E * HC && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1)
+            expect(name, {E * HC, 1, 1, 1});
+        else
+            expect(name, {E, HC, 1, 1});
+    };
+    // a hyper-connection mixer: norm, down (hc E -> rank), up (rank -> hc E), inject (hc E -> hc) or down|inject merged
+    auto mixer = [&](std::uint32_t il, const char* m) {
+        const std::string p = std::string("hc_") + m;
+        gamma(bn(il, (p + "_norm.weight").c_str()));
+        expect(bn(il, (p + "_up.weight").c_str()), {R, HCE, 1, 1});
+        if (n.hc_down_inject) {
+            expect(bn(il, (p + "_down_inject.weight").c_str()), {HCE, R + HC, 1, 1});
+        } else {
+            expect(bn(il, (p + "_down.weight").c_str()), {HCE, R, 1, 1});
+            expect(bn(il, (p + "_inject.weight").c_str()), {HCE, HC, 1, 1});
+        }
+    };
+    expect("token_embd.weight", {E, V, 1, 1});
+    opt("output.weight", {E, V, 1, 1});
+    // no output_norm: the head mixer carries it (q4x:184-188)
+    gamma("output_hc_norm.weight");
+    expect("output_hc_down.weight", {HCE, R, 1, 1});
+    expect("output_hc_up.weight", {R, HCE, 1, 1});
+    // the n-gram table: in its own file by default (ADR-0027); in the main file (llama.cpp's split 2/2) it must cover the
+    // head ranges (q4x:196-215)
+    if (q.ple)
+        if (const gguf::TensorInfo* t = f.tensor("per_layer_token_embd.weight")) {
+            if (t->ne[0] != q.ple_dim || t->ne[1] < q.ple_rows || t->ne[2] != 1 || t->ne[3] != 1)
+                throw ModelError("UnsupportedTensorShape", "per_layer_token_embd.weight: shape [" + std::to_string(t->ne[0]) + ", " +
+                                                               std::to_string(t->ne[1]) + "], expected [" + std::to_string(q.ple_dim) +
+                                                               ", >= " + std::to_string(q.ple_rows) + "] from the PLE head ranges");
+            if (t->nbytes() == 0) throw ModelError("UnsupportedTensorType", "per_layer_token_embd.weight: type " + gguf::typeName(t->type));
+        }
+
+    auto ffn = [&](std::uint32_t il) {
+        const u64 F = c.n_ff;
+        if (c.moe) {
+            const u64 FE = c.n_ff_exp, NE = c.n_expert;
+            expect(bn(il, "ffn_gate_shexp.weight"), {E, F, 1, 1});
+            expect(bn(il, "ffn_up_shexp.weight"), {E, F, 1, 1});
+            expect(bn(il, "ffn_down_shexp.weight"), {F, E, 1, 1});
+            expect(bn(il, "ffn_gate_inp.weight"), {E, NE, 1, 1});
+            expect(bn(il, "ffn_gate_inp_shexp.weight"), {E, 1, 1, 1});  // required upstream (q4x:279)
+            if (n.gate_up_exps) {
+                expect(bn(il, "ffn_gate_up_exps.weight"), {E, 2 * FE, NE, 1});
+            } else {
+                expect(bn(il, "ffn_gate_exps.weight"), {E, FE, NE, 1});
+                expect(bn(il, "ffn_up_exps.weight"), {E, FE, NE, 1});
+            }
+            expect(bn(il, "ffn_down_exps.weight"), {FE, E, NE, 1});
+        } else {
+            expect(bn(il, "ffn_gate.weight"), {E, F, 1, 1});
+            expect(bn(il, "ffn_up.weight"), {E, F, 1, 1});
+            expect(bn(il, "ffn_down.weight"), {F, E, 1, 1});
+        }
+    };
+    // QSA attention layer: gated attention (attn_q = [q | gate] per head) + the lightning indexer (q4x:241-253)
+    auto attn = [&](std::uint32_t il) {
+        const u64 QH = static_cast<u64>(c.n_head) * HD, KH = static_cast<u64>(c.n_head_kv) * HD, ID = q.idx_dim;
+        if (n.attn_qkv) {
+            expect(bn(il, "attn_qkv.weight"), {E, 2 * QH + 2 * KH, 1, 1});
+        } else {
+            expect(bn(il, "attn_q.weight"), {E, 2 * QH, 1, 1});
+            expect(bn(il, "attn_k.weight"), {E, KH, 1, 1});
+            expect(bn(il, "attn_v.weight"), {E, KH, 1, 1});
+        }
+        expect(bn(il, "attn_output.weight"), {QH, E, 1, 1});
+        expect(bn(il, "attn_q_norm.weight"), {HD, 1, 1, 1});
+        expect(bn(il, "attn_k_norm.weight"), {HD, 1, 1, 1});
+        expect(bn(il, "indexer.q_proj.weight"), {E, static_cast<u64>(q.idx_heads) * ID, 1, 1});
+        expect(bn(il, "indexer.k_proj.weight"), {E, ID, 1, 1});
+        expect(bn(il, "indexer.q_norm.weight"), {ID, 1, 1, 1});
+        expect(bn(il, "indexer.k_norm.weight"), {ID, 1, 1, 1});
+    };
+    for (std::uint32_t il = 0; il < c.n_layer; ++il) {
+        mixer(il, "attn");
+        mixer(il, "ffn");
+        ffn(il);
+        if (c.isAttn(il)) {
+            attn(il);
+        } else {
+            const u64 CH = c.convCh(), DI = c.d_inner, NV = c.n_v_heads;
+            if (n.gdn_qkv_gate) {
+                expect(bn(il, "attn_qkv_gate.weight"), {E, CH + DI, 1, 1});
+            } else {
+                expect(bn(il, "attn_qkv.weight"), {E, CH, 1, 1});
+                expect(bn(il, "attn_gate.weight"), {E, DI, 1, 1});
+            }
+            if (n.gdn_beta_alpha) {
+                expect(bn(il, "ssm_beta_alpha.weight"), {E, 2 * NV, 1, 1});
+            } else {
+                expect(bn(il, "ssm_beta.weight"), {E, NV, 1, 1});
+                expect(bn(il, "ssm_alpha.weight"), {E, NV, 1, 1});
+            }
+            expect(bn(il, "ssm_out.weight"), {DI, E, 1, 1});
+            expect(bn(il, "ssm_conv1d.weight"), {c.d_conv, CH, 1, 1});
+            expect(bn(il, "ssm_dt.bias"), {NV, 1, 1, 1});
+            expect(bn(il, "ssm_a"), {NV, 1, 1, 1});
+            expect(bn(il, "ssm_norm.weight"), {c.headV(), 1, 1, 1});
+        }
+        // the PLE layer (q4x:266-273)
+        if (q.ple && il == q.ple_layer) {
+            expect(bn(il, "ple_key.weight"), {E, HCE, 1, 1});
+            expect(bn(il, "ple_value.weight"), {E, E, 1, 1});
+            gamma(bn(il, "ple_norm_key.weight"));
+            gamma(bn(il, "ple_norm_query.weight"));
+            gamma(bn(il, "ple_norm_conv.weight"));
+            expect(bn(il, "ple_conv1d.weight"), {q.ple_conv, HCE, 1, 1});
+        }
+    }
+    // MTP block: one QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per stream, its own head mixer (q4x:289-301);
+    // validated when its eh_proj is present (as for qwen35)
+    if (c.n_nextn > 0 && f.tensor(bn(c.n_layer, "nextn.eh_proj.weight")) != nullptr) {
+        const std::uint32_t il = c.n_layer;
+        mixer(il, "attn");
+        mixer(il, "ffn");
+        attn(il);
+        ffn(il);
+        expect(bn(il, "nextn.eh_proj.weight"), {2 * E, E, 1, 1});
+        expect(bn(il, "nextn.enorm.weight"), {E, 1, 1, 1});
+        gamma(bn(il, "nextn.hnorm.weight"));
+        gamma(bn(il, "nextn.hc_head_norm.weight"));
+        expect(bn(il, "nextn.hc_head_down.weight"), {HCE, R, 1, 1});
+        expect(bn(il, "nextn.hc_head_up.weight"), {R, HCE, 1, 1});
+    }
 }
 
 void Config::validateTensors(const gguf::File& f) const {
@@ -177,6 +500,11 @@ void Config::validateTensors(const gguf::File& f) const {
     auto opt = [&](const std::string& name, Shape want) {
         if (f.tensor(name)) expect(name, want);
     };
+    // v0252-qwen4-w1: a qwen4exp file has its own table (no RMSNorm tensors); qwen35 / qwen35moe continue unchanged
+    if (c.q4.hc) {
+        validateQwen4Tensors(c, f, expect);
+        return;
+    }
     const u64 E = c.n_embd, V = c.n_vocab, HD = c.head_dim;
     expect("token_embd.weight", {E, V, 1, 1});
     opt("output.weight", {E, V, 1, 1});

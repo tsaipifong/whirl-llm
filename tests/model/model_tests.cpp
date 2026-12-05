@@ -481,6 +481,8 @@ void testLoadValidation() {
     }
 }
 
+#include "qwen4_config_tests.inc"  // v0252-qwen4-w1: testQwen4Config (Qwen4Tiny uses TinyModel / loadCheck above)
+
 // Optional: WHIRL_TEST_GGUF="a.gguf;b.gguf" runs the load-time validation on
 // real model files (header + tensor directory only; no GPU, no weight reads).
 void testRealFiles() {
@@ -5243,6 +5245,7 @@ int main(int argc, char** argv) {
     testArchWhitelist();
     testLoadEstimate();
     testLoadValidation();
+    testQwen4Config();  // v0252-qwen4-w1
     testRealFiles();
     testTables();
     testDraftModel();

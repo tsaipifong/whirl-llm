@@ -162,6 +162,11 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     const Config& cfg = m.cfg;
     // every tensor's type and shape against cfg, before any GPU allocation
     cfg.validateTensors(f);
+    // v0252-qwen4-w1: a qwen4exp file passes the config and tensor checks, but this build has no forward pass for its
+    // hyper-connection / QSA / PLE layers yet (ADR-0028 amendment 1, W5+): refuse before any GPU work
+    if (cfg.q4.hc)
+        throw ModelError("UnsupportedArch", "general.architecture = 'qwen4exp': recognised (config and tensors valid), but this build "
+                                            "cannot run it yet (no qwen4exp forward pass)");
     // integrated GPU (Radeon 8060S): the weights, buffers and a minimal KV cache must fit the BIOS
     // carve-out, checked before the first device-memory call (a tiny carve-out makes the runtime fail
     // with hipError 719 in hipModuleLoadData; UMA-1). Discrete GPUs: umaMemory reads nothing else.

@@ -75,6 +75,53 @@ constexpr std::uint32_t tok_dev = 0xffffffffu;
 // ---------------------------------------------------------------------------
 // configuration
 
+// v0252-qwen4-w1 (ADR-0028 amendment 1): the qwen4exp architecture inside the qwen35 family. Upstream limits
+// (llama.cpp src/llama-hparams.h LLAMA_MAX_PLE_NGRAM / LLAMA_MAX_PLE_HEADS).
+constexpr std::uint32_t qwen4_max_ple_ngram = 8;
+constexpr std::uint32_t qwen4_max_ple_heads = 64;
+
+// Which tensor-name form a qwen4exp file uses; one form per file (Config::fromGguf detects it on the first layer of the
+// kind, Config::validateTensors requires it on every layer). false = the split names.
+struct Qwen4Names {
+    bool attn_qkv = false;        // attention: blk.N.attn_qkv [E, 2 QH + 2 KH] instead of attn_q / attn_k / attn_v
+    bool gdn_qkv_gate = false;    // DeltaNet: blk.N.attn_qkv_gate [E, convCh + d_inner] instead of attn_qkv + attn_gate
+    bool gdn_beta_alpha = false;  // DeltaNet: blk.N.ssm_beta_alpha [E, 2 n_v_heads] instead of ssm_beta + ssm_alpha
+    bool gate_up_exps = false;    // MoE: blk.N.ffn_gate_up_exps [E, 2 n_ff_exp, n_expert] instead of ffn_gate_exps + ffn_up_exps
+    bool hc_down_inject = false;  // hyper-connection: blk.N.hc_{attn,ffn}_down_inject [hc E, rank + hc] instead of _down + _inject
+};
+
+// qwen4exp hyper-parameters (all zero / false for qwen35 and qwen35moe files). Keys: progress\v0252-qwen4-w1.PRIOR_ART.md §1.
+struct Qwen4Config {
+    // feature flags
+    bool hc = false;   // hyper-connection residual: hc_count streams of n_embd replace every RMSNorm (set for every qwen4exp file)
+    bool qsa = false;  // sparse attention with the lightning indexer on the attention layers (set for every qwen4exp file)
+    bool ple = false;  // the PLE n-gram hash embedding on one DeltaNet layer (qwen4exp.ple.layers present)
+    // hyper-connections
+    std::uint32_t hc_count = 0;  // hyper_connection.count (streams)
+    std::uint32_t hc_rank = 0;   // hyper_connection.low_rank (mixer bottleneck)
+    // QSA indexer
+    std::uint32_t idx_heads = 0;  // attention.indexer.head_count
+    std::uint32_t idx_dim = 0;    // attention.indexer.key_length
+    std::uint32_t idx_top_k = 0;  // attention.indexer.top_k (token budget)
+    std::uint32_t compress = 0;   // the one attention.compress_ratios value of the attention layers (cells per pooled key)
+    // PLE n-gram hash embedding
+    std::uint32_t ple_layer = 0;            // ple.layers[0] (0-based trunk layer, a DeltaNet layer)
+    std::uint32_t ple_ngram = 0;            // ple.ngram_size
+    std::uint32_t ple_heads_per_ngram = 0;  // ple.heads_per_ngram
+    std::uint32_t ple_heads = 0;            // (ple_ngram - 1) * ple_heads_per_ngram
+    std::uint32_t ple_dim = 0;              // embedding_length_per_layer_input (row width; ple_heads * ple_dim == n_embd)
+    std::uint32_t ple_conv = 0;             // ple.conv_kernel
+    std::uint32_t ple_eos = 0;              // ple.eos_token_id
+    std::uint32_t ple_image = 0;            // ple.image_token_id (default ple_eos)
+    std::uint64_t ple_rows = 0;             // rows the head ranges reach: max(ple_off[h] + ple_vocab[h])
+    std::array<std::uint64_t, qwen4_max_ple_ngram> ple_mult{};   // ple.layer_multipliers (45-bit; first ple_ngram used)
+    std::array<std::uint32_t, qwen4_max_ple_heads> ple_off{};    // ple.head_offsets (first ple_heads used)
+    std::array<std::uint32_t, qwen4_max_ple_heads> ple_vocab{};  // ple.head_vocab_sizes (first ple_heads used)
+    Qwen4Names merged;
+
+    std::uint64_t hcWidth(std::uint32_t n_embd) const { return static_cast<std::uint64_t>(hc_count) * n_embd; }
+};
+
 struct Config {
     std::uint32_t n_layer = 0;
     std::uint32_t n_embd = 0;
@@ -99,17 +146,22 @@ struct Config {
     std::uint32_t n_ff_exp = 0;
     // vision: multi-section RoPE sections (rope.dimension_sections; image prompts only)
     std::array<std::uint32_t, 4> rope_sections = {0, 0, 0, 0};
+    // qwen4exp (v0252-qwen4-w1): feature flags and hyper-parameters; q4.hc is false for qwen35 / qwen35moe
+    Qwen4Config q4;
 
     // Throws ModelError("UnsupportedArch") unless general.architecture is
-    // qwen35 or qwen35moe, and ModelError("UnsupportedConfig") when the
+    // qwen35, qwen35moe or qwen4exp, and ModelError("UnsupportedConfig") when the
     // hyper-parameters are zero, inconsistent or outside what the kernels
-    // handle (e.g. nextn_predict_layers >= block_count, head_dim > 256).
+    // handle (e.g. nextn_predict_layers >= block_count, head_dim > 256);
+    // a qwen4exp file without a required key: ModelError("MissingKey", key).
     static Config fromGguf(const gguf::File& f);
     // Checks the type (known, non-empty) and ne[] of every tensor Model::load
     // reads against this config, before any GPU work: ModelError("MissingTensor"),
     // ("UnsupportedTensorType") or ("UnsupportedTensorShape"). Host-only.
+    // qwen4exp: the Qwen4 tensor table (no RMSNorm tensors; hyper-connection,
+    // indexer, PLE and MTP tensors; the name form of q4.merged).
     void validateTensors(const gguf::File& f) const;
-    const char* archName() const { return moe ? "qwen35moe" : "qwen35"; }
+    const char* archName() const { return q4.hc ? "qwen4exp" : moe ? "qwen35moe" : "qwen35"; }
     bool isAttn(std::uint32_t il) const { return (il + 1) % interval == 0; }
     std::uint32_t convCh() const { return 2 * n_k_heads * d_state + d_inner; }
     std::uint32_t headV() const { return d_inner / n_v_heads; }
