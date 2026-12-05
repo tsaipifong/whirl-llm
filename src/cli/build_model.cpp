@@ -155,6 +155,9 @@ Loaded loadModel(const Args& a, const gguf::File& f, const whirl::model::ArchMod
     lo.ctx_explicit = ctx_explicit;
     lo.min_ctx = min_ctx;
     lo.no_mtp = no_mtp;
+    // v0252-qwen4-load: the Qwen4 n-gram table files (read by Model::load for a qwen4exp model only)
+    if (a.get("--ngram")) lo.ngram = *a.get("--ngram");
+    if (a.get("--ngram-fast")) lo.ngram_fast = *a.get("--ngram-fast");
     // (arch025-N15c: the server's rule; the floor was max_batch_default 4096, now the scheduler's 1280 rows)
     if (auto v = whirl::settings::prefillBatch(settingsWarn)) lo.max_batch = vram::prefillBatchAtLoad(*v, q::max_batch_limit);
     lo.kv_req = q::kvRequestFromEnv();

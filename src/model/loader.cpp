@@ -9,6 +9,9 @@
 #include "whirl/model.h"
 #include "whirl/kv_layout.h"
 #include "model/qwen35/weight_loader.h"
+#include "model/qwen35/qwen4_load.h"  // v0252-qwen4-load: the qwen4exp load decisions
+#include "model/ngram/ple_source.h"  // v0252-qwen4-load: ngram::Table + TableSource (Context::ple_src)
+#include "whirl/ple.h"
 #include "device/backend.h"
 #include "whirl/vram_limit.h"
 #include "whirl/uma_mem.h"
@@ -31,6 +34,13 @@ using u32 = std::uint32_t;
 using i32 = std::int32_t;
 
 inline i32 I(u64 v) { return static_cast<i32>(v); }
+
+// v0252-qwen4-load: the qwen4exp n-gram table and its row source, kept by Model::ple_table (the source refers to the table)
+struct PleTable {
+    ngram::Table table;
+    ngram::TableSource source;
+    PleTable(ngram::Table&& t, const ngram::HashParams& p) : table(std::move(t)), source(p, table) {}
+};
 
 }  // namespace
 
@@ -163,25 +173,43 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     const Config& cfg = m.cfg;
     // every tensor's type and shape against cfg, before any GPU allocation
     cfg.validateTensors(f);
-    // v0252-qwen4-w1: a qwen4exp file passes the config and tensor checks, but this build has no complete forward pass for it
-    // yet (ADR-0028 amendment 1): refuse before any GPU work. In place: the hyper-connection forward (V1-160: forward/hc.cpp,
-    // WeightLoader::hcTrunk), BF16 -> F32 upload and the QSA first version (V1-159 / V1-162: forward/qsa.cpp,
-    // WeightLoader::qsaTrunk, contexts up to qsa::denseLimit) and the PLE forward plumbing (V1-161: forward/ple.cpp,
-    // WeightLoader::pleBlock). Still missing before this refusal can go: the PLE table rows (Context::ple_src with the mode's
-    // table file, V1-165), the sigmoid output gate of Qwen4's DeltaNet layers (qwen35 uses silu;
-    // progress/v0252-qwen4-qsa.PRIOR_ART.md section 1.2), and here: ld.hcTrunk() / ld.pleBlock() / ld.qsaTrunk() after the
-    // layers and max_ctx capped at qsa::denseLimit(cfg).
-    if (cfg.q4.hc)
-        throw ModelError("UnsupportedArch", "general.architecture = 'qwen4exp': recognised (config and tensors valid), but this build "
-                                            "cannot run it yet (no complete qwen4exp forward pass: the PLE table and the loader "
-                                            "binding are missing)");
+    // v0252-qwen4-load (V1-165; was the v0252-w1 refusal): a qwen4exp file runs the hyper-connection trunk (forward/hc.cpp),
+    // the PLE block (forward/ple.cpp) with the mode's n-gram table file, and the dense first version of QSA (forward/qsa.cpp).
+    // Decided here, before any GPU work (src/model/qwen35/qwen4_load.h): the table file by mode, opened (mapped, never uploaded)
+    // and checked; the context capped at qsa::denseLimit; no MTP block and no DFlash2 drafter (V1-163 adds the qwen4exp MTP).
+    // Not in this tree: the sigmoid output gate of Qwen4's DeltaNet layers (branch v0252-qwen4-gdn, merged before V1-165).
+    const bool q4 = q4load::active(cfg);
+    std::string q4_note;
+    std::shared_ptr<PleTable> q4_table;
+    if (q4) {
+        if (opt.no_mtp) throw ModelError("DraftUnsupported", q4load::dflashRefusal(cfg));
+        if (ple::plePath(cfg)) {
+            const ngram::Choice ch = q4load::tableChoice(opt.numerics, ngram::Files{opt.ngram, opt.ngram_fast});
+            const ngram::HashParams hp = ngram::hashParamsOf(cfg.q4);
+            try {
+                q4_table = std::make_shared<PleTable>(ngram::Table::open(ch.path, hp), hp);
+            } catch (const ngram::Error& e) {
+                throw ModelError("NgramTable", e.what());
+            } catch (const std::exception& e) {
+                throw ModelError("NgramTable", ch.path + ": " + e.what());
+            }
+            q4load::tableCheck(ch, q4_table->table.info());
+            if (!ch.note.empty()) q4_note += "note: " + ch.note + "\n";
+            q4_note += std::format("n-gram table: {} ({}, {} rows, read from the file by rows)\n", ch.path,
+                                   gguf::typeName(q4_table->table.info().type), q4_table->table.info().rows);
+        }
+        std::string cap_note;
+        max_ctx_req = q4load::ctxCap(cfg, max_ctx_req, &cap_note);
+        q4_note += cap_note;
+        q4_note += "note: qwen4exp: MTP and DFlash2 drafting are off in this build (plain decoding)\n";
+    }
     // integrated GPU (Radeon 8060S): the weights, buffers and a minimal KV cache must fit the BIOS
     // carve-out, checked before the first device-memory call (a tiny carve-out makes the runtime fail
     // with hipError 719 in hipModuleLoadData; UMA-1). Discrete GPUs: umaMemory reads nothing else.
     if (hip::umaCheckOn()) {
         const hip::UmaMem u = hip::umaMemory(hip::getDevice());
         if (u.integrated && u.known) {
-            const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, opt.no_mtp);
+            const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, opt.no_mtp || q4);
             // the KV format this load will choose below (numerics::chooseKv, same inputs; the 8060S code
             // object has every KV kernel), not f16: a balance / fast load with an explicit --ctx was refused
             // although its q8 / q4 cache fits (REVIEW-022 F6)
@@ -283,7 +311,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     // fails here with the sizes instead of an out-of-memory error part way through
     // (not on the UMA iGPU, gfx1151, unless a limit is set: its free VRAM does not bound what it can allocate)
     if (!device::profile(m.arch).uma_no_vram_fit_check || vram::limitBytes() != 0) {
-        const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host);
+        const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, q4);  // (q4: blk.<n_layer> MTP not loaded)
         const u64 buf = bufferBytes(cfg, m.max_batch, est.ffs, est.max_elems, fdSplitsOf(m.kv_fmt, env));
         const u64 need = est.weights + est.state + buf;
         const hip::MemInfo mi = hip::memInfo();
@@ -309,9 +337,17 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
             m.ssm_state[il] = m.allocZero(static_cast<u64>(cfg.n_v_heads) * cfg.d_state * cfg.headV() * 4);
         }
     }
+    // v0252-qwen4-load: the hyper-connection mixers, the PLE block and the QSA indexer weights; the table's row source
+    if (q4) {
+        ld.hcTrunk();
+        if (ple::plePath(cfg)) ld.pleBlock();
+        if (qsa::qsaPath(cfg)) ld.qsaTrunk();
+        m.ple_table = q4_table;
+        m.ple_src = q4_table ? &q4_table->source : nullptr;
+    }
     // --draft dflash: no MTP block, unless the drafter could not run (no dflash_* kernels)
     m.mtp_skipped = opt.no_mtp && m.dflashMissingKernel().empty();
-    if (!m.mtp_skipped && cfg.n_nextn > 0 && f.tensor(WeightLoader::bn(cfg.n_layer, "nextn.eh_proj.weight")) != nullptr)
+    if (!q4 && !m.mtp_skipped && cfg.n_nextn > 0 && f.tensor(WeightLoader::bn(cfg.n_layer, "nextn.eh_proj.weight")) != nullptr)
         m.mtp = ld.mtpBlock();
     const auto t1 = std::chrono::steady_clock::now();
     stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -347,6 +383,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         }
         m.allocKvPool(max_ctx_req);
     }
+    if (q4) m.load_note = q4_note + m.load_note;  // v0252-qwen4-load
     hip::sync();
     return mp;
 }

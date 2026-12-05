@@ -30,6 +30,9 @@ src       src/model/qwen35/forward/run.cpp
 src       src/model/qwen35/forward/hc.cpp
 src       src/model/qwen35/forward/ple.cpp
 src       src/model/qwen35/forward/qsa.cpp
+src       src/model/ngram/hash.cpp
+src       src/model/ngram/table.cpp
+src       src/platform/sys_win.cpp
 src       src/model/qwen35/forward/mtp_verify.cpp
 src       src/model/qwen35/forward/prefill.cpp
 src       src/model/qwen35/forward/vision_rows.cpp
@@ -165,6 +168,10 @@ hdr       include/whirl/device_pick.h
 hdr       src/config/run_settings.h
 hdr       src/platform/path_budget.h
 hdr       include/whirl/bf16.h
+hdr       src/model/qwen35/qwen4_load.h
+hdr       src/model/ngram/ngram.h
+hdr       src/model/ngram/ple_source.h
+hdr       src/platform/sys.h
 # test program (fake_hip.cpp: the HIP layer's link double)
 testsrc   tests/iso/model.qwen35.arch/arch_table_tests.cpp
 testsrc   tests/iso/fake_hip.cpp

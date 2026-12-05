@@ -633,6 +633,18 @@
   ],
   [
    "model.core",
+   "forward.hc"
+  ],
+  [
+   "model.core",
+   "forward.ple"
+  ],
+  [
+   "model.core",
+   "forward.qsa"
+  ],
+  [
+   "model.core",
    "forward.state"
   ],
   [
@@ -661,11 +673,19 @@
   ],
   [
    "model.core",
+   "model.ngram"
+  ],
+  [
+   "model.core",
    "model.scratch"
   ],
   [
    "model.core",
    "model.tune"
+  ],
+  [
+   "model.core",
+   "model.types"
   ],
   [
    "model.core",

@@ -718,7 +718,7 @@
    "paths": ["include/whirl/model.h", "src/model/config.cpp", "src/model/device.cpp", "src/model/device_lock.h", "src/model/dflash.cpp",
              "src/model/draft_vocab_embed.cpp", "src/model/exec_dump.cpp", "src/model/exec_dump.h", "src/model/kernels.cpp", "src/model/loader.cpp",
              "src/model/tune.cpp", "src/model/tune_cache.h", "src/model/qwen35/model_tune.cpp", "src/model/qwen35/model_kv.cpp", "src/model/qwen35/model_scratch.cpp", "src/model/qwen35/layer_subset.cpp", "include/whirl/dflash_policy.h",
-             "src/model/qwen35/arch_names.h"],
+             "src/model/qwen35/arch_names.h", "src/model/qwen35/qwen4_load.h"],
    "full": true,
    "manual": ["full release_gate on both GPUs (ARCH-1 3.3)"]
   },

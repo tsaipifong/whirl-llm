@@ -106,6 +106,9 @@ struct LoadOptions {
     // The load's WHIRL_* environment (arch025-N1, src/config/env_snapshot.h). Null: Model::load reads one at its
     // start. Model::load keeps it (Model::env_snap) for loadOrTune, applyGemvEnv and the selftest checks.
     std::shared_ptr<const whirl::config::EnvSnapshot> env;
+    // v0252-qwen4-load (V1-165): the Qwen4 PLE n-gram table files (--ngram: Q8_0, precise / balance and fast without the
+    // 4-bit one; --ngram-fast: the 4-bit table, fast). Read only for a qwen4exp model (src/model/qwen35/qwen4_load.h).
+    std::string ngram, ngram_fast;
 };
 
 // LoadEstimate: whirl/model_types.h (arch025-M5: the architecture module's sizing interface returns it)
@@ -156,6 +159,9 @@ public:
     std::optional<std::uint64_t> w4a4_copy_room;
     // the load's environment (LoadOptions::env; null for a Model that did not come from Model::load)
     std::shared_ptr<const whirl::config::EnvSnapshot> env_snap;
+    // v0252-qwen4-load (V1-165): the qwen4exp n-gram table (mapped file + the row source Context::ple_src points at),
+    // owned here so it outlives the forward; null on every other model
+    std::shared_ptr<const void> ple_table;
     // the KV format and why (fixed at load: numerics::chooseKv)
     whirl::numerics::KvChoice kv_choice;
     std::optional<KvFormat> kv_req;  // the load's request (LoadOptions::kv_req, else WHIRL_KV; nullopt: the mode chose)

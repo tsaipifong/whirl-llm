@@ -340,6 +340,11 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
     }
     const model::ArchModule* const& am = b.am;
     const qwen35::Config& cfg = b.cfg;
+    // v0252-qwen4-load (V1-165): the first qwen4exp version runs in the CLI only; the server's prefix cache, KV tiers and
+    // checkpoints do not yet carry the PLE n-gram history and the QSA indexer cache (V1-164), so they would be wrong
+    if (cfg.q4.hc)
+        die("qwen4exp (Qwen4) is not served by whirl-server in this build: its prefix cache / KV tiers do not carry the PLE "
+            "history and the sparse-attention indexer cache yet; use the CLI (whirl chat / bench with --ngram FILE)");
     int& dev = b.dev = 0;
     // the GPU choice shared with the CLI (src/config/device_choice.h, arch025-N15b): WHIRL_HIP_DEVICE, else the s8-719
     // restriction (the runtime sees only the chosen GPU; its note logged before pickDevice) + pickDevice
@@ -652,6 +657,8 @@ void buildModel(Options& opt, const numerics::Request& nreq, const char* lad, Lo
     }
     // v0252-kvlong2 (O1): the q8 / q8h / q4 prefill dequant copy covers one request's context (the pool is sized after the load)
     lo.dq_ctx = slot_ctx;
+    if (opt.ngram) lo.ngram = *opt.ngram;  // v0252-qwen4-load (qwen4exp is refused above in this build)
+    if (opt.ngram_fast) lo.ngram_fast = *opt.ngram_fast;
     std::unique_ptr<qwen35::Model>& mp = b.mp = model::loadServerModel(*am, f, 0, stats, lo);  // the arch module's load (X-16)
     qwen35::Model& model = *mp;
     // whole schedule chunks that fit the prefill batch (a forward never exceeds the batch:
