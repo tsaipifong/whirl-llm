@@ -292,6 +292,10 @@
    "forward.dispatch"
   ],
   [
+   "forward.gdn_gate",
+   "model.types"
+  ],
+  [
    "forward.hc",
    "forward.dispatch"
   ],
@@ -618,6 +622,10 @@
   [
    "model.core",
    "env_snapshot"
+  ],
+  [
+   "model.core",
+   "forward.gdn_gate"
   ],
   [
    "model.core",

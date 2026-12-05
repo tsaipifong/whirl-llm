@@ -612,6 +612,12 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_step_norm_sel, "gdn_step_norm_sel"},  // v0252-e1s8 round 2 (gfx1151)
         {&KernelTable::gdn_conv_l2_rep, "gdn_conv_l2_rep"},      // v0252-gdnrep (gfx1151)
         {&KernelTable::gdn_step_norm_rep, "gdn_step_norm_rep"},  // v0252-gdnrep (gfx1151)
+        {&KernelTable::gdn_gated_norm_sg, "gdn_gated_norm_sg"},        // v0252-qwen4-gdn (gfx1151): sigmoid-gate twins
+        {&KernelTable::gated_norm_x16_sg, "gated_norm_x16_sg"},
+        {&KernelTable::gated_norm_x16h_sg, "gated_norm_x16h_sg"},
+        {&KernelTable::gdn_step_norm_sg, "gdn_step_norm_sg"},
+        {&KernelTable::gdn_step_norm_sel_sg, "gdn_step_norm_sel_sg"},
+        {&KernelTable::gdn_step_norm_rep_sg, "gdn_step_norm_rep_sg"},
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

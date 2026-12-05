@@ -87,6 +87,7 @@ hdr       include/whirl/dump.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/hc.h
 hdr       include/whirl/ple.h
+hdr       include/whirl/gdn_gate.h
 hdr       include/whirl/gguf.h
 hdr       include/whirl/gpu_select.h
 hdr       include/whirl/gpu_select.h

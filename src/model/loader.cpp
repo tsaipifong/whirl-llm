@@ -12,6 +12,7 @@
 #include "device/backend.h"
 #include "whirl/vram_limit.h"
 #include "whirl/uma_mem.h"
+#include "whirl/gdn_gate.h"  // v0252-qwen4-gdn: the DeltaNet output gate of qwen4exp
 
 #include "whirl/common.h"
 
@@ -237,6 +238,13 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
                                                         " KV needs kernels this GPU does not have; use WHIRL_KV=f16, q8 or auto");
     }
     m.k = loadKernels(m.module, m.kv_fmt);
+    // v0252-qwen4-gdn (whirl/gdn_gate.h): qwen4exp gates the DeltaNet output with sigmoid(z) - its twins replace the silu
+    // entries here, once per load; qwen35 / qwen35moe (silu) leave the table untouched
+    if (whirl::gdn_gate::gateOf(cfg) == whirl::gdn_gate::Gate::sigmoid) {
+        if (!whirl::gdn_gate::sigmoidTwinsComplete(m.k))
+            throw ModelError("UnsupportedArch", "qwen4exp: this code object has no sigmoid-gate DeltaNet kernels (gfx1151 only)");
+        whirl::gdn_gate::applyTo(m.k, whirl::gdn_gate::Gate::sigmoid);
+    }
     // v0252-f1arg3 (PLAN V1-63 / V1-64): the multi-block verify argmax twins (device::Profile::argmax_mb_dense / _moe,
     // WHIRL_ARGMAX_MB from this load's snapshot), once per load and before allocScratch places the workspace
     // (Context::allocCtl). v0252-b5 round 3 (PLAN V1-117): the default is the model class's row value in fast mode only
