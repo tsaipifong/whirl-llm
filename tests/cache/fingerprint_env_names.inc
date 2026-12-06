@@ -136,6 +136,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_PREFILL_CHUNK",  // src/cli/common.cpp
     "WHIRL_Q3K_U16",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_Q4_RELAXED",  // src/common/numerics.cpp
+    "WHIRL_Q4PROF",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-prof: the unfused qwen4exp combine / norm path, other bits in balance / fast)
     "WHIRL_Q8DEC",  // src/common/numerics.cpp
     "WHIRL_RELAX",  // src/common/numerics.cpp
     "WHIRL_RELAX_ALPHA",  // src/common/numerics.cpp

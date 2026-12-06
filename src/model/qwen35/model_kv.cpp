@@ -107,7 +107,7 @@ void Model::setupSeqs(u32 n, u32 slot_ctx) {
             sq.conv[i] = allocZero(convBytes());
             sq.ssm[i] = allocZero(ssmBytes());
         }
-        sq.hid = allocZero(static_cast<u64>(max_small_batch) * E * 4);
+        sq.hid = allocZero(static_cast<u64>(max_small_batch) * (cfg.q4.hc && cfg.q4.hc_count > 1 ? cfg.q4.hcWidth(cfg.n_embd) : u64{cfg.n_embd}) * 4);  // v0252-qwen4-mtp: hc E rows on qwen4exp
         sq.kv_base = si * ((slot_ctx + kv_page - 1) / kv_page);
     }
     seqs = std::move(ss);

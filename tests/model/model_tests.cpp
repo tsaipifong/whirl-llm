@@ -1814,8 +1814,8 @@ void testDraftWindowRestore() {
     for (std::size_t p = fw.find("attnBlock(mw.attn"); p != std::string::npos; p = fw.find("attnBlock(mw.attn", p + 1)) ++raw_mtp_attn;
     const std::regex asg(R"(\battn_win\s*=[^=])");
     for (auto it = std::sregex_iterator(fw.begin(), fw.end(), asg); it != std::sregex_iterator(); ++it) ++assigns;
-    check(sites == 2 && raw_mtp_attn == 0 && assigns == 0,
-          std::format("OVH-C1: both MTP call sites use draftAttn ({} sites, {} raw MTP attnBlock calls, {} attn_win assignments)", sites,
+    check(sites == 3 && raw_mtp_attn == 0 && assigns == 0,  // v0252-qwen4-mtp: the third is forward/hc.cpp mtpBodyHc
+          std::format("OVH-C1: every MTP call site uses draftAttn ({} sites, {} raw MTP attnBlock calls, {} attn_win assignments)", sites,
                       raw_mtp_attn, assigns));
 #endif
 }

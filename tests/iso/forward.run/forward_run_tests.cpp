@@ -121,6 +121,11 @@ struct HcProbe : q::Context {
     using q::Context::hcb;
     using q::Context::runHc;
     using q::Context::hcg;  // v0252-qwen4-dgraph
+    using q::Context::h;    // v0252-qwen4-mtp
+    using q::Context::hn;
+    using q::Context::mtp;
+    using q::Context::mtpBodyHc;
+    using q::Context::mtpRowsHc;
 };
 
 whirl::hip::Function hfn(std::uintptr_t i) { return reinterpret_cast<whirl::hip::Function>(i); }
@@ -236,9 +241,87 @@ void testHcDecodeCaptured() {
     ISO_CHECK(!c->hcg.capturing);
 }
 
+// v0252-qwen4-mtp (PLAN V1-163): the MTP block of a hyper-connection model reads the trunk's hc E residual (llama.cpp
+// t_h_nextn), not the head-mixed hn rows, and a chained draft step reads the previous step's MTP residual (hcb.mchain), not
+// the head output h. qwen35 / qwen35moe keep hn / h, n_embd wide. Red before V1-163: the accessors did not exist (the CLI
+// copied hn, n_embd floats per row, for every model).
+q::MtpW hcMtp(bool q4) {
+    q::MtpW w;
+    w.q4 = q4;
+    w.eh_proj = hcMat(0xF1000, 2 * 64, 64);
+    w.enorm = 0xF2000;
+    w.hnorm = 0xF3000;
+    w.hc.attn = hcLayerMixer();
+    w.hc.ffn = hcLayerMixer();
+    w.hc_head.norm = 0xF4000;
+    w.hc_head.down = hcMat(0xF5000, 4 * 64, 8);
+    w.hc_head.up = hcMat(0xF6000, 8, 4 * 64);
+    return w;
+}
+
+void testHcMtpHidden() {
+    auto c = hcProbe();
+    c->hn = 0x1100;
+    c->h = 0x1200;
+    c->hcb.res = 0x1300;
+    c->hcb.mchain = 0x1400;
+    ISO_CHECK(c->mtpHidWidth() == 64 && c->mtpHidSrc() == 0x1100 && c->draftChainHidden() == 0x1200);  // no MTP block
+    c->mtp = hcMtp(false);
+    ISO_CHECK(c->mtpHidWidth() == 64 && c->mtpHidSrc() == 0x1100 && c->draftChainHidden() == 0x1200);  // a qwen35 MTP block
+    c->mtp = hcMtp(true);
+    std::printf("  hc mtp hidden: width %llu src %llx chain %llx\n", static_cast<unsigned long long>(c->mtpHidWidth()),
+                static_cast<unsigned long long>(c->mtpHidSrc()), static_cast<unsigned long long>(c->draftChainHidden()));
+    ISO_CHECK(c->mtpHidWidth() == 4 * 64);
+    ISO_CHECK(c->mtpHidSrc() == 0x1300);
+    ISO_CHECK(c->draftChainHidden() == 0x1400);
+}
+
+// v0252-qwen4-mtp: mtpBodyHc runs the block on its own residual (hcb.mres) and gives the trunk's residual back on every
+// exit (the ResSwap guard; the fake HIP runs the whole block here) - so the rows the caller copies
+// into mtp_h after a verify are the trunk's; more rows than one call may take (eh_proj runs n * hc rows) are refused.
+void testHcMtpResidualKept() {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    c->mtp = hcMtp(true);
+    c->cfg.n_head = 2;  // the attention head split (a zero head count divides by zero)
+    c->cfg.n_head_kv = 1;
+    c->cfg.head_dim = 32;
+    fake::recordAllocs(true);
+    fake::recordLaunches(true);
+    fake::recordCopies(true);
+    std::string err, err_big;
+    whirl::hip::DevPtr trunk = 0;
+    try {
+        c->hcEnsure();
+        trunk = c->hcb.res;
+        c->mtpBodyHc(0xF7000, 2, true);
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    try {
+        c->mtpBodyHc(0xF7000, c->mtpRowsHc() + 1, true);
+    } catch (const q::ModelError& e) {
+        err_big = e.code();
+    } catch (const std::exception& e) {
+        err_big = e.what();
+    }
+    const std::size_t launches = fake::recordedLaunches().size();
+    fake::recordCopies(false);
+    fake::recordLaunches(false);
+    fake::recordAllocs(false);
+    std::printf("  hc mtp residual kept: stopped '%s' launches %zu rows/call %u; too many rows '%s'\n", err.c_str(), launches, c->mtpRowsHc(),
+                err_big.c_str());
+    ISO_CHECK(trunk != 0);
+    ISO_CHECK(c->hcb.res == trunk);
+    ISO_CHECK(c->hcb.mres != 0 && c->hcb.mres != trunk && c->hcb.mrows == 2);  // max_batch 8 / hc 4
+    ISO_CHECK(launches > 0);
+    ISO_CHECK(err_big == "BatchTooLarge");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     return iso::run("forward.run", {{"forward_args", testForwardArgs}, {"step", testStep}, {"lend_scratch", testLendScratch}, {"hc_no_host_copy", testHcNoHostCopy},
-                                         {"hc_decode_captured", testHcDecodeCaptured}}, argc, argv);
+                                         {"hc_decode_captured", testHcDecodeCaptured}, {"hc_mtp_hidden", testHcMtpHidden},
+                                         {"hc_mtp_residual_kept", testHcMtpResidualKept}}, argc, argv);
 }

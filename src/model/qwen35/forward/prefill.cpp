@@ -53,7 +53,8 @@ void Context::prefillWithMtp(std::span<const u32> tokens) {
 // inside a batch is not bitwise the one-row pass (see above). The memset stays before the forward: the queue is idle there
 // (Context::reset's synchronous memsets just ran), and the forward does not write mtp_h.
 void Context::prefillMtpChunk(std::span<const u32> tokens, u32 pos0, std::size_t off, std::size_t n, std::optional<DevPtr> prev_hidden) {
-    const u64 E = cfg.n_embd;
+    // v0252-qwen4-mtp: the MTP hidden rows (hn n_embd wide; qwen4exp: the trunk's hc E residual, mtpHidSrc)
+    const u64 E = mtpHidWidth();
     const u32 cap = ck_cap_row;  // (forward() clears it; cleared here too on every exit)
     struct CapReset {
         u32& row;
@@ -77,16 +78,17 @@ void Context::prefillMtpChunk(std::span<const u32> tokens, u32 pos0, std::size_t
         throw;
     }
     keep_hidden = false;
+    const DevPtr hid = mtpHidSrc();  // (after the forward: qwen4exp's residual buffer exists from the first one on)
     if (row0) (void)mtpForward(mtp_h, tokens.subspan(0, 1), 0, false);
     if (cap > 0 && cap < n) {
-        if (cap > 1) (void)mtpForward(hn, tokens.subspan(off + 1, cap - 1), p + 1, false);
-        hip::copyAsync(mtp_h, hn + static_cast<u64>(cap - 1) * E * 4, E * 4, stream);
+        if (cap > 1) (void)mtpForward(hid, tokens.subspan(off + 1, cap - 1), p + 1, false);
+        hip::copyAsync(mtp_h, hid + static_cast<u64>(cap - 1) * E * 4, E * 4, stream);
         (void)mtpForward(mtp_h, tokens.subspan(off + cap, 1), p + cap, false);
-        if (n > cap + 1) (void)mtpForward(hn + static_cast<u64>(cap) * E * 4, tokens.subspan(off + cap + 1, n - cap - 1), p + cap + 1, false);
+        if (n > cap + 1) (void)mtpForward(hid + static_cast<u64>(cap) * E * 4, tokens.subspan(off + cap + 1, n - cap - 1), p + cap + 1, false);
     } else if (n > 1) {
-        (void)mtpForward(hn, tokens.subspan(off + 1, n - 1), p + 1, false);
+        (void)mtpForward(hid, tokens.subspan(off + 1, n - 1), p + 1, false);
     }
-    hip::copyAsync(mtp_h, hn + (n - 1) * E * 4, E * 4, stream);
+    hip::copyAsync(mtp_h, hid + (n - 1) * E * 4, E * 4, stream);
 }
 
 bool Context::canSegment() const {

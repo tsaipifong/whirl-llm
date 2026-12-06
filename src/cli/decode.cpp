@@ -62,7 +62,7 @@ DecodeResult plainDecode(q::Model& model, const Tok& tok, u32 first, std::size_t
 DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt, const ChatOpts& opt, u32 drafts,
                         std::span<const u32> prompt_ids) {
     DecodeResult res;
-    const u64 E = model.cfg.n_embd;
+    const u64 E = model.mtpHidWidth();  // v0252-qwen4-mtp: the MTP hidden row width (qwen4exp: the hc E residual)
     constexpr u32 MD = q::max_drafts;
     Streamer st{tok, opt.stream};
     std::vector<u32>& generated = res.tokens;
@@ -182,8 +182,9 @@ DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt
             // drafts chain through their device slots into the verify ids
             model.mtpEnqueue(model.scratch().mtp_h, std::span<const u32>(pend.data(), n_pend), 0, pend_pos, 0u);
             for (u32 dri = 1; dri < nd_host; ++dri) {
-                // chained drafts: the MTP's own head-normed output stands in for the main hidden
-                model.mtpEnqueue(model.scratch().h, {}, model.draftSlot(dri - 1), p + dri, dri);
+                // chained drafts: the MTP's own output stands in for the main hidden (head-normed h; qwen4exp: the MTP
+                // residual, v0252-qwen4-mtp)
+                model.mtpEnqueue(model.draftChainHidden(), {}, model.draftSlot(dri - 1), p + dri, dri);
             }
         }
         // relaxacc one-pass check (v0252-f1): the verify's argmax kernel ranks the MTP drafts (no topk_rows launch)
@@ -265,7 +266,7 @@ DecodeResult specDecode(q::Model& model, const Tok& tok, u32 first, u32 n_prompt
             if (!done) done = emit(t);
             if (keep_hist) hist.push_back(t);
         }
-        hip::copyAsync(model.scratch().mtp_h, model.scratch().hn, (acc + 1) * E * 4, model.stream);
+        hip::copyAsync(model.scratch().mtp_h, model.mtpHidSrc(), (acc + 1) * E * 4, model.stream);
         for (u32 r = 0; r < acc; ++r) pend[r] = dr[r];
         pend[acc] = outv[acc];
         n_pend = acc + 1;

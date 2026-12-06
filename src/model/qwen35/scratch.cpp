@@ -44,7 +44,7 @@ u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits
     n += static_cast<u64>(max_verify_rows) * cfg.n_vocab * f4;  // logits
     n += B * cfg.n_embd * f4;                             // hn
     n += B * 2 * cfg.n_embd * f4;                         // mtp_cat
-    n += static_cast<u64>(max_small_batch) * cfg.n_embd * f4;  // mtp_h
+    n += static_cast<u64>(max_small_batch) * cfg.n_embd * f4;  // mtp_h (qwen4exp: the hc rows below)
     n += B * 4 * 3;                                       // mtp_ids, ids, pos_buf
     n += ctl_words * 4;                                   // out_tok
     n += am_ws_bytes;                                     // v0252-f1arg3: the argmax workspace before out_tok (gfx1201; an upper bound elsewhere)
@@ -94,6 +94,10 @@ u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits
         n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.lo
         n += B * cfg.n_embd * f4;                                  // hcb.zero
         n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.loa, hcb.inj (v0252-qwen4-hcgpu)
+        // v0252-qwen4-mtp: mtp_h holds hc E rows (the trunk residual the MTP block reads), and the MTP block's own
+        // residual rows (hcb.mres, max_batch / hc rows) plus the chained-draft row (hcb.mchain), forward/hc.cpp mtpBodyHc
+        n += static_cast<u64>(max_small_batch) * (W - cfg.n_embd) * f4;  // mtp_h, the hc part
+        n += (B / std::max<u64>(cfg.q4.hc_count, 1)) * W * f4 + W * f4;  // hcb.mres, hcb.mchain
     }
     if (cfg.q4.qsa) n += B * static_cast<u64>(cfg.q4.idx_dim) * f4;  // qsab.kraw (indexer raw keys of a forward)
     return n;
