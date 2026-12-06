@@ -21,6 +21,7 @@ void Context::forward(std::span<const u32> tokens, u32 pos0) {
     if (ck_cap_row > 0 && !stateCaptureOk(n, ck_cap_row)) throw ModelError("BadStateCapture");
     xq_src = 0;
     x16_src = 0;
+    hcg.pos = -1;  // v0252-qwen4-dgraph: positions known to the host again only after beginDecode
     if (pos0 + n > max_ctx) throw ModelError("ContextTooLong");
     setTokens(ids, tokens, pos0);
     fwd_pos0 = pos0;
@@ -36,8 +37,15 @@ void Context::step(u32 token, u32 pos) {
 // its position pos_buf[0] (both written by the previous argmax), so the launch
 // sequence is identical every step and never waits on the host.
 void Context::decodeStep() {
-    // v0252-qwen4-hc: a hyper-connection model syncs the stream inside run (host steps until V1-166): never captured
-    if (!nf().use_graph || prof != nullptr || hc::hcPath(cfg)) return decodeStepLaunches();
+    // v0252-qwen4-dgraph: a hyper-connection model takes its own two-graph step (decodeStepHc); eager when it cannot
+    if (hc::hcPath(cfg)) {
+        if (!nf().use_graph || prof != nullptr || !hcGraphOk()) {
+            hcg.pos = -1;  // an eager step: positions on the device only from here
+            return decodeStepLaunches();
+        }
+        return decodeStepHc();
+    }
+    if (!nf().use_graph || prof != nullptr) return decodeStepLaunches();
     if (!decode_graph) {
         hip::Graph::beginCapture(stream);
         try {
@@ -75,6 +83,7 @@ u32 Context::beginDecode(u32 n_past) {
     hip::launch(k.argmax, D(1), D(1024), 0, stream, logits, I(cfg.n_vocab), out_tok, ids, pos_buf, i32(0));
     i32 out = 0;
     hip::download(&out, out_tok, 4);
+    hcg.pos = p;  // v0252-qwen4-dgraph: the next decodeStep's position (decodeStepHc)
     return static_cast<u32>(out);
 }
 

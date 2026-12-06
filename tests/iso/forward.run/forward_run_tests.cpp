@@ -120,6 +120,7 @@ struct HcProbe : q::Context {
     using q::Context::hcMixRows;
     using q::Context::hcb;
     using q::Context::runHc;
+    using q::Context::hcg;  // v0252-qwen4-dgraph
 };
 
 whirl::hip::Function hfn(std::uintptr_t i) { return reinterpret_cast<whirl::hip::Function>(i); }
@@ -201,8 +202,43 @@ void testHcNoHostCopy() {
     ISO_CHECK(cp.syncs == 0);
 }
 
+// v0252-qwen4-dgraph: the decode step of a hyper-connection model is captured once the host knows its position
+// (beginDecode), and runs eagerly (no capture) when it does not. The fake HIP refuses a capture with a message naming
+// Graph::beginCapture, which proves the route; a refused capture must leave the eager state (hcg.capturing) untouched.
+// Red on the int0252 tree: there a hyper-connection model was never captured (run.cpp decodeStep).
+void testHcDecodeCaptured() {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    fake::recordAllocs(true);
+    fake::recordLaunches(true);
+    fake::recordCopies(true);
+    std::string eager_err, cap_err;
+    try {
+        c->hcg.pos = -1;  // no beginDecode: eager
+        c->decodeStep();
+    } catch (const std::exception& e) {
+        eager_err = e.what();
+    }
+    const std::size_t eager_launches = fake::recordedLaunches().size();
+    try {
+        c->hcg.pos = 5;  // as after beginDecode(5)
+        c->decodeStep();
+    } catch (const std::exception& e) {
+        cap_err = e.what();
+    }
+    fake::recordCopies(false);
+    fake::recordLaunches(false);
+    fake::recordAllocs(false);
+    std::printf("  hc decode captured: eager '%s' launches %zu; with a position '%s'\n", eager_err.c_str(), eager_launches, cap_err.c_str());
+    ISO_CHECK(eager_err.empty());
+    ISO_CHECK(eager_launches > 0);
+    ISO_CHECK(cap_err.find("Graph::beginCapture") != std::string::npos);
+    ISO_CHECK(!c->hcg.capturing);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    return iso::run("forward.run", {{"forward_args", testForwardArgs}, {"step", testStep}, {"lend_scratch", testLendScratch}, {"hc_no_host_copy", testHcNoHostCopy}}, argc, argv);
+    return iso::run("forward.run", {{"forward_args", testForwardArgs}, {"step", testStep}, {"lend_scratch", testLendScratch}, {"hc_no_host_copy", testHcNoHostCopy},
+                                         {"hc_decode_captured", testHcDecodeCaptured}}, argc, argv);
 }

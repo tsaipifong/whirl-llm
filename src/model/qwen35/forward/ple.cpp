@@ -13,6 +13,9 @@
 // History): a verify that keeps only some drafts needs no rollback, the next forward rewrites the later positions in order.
 // A sequence whose run starts at position 0 drops its history first. Restoring a sequence from a prefix-cache checkpoint or
 // the SSD tier must also restore its History (the last hist() conv rows and nprev() tokens): V1-164.
+// v0252-qwen4-dgraph: a one-row block (decode; in the decode graph it is the host step between graph a and the rest) moves
+// its rows through pinned memory with async copies (two stream syncs instead of seven synchronous copies), and first pools
+// the previous decode-graph token's QSA indexer rows (qsaDeferred). Same data and host arithmetic, same bits.
 
 #include "../forward_internal.h"
 
@@ -31,6 +34,8 @@ struct Context::PleState {
     std::vector<std::int32_t> h_ids, h_pos;
     std::vector<std::uint32_t> rows;
     std::vector<whirl::ple::RowMeta> meta;
+    // v0252-qwen4-dgraph: pinned staging of a one-row block: [ids, pos (16 bytes)][emb E][key W][val E][res W] f32
+    std::shared_ptr<void> pin;
 };
 
 namespace {
@@ -68,10 +73,34 @@ void Context::pleBlock(u32 n) {
         ple_st = std::move(st);
     }
     PleState& S = *ple_st;
+    qsaDeferred(true);  // v0252-qwen4-dgraph: the previous decode-graph token's indexer rows (this block syncs anyway)
     const u32 H = ple_src->heads();
     // the rows: tokens and positions as the embedding / attention read them (device-resident decode and E1 rows included)
-    toHost(stream, S.h_ids, ids, n);
-    toHost(stream, S.h_pos, pos_buf, n);
+    // v0252-qwen4-dgraph: one row (decode) through pinned memory and async copies: one sync here, one before applyRows
+    const bool one = n == 1;
+    // the staging is pinned at the first one-row block (a decode step), not at the first block (a prefill: hipHostMalloc
+    // inside the prefill cost ~1% of a 1725-token prefill, timing_final.txt)
+    if (one && !S.pin)
+        S.pin = std::shared_ptr<void>(hip::hostMalloc(16 + (2 * static_cast<std::size_t>(E) + 2 * static_cast<std::size_t>(W)) * 4), hip::hostFree);
+    auto* pin_i = static_cast<std::int32_t*>(S.pin.get());
+    float* pin_emb = reinterpret_cast<float*>(static_cast<unsigned char*>(S.pin.get()) + 16);
+    float* pin_key = pin_emb + E;
+    float* pin_val = pin_key + W;
+    float* pin_res = pin_val + E;
+    if (one) {
+        if (S.h_ids.empty()) S.h_ids.resize(1);
+        if (S.h_pos.empty()) S.h_pos.resize(1);
+        const auto t = q4prof::on() ? q4prof::Clock::now() : q4prof::Clock::time_point{};
+        hip::downloadAsync(pin_i, ids, 4, stream);
+        hip::downloadAsync(pin_i + 1, pos_buf, 4, stream);
+        hip::streamSync(stream);
+        q4prof::xfer(t);
+        S.h_ids[0] = pin_i[0];
+        S.h_pos[0] = pin_i[1];
+    } else {
+        toHost(stream, S.h_ids, ids, n);
+        toHost(stream, S.h_pos, pos_buf, n);
+    }
     S.meta.assign(n, {});
     if (bplan != nullptr) {
         u32 r = 0;
@@ -105,16 +134,36 @@ void Context::pleBlock(u32 n) {
     S.h_emb.resize(static_cast<std::size_t>(n) * E);
     ple_src->fetch(S.rows, S.h_emb);
     q4prof::lap(stream, q4prof::ple_fetch);
-    hcToDev(S.emb, S.h_emb, static_cast<u64>(n) * E);
+    if (one) {
+        std::copy(S.h_emb.begin(), S.h_emb.begin() + E, pin_emb);
+        hip::uploadAsync(S.emb, pin_emb, static_cast<std::size_t>(E) * 4, stream);
+        xq_src = 0;  // as hcToDev: the conversion caches are keyed by pointer
+        x16_src = 0;
+    } else {
+        hcToDev(S.emb, S.h_emb, static_cast<u64>(n) * E);
+    }
     matmul(ple_w.key, S.emb, S.key, n, false);
     matmul(ple_w.value, S.emb, S.val, n, false);
     q4prof::lap(stream, q4prof::ple_gemv);
-    toHost(stream, S.h_key, S.key, static_cast<u64>(n) * W);
-    toHost(stream, S.h_val, S.val, static_cast<u64>(n) * E);
-    toHost(stream, S.h_res, hcb.res, static_cast<u64>(n) * W);
     const whirl::ple::LayerW lw{S.nk.data(), S.nq.data(), S.nc.data(), S.cw.data()};
-    whirl::ple::applyRows(S.d, lw, S.meta, S.hist, S.h_key.data(), S.h_val.data(), S.h_res.data());
-    hcToDev(hcb.res, S.h_res, static_cast<u64>(n) * W);
+    if (one) {
+        const auto t = q4prof::on() ? q4prof::Clock::now() : q4prof::Clock::time_point{};
+        hip::downloadAsync(pin_key, S.key, static_cast<std::size_t>(W) * 4, stream);
+        hip::downloadAsync(pin_val, S.val, static_cast<std::size_t>(E) * 4, stream);
+        hip::downloadAsync(pin_res, hcb.res, static_cast<std::size_t>(W) * 4, stream);
+        hip::streamSync(stream);
+        q4prof::xfer(t);
+        whirl::ple::applyRows(S.d, lw, S.meta, S.hist, pin_key, pin_val, pin_res);
+        hip::uploadAsync(hcb.res, pin_res, static_cast<std::size_t>(W) * 4, stream);  // the next one-row block syncs before reuse
+        xq_src = 0;
+        x16_src = 0;
+    } else {
+        toHost(stream, S.h_key, S.key, static_cast<u64>(n) * W);
+        toHost(stream, S.h_val, S.val, static_cast<u64>(n) * E);
+        toHost(stream, S.h_res, hcb.res, static_cast<u64>(n) * W);
+        whirl::ple::applyRows(S.d, lw, S.meta, S.hist, S.h_key.data(), S.h_val.data(), S.h_res.data());
+        hcToDev(hcb.res, S.h_res, static_cast<u64>(n) * W);
+    }
     mark(OpClass::misc);
     q4prof::lap(stream, q4prof::ple_host);
 }
