@@ -68,6 +68,13 @@ inline std::uint32_t ctxCap(const Config& c, std::uint32_t req, std::string* not
 
 // DFlash2 drafting for this model: off on qwen4exp in this build (MTP drafting is on, v0252-qwen4-mtp).
 inline bool draftingOff(const Config& c) { return active(c); }
+// v0252-qwen4-mtppf (PLAN V1-173): the load note on MTP drafting. has_mtp: the file's nextn block was loaded. The loader does
+// not read WHIRL_MTP (the env snapshot rule: no direct env read in loader.cpp); the CLI / server decide drafting from it, so
+// the note says what loading means for both settings instead of claiming "drafting on" (it did even with WHIRL_MTP=0).
+inline std::string mtpNote(bool has_mtp) {
+    if (!has_mtp) return "note: qwen4exp: no MTP block in this file (plain decoding), DFlash2 drafting off\n";
+    return "note: qwen4exp: MTP block loaded (the file's nextn block; MTP drafting unless WHIRL_MTP=0), DFlash2 drafting off\n";
+}
 // --draft dflash on a qwen4exp model: the refusal text ("" = allowed).
 inline std::string dflashRefusal(const Config& c) {
     return draftingOff(c) ? std::string("qwen4exp: --draft dflash is not supported yet (no DFlash2 drafter for the hyper-connection model); "

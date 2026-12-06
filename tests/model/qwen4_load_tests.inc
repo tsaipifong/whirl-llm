@@ -113,6 +113,12 @@ void testQwen4Load() {
     // 5. drafting off on qwen4exp; 6. qwen35 / qwen35moe untouched
     check(L::active(c4) && L::draftingOff(c4) && !L::dflashRefusal(c4).empty(),
           "qwen4 load: qwen4exp is wired, DFlash2 drafting off, --draft dflash refused");
+    // v0252-qwen4-mtppf (PLAN V1-173): the load note no longer claims "MTP drafting on" (also printed with WHIRL_MTP=0); it says
+    // the block is loaded and names WHIRL_MTP=0
+    check(L::mtpNote(true).find("MTP drafting on") == std::string::npos && L::mtpNote(true).find("WHIRL_MTP=0") != std::string::npos &&
+              L::mtpNote(true).find("MTP block loaded") != std::string::npos,
+          "qwen4 load: the note says the MTP block is loaded and names WHIRL_MTP=0");
+    check(L::mtpNote(false).find("no MTP block") != std::string::npos, "qwen4 load: a file without a nextn block says so");
     for (bool moe : {false, true}) {
         const TinyModel t(moe);
         const std::vector<std::uint8_t> im = t.build();

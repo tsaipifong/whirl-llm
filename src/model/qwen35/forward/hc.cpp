@@ -193,7 +193,15 @@ void Context::runHc(u32 n) {
         matmul(output, hn, logits, n, false);
         head_phase = false;
         q4prof::lap(stream, q4prof::head);
-        if (qsa_on) qsaRowsPool();  // v0252-qwen4-mtp: a small eager forward's indexer rows, once (forward/qsa.cpp)
+        // v0252-qwen4-mtppf (PLAN V1-173): a verify (all rows' logits) leaves its indexer rows pending: readCycle pools them
+        // after its own sync (the stream is idle there), so the argmax / relax launches follow the head GEMM without a host
+        // stop; any other host step pools them first anyway (qsaBegin / qsaFlush), and nothing inside a forward reads the
+        // indexer cache (forward/qsa.cpp file comment). WHIRL_Q4VPOOL=0: pool here, as before.
+        if (hcb.vpool_defer < 0) {
+            const auto v = platform::env::get("WHIRL_Q4VPOOL");
+            hcb.vpool_defer = (v && *v == "0") ? 0 : 1;
+        }
+        if (qsa_on && hcb.vpool_defer == 0) qsaRowsPool();  // v0252-qwen4-mtp: a small eager forward's indexer rows, once (forward/qsa.cpp)
         q4prof::end(stream);
         return;
     }
@@ -225,6 +233,9 @@ bool Context::hcGraphOk() {
 
 void Context::decodeStepHc() {
     const bool qsa_on = qsa::qsaPath(cfg);
+    // v0252-qwen4-mtppf: a verify forward leaves its indexer rows pending for readCycle (runHc); a caller that verified
+    // without readCycle (Context::verify, a batched verify) gets them pooled here, before a graph replay reads the cache
+    qsaRowsPool();
     if (qsa_on) {
         // qsaBegin's refusal (it cannot read pos_buf inside a graph): the host knows the step's position
         if (const std::string why = qsa::contextRefusal(cfg, static_cast<u64>(hcg.pos) + 1); !why.empty()) throw ModelError("QsaContextLimit", why);
@@ -318,9 +329,25 @@ void Context::mtpBodyHc(DevPtr hidden, u32 n, bool head) {
     } swap{hcb.res, hcb.res};
     hcb.res = hcb.mres;
     hcMixRows(mw.hc.attn, hcb.res, n, h, true, false);
+    // v0252-qwen4-mtppf (PLAN V1-173): without a draft slot (the prompt rows of a prefill, an n-gram cycle's MTP KV rows) the
+    // call only has to fill the MTP KV: row r's K / V come from row r's own inputs alone (eh_proj, the attention mixer, the
+    // K / V projections, norm, RoPE, store), and the rest - the attention core, the o-projection, the ffn mixer, MoE, both
+    // combines, hcb.mchain - is read only by a draft head or the next chained draft step, which always comes from a call with
+    // a slot. Stopping after the K / V store (attn_kv_only) leaves the MTP KV bits, the drafts and the output of every mode
+    // unchanged; llama.cpp crops the rows that need no output before its last layer's attention output and FFN the same way
+    // (progress\v0252-qwen4-mtppf.PRIOR_ART.md). WHIRL_Q4MTP_KVONLY=0: the whole block, as before.
+    if (hcb.kv_only < 0) {
+        const auto v = platform::env::get("WHIRL_Q4MTP_KVONLY");
+        hcb.kv_only = (v && *v == "0") ? 0 : 1;
+    }
+    const bool kv_only = !head && hcb.kv_only > 0;
     plainInput(h, n, fused(n));
-    hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);
-    draftAttn(mw.attn, n);  // drafts only: sink + last W positions (OVH-C1), as the qwen35 MTP
+    if (!kv_only) hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);  // (the o-projection accumulates into x)
+    {
+        ValueScope<bool> kv_scope(attn_kv_only, kv_only);  // kv_only: the K / V store only (attnBlock returns after it)
+        draftAttn(mw.attn, n);  // drafts only: sink + last W positions (OVH-C1), as the qwen35 MTP
+    }
+    if (kv_only) return;  // (the ResSwap guard gives the trunk its residual back)
     hcCombine(n);
     hcMixRows(mw.hc.ffn, hcb.res, n, h, true, false);
     hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);

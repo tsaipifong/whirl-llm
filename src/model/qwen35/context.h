@@ -319,6 +319,9 @@ public:
     std::uint32_t draft_rows = 0;
     std::optional<DevPtr> draft_map;
     std::int32_t attn_win = 0;  // KvArgs::win of the current attnBlock (set around the MTP calls only)
+    // v0252-qwen4-mtppf: attnBlock stops after the K / V store (no attention core, no o-projection); set only around the
+    // MTP KV-only pass (forward/hc.cpp mtpBodyHc), restored on every exit
+    bool attn_kv_only = false;
     // The MTP draft attention (both MTP call sites, mtpEnqueue and mtpBatchStepEx): attnBlock of the
     // MTP layer with attn_win = the draft window, restored on every exit, also when attnBlock throws
     // (OVH-C1: the engine keeps serving after a failed step, the trunk must not inherit the window).
@@ -662,6 +665,12 @@ protected:
         // and its last row for a chained draft step [hc E]; allocated at the first MTP step (mtpBodyHc)
         DevPtr mres = 0, mchain = 0;
         std::uint32_t mrows = 0;
+        // v0252-qwen4-mtppf (PLAN V1-173): an MTP call without a draft slot (the prompt rows, an n-gram cycle's MTP KV rows)
+        // stops after the MTP KV write (mtpBodyHc); -1: read WHIRL_Q4MTP_KVONLY at the first call ("0" = the whole block)
+        std::int8_t kv_only = -1;
+        // v0252-qwen4-mtppf: a verify forward leaves its QSA indexer rows for readCycle to pool (runHc); -1: read WHIRL_Q4VPOOL
+        // at the first verify ("0" = pool at the end of the forward, as before)
+        std::int8_t vpool_defer = -1;
     };
     HcBufs hcb;
     void runHc(std::uint32_t n);
