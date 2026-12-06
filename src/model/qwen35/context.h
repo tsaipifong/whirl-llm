@@ -687,12 +687,37 @@ protected:
         std::vector<float> h_kraw;
         std::vector<std::int32_t> h_pos;
         std::vector<std::uint32_t> h_seq;
+        // v0252-qwen4-dgraph: the deferred indexer rows of a captured decode token (one row): kd_* [n_slots][D] f32 raw keys,
+        // pos_* the token's position (i32); cur = the latest replayed token, prev = the one before (the graph copies cur to
+        // prev at its start). pend_*: the host pooling of that row is still owed (qsaDeferred); seq_*: its sequence.
+        DevPtr kd_cur = 0, kd_prev = 0, pos_cur = 0, pos_prev = 0;
+        bool pend_cur = false, pend_prev = false;
+        std::uint32_t seq_cur = 0, seq_prev = 0;
+        std::shared_ptr<void> pin;  // pinned staging of the deferred rows (qsaDeferEnsure)
     };
     QsaBufs qsab;
     void qsaEnsure();
     QsaSeqCache& qsaSeq(std::uint32_t s);
     void qsaBegin(std::uint32_t n);
     void qsaAttn(std::size_t i, std::uint32_t n);
+    // ---- v0252-qwen4-dgraph (forward/hc.cpp decodeStepHc, PLAN V1-166 follow-up): the decode graph of a hyper-connection
+    // model. A token has one host step (PLE: the table rows need the token, which only the device knows in pipelined
+    // decode), so it is two graphs: a = the embedding up to the PLE layer, decode_graph = the rest + argmax; pleBlock runs
+    // eagerly in between. QSA's indexer pooling (host, nothing reads the cache inside a forward yet) is deferred to the
+    // next host step (qsaDeferred). capturing: runHc is being captured (QSA defers, PLE splits the capture); pos: the host
+    // position of the next decodeStep (beginDecode sets it, any other forward clears it; < 0 = eager decode).
+    struct HcGraph {
+        std::unique_ptr<hip::Graph> a;
+        bool capturing = false;
+        std::int64_t pos = -1;
+    };
+    HcGraph hcg;
+    void decodeStepHc();
+    bool hcGraphOk();
+    void hcSplitPle(std::uint32_t n);
+    void qsaDeferEnsure();
+    void qsaDeferred(bool prev);  // pool one deferred row (prev or cur) into the host mirror + device cache
+    void qsaFlush();              // pool every deferred row still owed (before an eager forward / a new capture)
 };
 
 }  // namespace whirl::qwen35

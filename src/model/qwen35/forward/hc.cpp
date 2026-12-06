@@ -12,9 +12,10 @@
 // dsv4_hc_pre_gated); the combine is hc_comb_norm op 1 (= dsv4_hc_post). Kernels: kernels/gfx1151/hc_rows.hip, math
 // kernels/shared/hc_rows.h (progress\v0252-qwen4-hcgpu.PRIOR_ART.md). With WHIRL_Q4PROF on, the combine and the next norm
 // launch separately (same kernel, same arithmetic per element, so the same bits) to keep the hc.comb_* and hc.mix_*
-// stages apart. PLE (forward/ple.cpp) still reads the streams back at its one layer (not this item). The decode graph is
-// still not captured for qwen4exp (run.cpp decodeStep; a later item). The blocks keep their "add into x" contract: x is
-// zeroed before each block, so after it x holds exactly the block output (0 + v is exact in f32).
+// stages apart. PLE (forward/ple.cpp) still reads the streams back at its one layer (not this item). v0252-qwen4-dgraph:
+// the decode step is captured (decodeStepHc, at the end of this file) as two graphs split at the PLE layer. The blocks
+// keep their "add into x" contract: x is zeroed before each block, so after it x holds exactly the block output (0 + v is
+// exact in f32).
 
 #include "../forward_internal.h"
 
@@ -108,6 +109,15 @@ void Context::runHc(u32 n) {
     if (k.hc_comb_norm == nullptr || k.hc_lo == nullptr || k.hc_gate_mean == nullptr)
         throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (gfx1151 only)");
     const bool qsa_on = qsa::qsaPath(cfg);
+    if (qsa_on && !hcg.capturing) qsaFlush();  // v0252-qwen4-dgraph: indexer rows owed by decode graph replays come first
+    if (qsa_on && hcg.capturing) {
+        // v0252-qwen4-dgraph: in the decode graph, the last token's deferred rows move to prev (pooled by this token's host
+        // step) and this row's position is kept for its own pooling (argmax advances pos_buf at the end)
+        const u64 kd_bytes = static_cast<u64>(std::max<u32>(qsab.n_slots, 1)) * cfg.q4.idx_dim * 4;
+        hip::copyAsync(qsab.kd_prev, qsab.kd_cur, static_cast<std::size_t>(kd_bytes), stream);
+        hip::copyAsync(qsab.pos_prev, qsab.pos_cur, 4, stream);
+        hip::copyAsync(qsab.pos_cur, pos_buf, 4, stream);
+    }
     q4prof::begin(stream, n);  // v0252-qwen4-prof: no-op unless WHIRL_Q4PROF
     if (qsa_on) qsaBegin(n);  // v0252-qwen4-qsa: rows past the dense limit are refused here, before any work
     hcEnsure();
@@ -138,7 +148,11 @@ void Context::runHc(u32 n) {
         const Layer& L = layers[i];
         const HcLayerW& H = hc_layers[i];
         if (pleAt(i)) {
-            pleBlock(n);  // v0252-qwen4-ple: into hcb.res before this layer's mixers
+            // v0252-qwen4-ple: into hcb.res before this layer's mixers; v0252-qwen4-dgraph: the decode graph splits here
+            if (hcg.capturing)
+                hcSplitPle(n);
+            else
+                pleBlock(n);
             normed = nullptr;
         }
         // token mixer: its input is the mixer output (no RMSNorm, no norm fusion), its output lands in the zeroed x
@@ -186,6 +200,74 @@ void Context::runHc(u32 n) {
     head_phase = false;
     q4prof::lap(stream, q4prof::head);
     q4prof::end(stream);
+}
+
+// ---------------------------------------------------------------------------
+// v0252-qwen4-dgraph: the decode graph of a hyper-connection model (qwen4exp). One token = graph a (embedding .. the
+// layers before the PLE layer) -> pleBlock on the host (eager: it hashes the token the device just chose) -> decode_graph
+// (the rest + argmax). Without PLE the whole token is decode_graph. Same kernels and arguments as decodeStepLaunches, so
+// the same bits; QSA's host pooling of the indexer cache (read by nothing inside a forward yet) is deferred
+// (forward/qsa.cpp qsaDeferred) to the next host step. Not reached by qwen35 / qwen35moe (hc::hcPath); run.cpp
+// decodeStep dispatches here.
+
+bool Context::hcGraphOk() {
+    if (hcg.pos < 0 || q4prof::on()) return false;
+    if (!psegs.empty() || bplan != nullptr || cap_buf || n_inj > 0 || visOf(cur_seq) != nullptr) return false;
+    if (k.hc_comb_norm == nullptr || k.hc_lo == nullptr || k.hc_gate_mean == nullptr) return false;
+    if (hc_layers.size() != layers.size()) return false;
+    return true;
+}
+
+void Context::decodeStepHc() {
+    const bool qsa_on = qsa::qsaPath(cfg);
+    if (qsa_on) {
+        // qsaBegin's refusal (it cannot read pos_buf inside a graph): the host knows the step's position
+        if (const std::string why = qsa::contextRefusal(cfg, static_cast<u64>(hcg.pos) + 1); !why.empty()) throw ModelError("QsaContextLimit", why);
+        qsaDeferEnsure();
+    }
+    if (!decode_graph) {
+        qsaFlush();  // rows owed by earlier replays first: the capture pass runs pleBlock eagerly
+        hcg.a.reset();
+        hip::Graph::beginCapture(stream);
+        hcg.capturing = true;  // only once the capture really began (a refused capture leaves the eager state intact)
+        try {
+            decodeStepLaunches();  // runHc ends graph a at the PLE layer (hcSplitPle) and begins this one
+        } catch (...) {
+            hcg.capturing = false;
+            hcg.a.reset();
+            try {
+                (void)hip::Graph::endCapture(stream);
+            } catch (...) {
+            }
+            throw;
+        }
+        hcg.capturing = false;
+        decode_graph = std::make_unique<hip::Graph>(hip::Graph::endCapture(stream));
+    } else if (hcg.a) {
+        hcg.a->launch(stream);
+        qsab.pend_prev = qsab.pend_cur;  // graph a copied the cur row to prev
+        qsab.seq_prev = qsab.seq_cur;
+        qsab.pend_cur = false;
+        pleBlock(1);  // also pools the prev row (its stream sync is there anyway)
+    }
+    decode_graph->launch(stream);
+    qsab.pend_cur = qsa_on;
+    qsab.seq_cur = cur_seq;
+    if (qsa_on && !hcg.a) qsaFlush();  // no host step inside the next token: pool now
+    hcg.pos += 1;
+}
+
+// Inside the capture pass at the PLE layer: end graph a, run it and the PLE block eagerly, capture the rest.
+void Context::hcSplitPle(u32 n) {
+    hcg.a = std::make_unique<hip::Graph>(hip::Graph::endCapture(stream));
+    hcg.capturing = false;
+    hcg.a->launch(stream);
+    qsab.pend_prev = qsab.pend_cur;
+    qsab.seq_prev = qsab.seq_cur;
+    qsab.pend_cur = false;
+    pleBlock(n);
+    hip::Graph::beginCapture(stream);
+    hcg.capturing = true;
 }
 
 }  // namespace whirl::qwen35

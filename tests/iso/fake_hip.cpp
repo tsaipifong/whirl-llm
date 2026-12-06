@@ -151,6 +151,16 @@ void download(void* dst, DevPtr, std::size_t n) {
     ++g_copies.downloads;
     if (dst != nullptr && n > 0) std::memset(dst, 0, n);
 }
+// v0252-qwen4-dgraph: the async host copies of the one-row PLE block and the deferred QSA rows count as uploads / downloads
+void uploadAsync(DevPtr, const void*, std::size_t, Stream) {
+    if (!g_rec_copy) gpu("uploadAsync");
+    ++g_copies.uploads;
+}
+void downloadAsync(void* dst, DevPtr, std::size_t n, Stream) {
+    if (!g_rec_copy) gpu("downloadAsync");
+    ++g_copies.downloads;
+    if (dst != nullptr && n > 0) std::memset(dst, 0, n);
+}
 void copyAsync(DevPtr, DevPtr, std::size_t, Stream) {
     if (!g_rec_copy) gpu("copyAsync");
     ++g_copies.d2d;
