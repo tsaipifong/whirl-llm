@@ -202,7 +202,6 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         std::string cap_note;
         max_ctx_req = q4load::ctxCap(cfg, max_ctx_req, &cap_note);
         q4_note += cap_note;
-        q4_note += "note: qwen4exp: MTP and DFlash2 drafting are off in this build (plain decoding)\n";
     }
     // integrated GPU (Radeon 8060S): the weights, buffers and a minimal KV cache must fit the BIOS
     // carve-out, checked before the first device-memory call (a tiny carve-out makes the runtime fail
@@ -210,7 +209,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     if (hip::umaCheckOn()) {
         const hip::UmaMem u = hip::umaMemory(hip::getDevice());
         if (u.integrated && u.known) {
-            const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, opt.no_mtp || q4);
+            const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, opt.no_mtp);  // v0252-qwen4-mtp: qwen4exp loads its MTP block too
             // the KV format this load will choose below (numerics::chooseKv, same inputs; the 8060S code
             // object has every KV kernel), not f16: a balance / fast load with an explicit --ctx was refused
             // although its q8 / q4 cache fits (REVIEW-022 F6)
@@ -319,7 +318,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     // fails here with the sizes instead of an out-of-memory error part way through
     // (not on the UMA iGPU, gfx1151, unless a limit is set: its free VRAM does not bound what it can allocate)
     if (!device::profile(m.arch).uma_no_vram_fit_check || vram::limitBytes() != 0) {
-        const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, q4);  // (q4: blk.<n_layer> MTP not loaded)
+        const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, false);  // (v0252-qwen4-mtp: qwen4exp loads blk.<n_layer> MTP too)
         const u64 buf = bufferBytes(cfg, m.max_batch, est.ffs, est.max_elems, fdSplitsOf(m.kv_fmt, env));
         const u64 need = est.weights + est.state + buf;
         const hip::MemInfo mi = hip::memInfo();
@@ -355,8 +354,11 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     }
     // --draft dflash: no MTP block, unless the drafter could not run (no dflash_* kernels)
     m.mtp_skipped = opt.no_mtp && m.dflashMissingKernel().empty();
-    if (!q4 && !m.mtp_skipped && cfg.n_nextn > 0 && f.tensor(WeightLoader::bn(cfg.n_layer, "nextn.eh_proj.weight")) != nullptr)
+    // v0252-qwen4-mtp (PLAN V1-163): qwen4exp loads its MTP block too (WeightLoader::mtpBlock, the hyper-connection form)
+    if (!m.mtp_skipped && cfg.n_nextn > 0 && f.tensor(WeightLoader::bn(cfg.n_layer, "nextn.eh_proj.weight")) != nullptr)
         m.mtp = ld.mtpBlock();
+    if (q4) q4_note += m.mtp ? "note: qwen4exp: MTP drafting on (the file's nextn block), DFlash2 drafting off\n"
+                             : "note: qwen4exp: no MTP block in this file (plain decoding), DFlash2 drafting off\n";
     const auto t1 = std::chrono::steady_clock::now();
     stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -480,6 +482,14 @@ void Model::buildDraftHeadEx(DraftHeadKind kind) {
     // v0252-headq: with the fast Q4_K head copy in `output`, the draft head is built from the model's Q6_K head (head_q6_src),
     // exactly as without the copy; then the Q6_K head is no longer read by anything and is freed
     const Mat w = head_q6_src ? *head_q6_src : output;
+    // v0252-qwen4-mtp: qwen4exp's Q8_0 output head gets a Q4_K draft head (drafts only: the verify reads `output`, so precise
+    // output does not change; qwen35 / qwen35moe keep the rule below)
+    if (mtp && mtp->q4 && w.ty == GgmlType::q8_0 && w.ncols % 256 == 0 && !draft_head && !draft_d2 && k.requant_q80_q4k != nullptr &&
+        k.gemvq[static_cast<std::size_t>(GgmlType::q4_k)] != nullptr) {
+        draft_head = requantQ4k(w);
+        hip::sync();
+        return;
+    }
     if (w.ty != GgmlType::q6_k || w.ncols % 256 != 0 || draft_head || draft_d2) return;
     if (kind == DraftHeadKind::d2 && k.requant_q6k_d2 != nullptr && k.gemv_d2[0] != nullptr) {
         const DevPtr p = alloc(static_cast<u64>(w.ncols / 4 + w.ncols / 16) * w.nrows);

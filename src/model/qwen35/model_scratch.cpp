@@ -78,7 +78,7 @@ void Model::allocScratch(u32 fd_splits_, u32 dq_ctx) {
     m.logits = m.alloc(static_cast<u64>(max_verify_rows) * cfg.n_vocab * f4);
     m.hn = m.alloc(B * cfg.n_embd * f4);
     m.mtp_cat = m.alloc(B * 2 * cfg.n_embd * f4);
-    m.mtp_h = m.alloc(static_cast<u64>(max_small_batch) * cfg.n_embd * f4);
+    m.mtp_h = m.alloc(static_cast<u64>(max_small_batch) * (cfg.q4.hc && cfg.q4.hc_count > 1 ? cfg.q4.hcWidth(cfg.n_embd) : u64{cfg.n_embd}) * f4);  // v0252-qwen4-mtp: qwen4exp's MTP reads the hc E residual
     m.mtp_ids = m.alloc(B * 4);
     m.ids = m.alloc(B * 4);
     m.host_ids.assign(static_cast<std::size_t>(2 * B), 0);

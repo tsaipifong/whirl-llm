@@ -62,10 +62,16 @@ Context::QsaSeqCache& Context::qsaSeq(u32 s) {
 // row's position reaches past the dense limit.
 void Context::qsaBegin(u32 n) {
     if (hcg.capturing) return;  // v0252-qwen4-dgraph: decodeStepHc refused on the host position before the capture
+    qsaRowsPool();              // v0252-qwen4-mtp: rows a forward that threw left (h_pos / h_seq are still its own)
     if (qsab.h_pos.size() < n) qsab.h_pos.resize(n);
     if (qsab.h_seq.size() < n) qsab.h_seq.resize(n);
-    hip::streamSync(stream);
-    hip::download(qsab.h_pos.data(), pos_buf, static_cast<std::size_t>(n) * 4);
+    if (n <= max_small_batch && row_n == n && bplan == nullptr) {
+        // v0252-qwen4-mtp: the host wrote these rows' positions (setTokensDev: pos_buf = row_pos), no read back
+        for (u32 t = 0; t < n; ++t) qsab.h_pos[t] = row_pos[t];
+    } else {
+        hip::streamSync(stream);
+        hip::download(qsab.h_pos.data(), pos_buf, static_cast<std::size_t>(n) * 4);
+    }
     if (bplan != nullptr) {
         u32 row = 0;
         for (const VSeg& sg : bplan->segs)
@@ -93,6 +99,22 @@ void Context::qsaAttn(std::size_t i, u32 n) {
         if (n != 1 || qsab.kd_cur == 0) throw ModelError("QsaUnsupported", "captured QSA forward without its deferred rows");
         matmul(qsa_layers[i].k_proj, h, qsab.kd_cur + static_cast<u64>(qsab.slot[i]) * D * 4, 1, false);
         mark(OpClass::attn);
+        attnBlock(layers[i].attn, kvLayer(i), n);
+        return;
+    }
+    if (n <= max_small_batch) {
+        // v0252-qwen4-mtp: a small eager forward (an MTP verify): the raw keys stay on the device until qsaRowsPool at the end
+        // of the forward (nothing in the forward reads the indexer cache, see the file comment)
+        const u64 S = std::max<u32>(qsab.n_slots, 1);
+        if (qsab.kr == 0) {
+            qsab.kr = alloc(S * max_small_batch * D * 4);
+            qsab.pin_rows = std::shared_ptr<void>(hip::hostMalloc(static_cast<std::size_t>(S) * max_small_batch * (D + g.rowFloats()) * 4), hip::hostFree);
+        }
+        matmul(qsa_layers[i].k_proj, h, qsab.kr + static_cast<u64>(qsab.slot[i]) * max_small_batch * D * 4, n, false);
+        qsab.kr_n = n;
+        qsab.kr_pend = true;
+        mark(OpClass::attn);
+        q4prof::lap(stream, q4prof::qsa_idx);
         attnBlock(layers[i].attn, kvLayer(i), n);
         return;
     }
@@ -177,7 +199,56 @@ void Context::qsaDeferred(bool prev) {
     }
 }
 
+// v0252-qwen4-mtp: the rows a small eager forward left in qsab.kr (qsaAttn above): one download and one sync, then per QSA
+// layer the same writeRow of each row in order as qsaAttn's eager path and the touched row range back to the device (async
+// from pinned memory; the next pooling syncs before it reuses the staging).
+void Context::qsaRowsPool() {
+    if (!qsab.kr_pend) return;
+    qsab.kr_pend = false;
+    const u32 n = qsab.kr_n;
+    const u32 D = cfg.q4.idx_dim;
+    const qsa::CacheGeom g{D, cfg.q4.compress, qsa::denseLimit(cfg)};
+    const qsa::Rope rope{cfg.n_rot, cfg.rope_base};
+    const u64 S = std::max<u32>(qsab.n_slots, 1);
+    auto* pin_k = static_cast<float*>(qsab.pin_rows.get());
+    float* pin_up = pin_k + S * max_small_batch * D;
+    const auto t = q4prof::on() ? q4prof::Clock::now() : q4prof::Clock::time_point{};
+    hip::downloadAsync(pin_k, qsab.kr, static_cast<std::size_t>(S) * max_small_batch * D * 4, stream);
+    hip::streamSync(stream);
+    q4prof::xfer(t);
+    for (std::size_t i = 0; i < qsab.slot.size(); ++i) {
+        if (qsab.slot[i] < 0) continue;
+        const std::size_t sl = static_cast<std::size_t>(qsab.slot[i]);
+        const std::size_t slot_floats = g.floats() * sl;
+        std::vector<std::pair<u32, u32>> span(qsab.seqs.size() + n, {~0u, 0u});
+        for (u32 r = 0; r < n; ++r) {
+            const u32 s = qsab.h_seq[r];
+            const u32 p = static_cast<u32>(qsab.h_pos[r]);
+            QsaSeqCache& c = qsaSeq(s);
+            if (span.size() <= s) span.resize(static_cast<std::size_t>(s) + 1, {~0u, 0u});
+            qsa::writeRow(c.host.data() + slot_floats, g, p, pin_k + (sl * max_small_batch + r) * D, qsab.h_knorm[i].data(), cfg.eps, rope);
+            span[s].first = std::min(span[s].first, p);
+            span[s].second = std::max(span[s].second, p);
+        }
+        std::size_t up_off = sl * max_small_batch * g.rowFloats();
+        for (u32 s = 0; s < span.size(); ++s) {
+            if (span[s].first == ~0u) continue;
+            const QsaSeqCache& c = qsab.seqs[s];
+            const std::size_t off = slot_floats + static_cast<std::size_t>(span[s].first) * g.rowFloats();
+            const std::size_t cnt = static_cast<std::size_t>(span[s].second - span[s].first + 1) * g.rowFloats();
+            if (up_off + cnt > (sl + 1) * max_small_batch * g.rowFloats()) {
+                hip::upload(c.dev + off * 4, c.host.data() + off, cnt * 4);  // (a span wider than the staging: rows of several sequences)
+                continue;
+            }
+            std::copy(c.host.data() + off, c.host.data() + off + cnt, pin_up + up_off);
+            hip::uploadAsync(c.dev + off * 4, pin_up + up_off, cnt * 4, stream);
+            up_off += cnt;
+        }
+    }
+}
+
 void Context::qsaFlush() {
+    qsaRowsPool();
     qsaDeferred(true);
     qsaDeferred(false);
 }

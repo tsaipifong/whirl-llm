@@ -5,8 +5,8 @@
 //   - the table file's precision check (a 4-bit file as --ngram, a Q8_0 one as --ngram-fast);
 //   - the context cap: this build's QSA is the dense first version, so a sequence holds at most qsa::denseLimit(cfg)
 //     tokens (2051 for Qwen4-35B-A3B);
-//   - drafting off: no MTP block (blk.<n_layer>, V1-163 adds the qwen4exp MTP) and no DFlash2 drafter (the hyper-connection
-//     model has no capture path; runHc refuses HcUnsupported).
+//   - DFlash2 drafting off (the hyper-connection model has no capture path; runHc refuses HcUnsupported). MTP drafting is on
+//     since v0252-qwen4-mtp (V1-163: the file's blk.<n_layer> nextn block, forward/hc.cpp mtpBodyHc).
 // Every refusal is a ModelError with one line a user can act on. qwen35 / qwen35moe: active() is false and none of this runs.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
@@ -66,7 +66,7 @@ inline std::uint32_t ctxCap(const Config& c, std::uint32_t req, std::string* not
     return lim;
 }
 
-// Drafting for this model: MTP and DFlash2 are off on qwen4exp in this build.
+// DFlash2 drafting for this model: off on qwen4exp in this build (MTP drafting is on, v0252-qwen4-mtp).
 inline bool draftingOff(const Config& c) { return active(c); }
 // --draft dflash on a qwen4exp model: the refusal text ("" = allowed).
 inline std::string dflashRefusal(const Config& c) {

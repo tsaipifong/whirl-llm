@@ -1,5 +1,6 @@
 // Model forward, MTP drafting and speculative verify (arch025-F4, moved from src/model/forward.cpp): token
-// upload (setTokens / setTokensDev / ctlSlot), the MTP block (mtpForward / mtpEnqueue / mtpBatchStepEx), DFlash2
+// upload (setTokens / setTokensDev / ctlSlot), the MTP block (mtpForward / mtpEnqueue / mtpBatchStepEx; v0252-qwen4-mtp: the
+// qwen4exp block body is forward/hc.cpp mtpBodyHc, mtpEnqueue dispatches on MtpW::q4), DFlash2
 // layer-input capture, the batched and single verify (verifyBatchEnqueue / verifyEnqueueEx / verify), the replay
 // commit (commitSeq) and snapshot restore, draft-head logits and argmax / cycle readback. The draft-head and batch
 // choices are in src/ops/mtp.cpp (arch025-F6).
@@ -65,6 +66,17 @@ void Context::mtpEnqueue(DevPtr hidden, std::span<const u32> tokens, DevPtr dev_
     const u32 E = cfg.n_embd;
     const u32 n_dev = dev_tok != 0 ? 1 : 0;
     const u32 n = static_cast<u32>(tokens.size()) + n_dev;
+    if (mw.q4 && n > mtpRowsHc()) {
+        // v0252-qwen4-mtp: eh_proj runs n * hc rows, so a long run (a prefill's MTP rows) goes in pieces of mtpRowsHc() rows,
+        // in order (each piece's attention reads the MTP KV the pieces before it wrote); a device token comes with one row
+        const u32 cap = mtpRowsHc();
+        const u64 wb = mtpHidWidth() * 4;
+        for (u32 off = 0; off < n; off += cap) {
+            const u32 m = std::min(cap, n - off);
+            mtpEnqueue(hidden + off * wb, tokens.subspan(off, m), 0, pos0 + off, off + m == n ? slot : std::nullopt);
+        }
+        return;
+    }
     xq_src = 0;
     x16_src = 0;
     // chained draft after a possible device-side cutoff: gate its big kernels
@@ -80,25 +92,31 @@ void Context::mtpEnqueue(DevPtr hidden, std::span<const u32> tokens, DevPtr dev_
         setTokens(mtp_ids, tokens, pos0);
     hip::launch(k.get_rows[ti(tok_embd.ty)], D(8, n), D(128), 0, stream, tok_embd.ptr, tok_embd.row_bytes, mtp_ids, x, I(E));
     if (n_inj > 0) injectRows();
-    rmsnorm(x, mw.enorm, mtp_cat, E, n, E, 2 * E);
-    rmsnorm(hidden, mw.hnorm, mtp_cat + static_cast<u64>(E) * 4, E, n, E, 2 * E);
-    matmul(mw.eh_proj, mtp_cat, x, n, false);
-    if (fused(n))
-        rmsnormQ8(x, mw.attn_norm, h, n);
-    else
-        rmsnorm(x, mw.attn_norm, h, E, n, E, E);
-    draftAttn(mw.attn, n);  // drafts only: sink + last W positions (OVH-C1)
-    if (mw.moe)
-        moeBlock(mw.post_norm, mw.ffn_gate, mw.ffn_up, mw.ffn_down, *mw.moe, n);
-    else
-        ffnBlock(mw.post_norm, mw.ffn_gate, mw.ffn_up, mw.ffn_down, n);
+    if (mw.q4) {
+        mtpBodyHc(hidden, n, slot.has_value());  // v0252-qwen4-mtp (forward/hc.cpp): the head mixer output of the last row in h
+    } else {
+        rmsnorm(x, mw.enorm, mtp_cat, E, n, E, 2 * E);
+        rmsnorm(hidden, mw.hnorm, mtp_cat + static_cast<u64>(E) * 4, E, n, E, 2 * E);
+        matmul(mw.eh_proj, mtp_cat, x, n, false);
+        if (fused(n))
+            rmsnormQ8(x, mw.attn_norm, h, n);
+        else
+            rmsnorm(x, mw.attn_norm, h, E, n, E, E);
+        draftAttn(mw.attn, n);  // drafts only: sink + last W positions (OVH-C1)
+        if (mw.moe)
+            moeBlock(mw.post_norm, mw.ffn_gate, mw.ffn_up, mw.ffn_down, *mw.moe, n);
+        else
+            ffnBlock(mw.post_norm, mw.ffn_gate, mw.ffn_up, mw.ffn_down, n);
+    }
     if (!slot) return;
     const u32 draft_slot = *slot;
-    const DevPtr last = x + static_cast<u64>(n - 1) * E * 4;
-    if (fused(1))
-        rmsnormQ8(last, mw.head_norm, h, 1);
-    else
-        rmsnorm(last, mw.head_norm, h, E, 1, E, E);
+    if (!mw.q4) {
+        const DevPtr last = x + static_cast<u64>(n - 1) * E * 4;
+        if (fused(1))
+            rmsnormQ8(last, mw.head_norm, h, 1);
+        else
+            rmsnorm(last, mw.head_norm, h, E, 1, E, E);
+    }
     // draft head over the vocabulary subset (draft_map) or the first draft_vocab rows only
     Mat head = draft_head ? *draft_head : output;
     const ops::DraftHeadPlan dh = ops::chooseDraftHead(draftHeadProblem(head));
@@ -284,6 +302,8 @@ u32 Context::verifyBatchEnqueue(std::span<const VSeg> segs) {
 void Context::mtpBatchStepEx(std::span<const MSeg> segs, u32 r, bool draft) {
     if (!mtp) throw ModelError("NoMtp");
     const MtpW& mw = *mtp;
+    // v0252-qwen4-mtp: the batched (server) MTP step has no hyper-connection form yet (whirl-server refuses qwen4exp, V1-164)
+    if (mw.q4) throw ModelError("HcUnsupported", "batched MTP steps on a hyper-connection model");
     const u64 E = cfg.n_embd;
     if (segs.empty() || segs.size() > max_small_batch) throw ModelError("BadBatch");
     RowTab tab;

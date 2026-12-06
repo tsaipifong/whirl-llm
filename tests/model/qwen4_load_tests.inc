@@ -112,7 +112,7 @@ void testQwen4Load() {
 
     // 5. drafting off on qwen4exp; 6. qwen35 / qwen35moe untouched
     check(L::active(c4) && L::draftingOff(c4) && !L::dflashRefusal(c4).empty(),
-          "qwen4 load: qwen4exp is wired, drafting (MTP / DFlash2) off, --draft dflash refused");
+          "qwen4 load: qwen4exp is wired, DFlash2 drafting off, --draft dflash refused");
     for (bool moe : {false, true}) {
         const TinyModel t(moe);
         const std::vector<std::uint8_t> im = t.build();

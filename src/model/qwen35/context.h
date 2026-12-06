@@ -446,6 +446,15 @@ public:
                     std::optional<std::uint32_t> slot);
     DevPtr ctlSlot(std::uint32_t word) const;
     DevPtr draftSlot(std::uint32_t r) const { return ctlSlot(ctl_drafts + r); }
+    // v0252-qwen4-mtp (PLAN V1-163): what the MTP block reads as its hidden rows. qwen35 / qwen35moe: the normed trunk rows hn
+    // (n_embd wide); qwen4exp: the trunk's hc E residual hcb.res before the head mixer (llama.cpp t_h_nextn). A forward with
+    // keep_hidden leaves them for all its rows; the caller copies the kept ones into mtp_h (mtpHidWidth floats per row).
+    DevPtr mtpHidSrc() const { return mtp && mtp->q4 ? hcb.res : hn; }
+    std::uint64_t mtpHidWidth() const { return mtp && mtp->q4 ? static_cast<std::uint64_t>(cfg.q4.hc_count) * cfg.n_embd : cfg.n_embd; }
+    // the hidden a chained draft step (mtpEnqueue with dev_tok) reads: the previous step's head-normed MTP output h
+    // (qwen35 / qwen35moe), or the previous step's MTP residual (qwen4exp, hcb.mchain; llama.cpp: the next draft step reads
+    // this residual as its h)
+    DevPtr draftChainHidden() const { return mtp && mtp->q4 ? hcb.mchain : h; }
     // v0252-e1p1b (E1): control word `word` of sequence s (any sequence, not only the selected one)
     DevPtr ctlWord(std::uint32_t s, std::uint32_t word) const { return out_tok + 4 * (static_cast<std::uint64_t>(s) * ctl_words + word); }
     // v0252-e1p1b (E1): the replay count of sequence s into a DeltaNet segment (replay mode): by value, or for npend_dev
@@ -649,6 +658,10 @@ protected:
     // cleared from it before each block); allocated at the first runHc. Kernels: k.hc_comb_norm / hc_lo / hc_gate_mean.
     struct HcBufs {
         DevPtr res = 0, xn = 0, gate = 0, lo = 0, loa = 0, inj = 0, zero = 0;
+        // v0252-qwen4-mtp: the MTP block's own residual [mrows][hc E] (the trunk's res stays for the caller's hidden copy),
+        // and its last row for a chained draft step [hc E]; allocated at the first MTP step (mtpBodyHc)
+        DevPtr mres = 0, mchain = 0;
+        std::uint32_t mrows = 0;
     };
     HcBufs hcb;
     void runHc(std::uint32_t n);
@@ -658,6 +671,12 @@ protected:
     // the combine of rows [0, n) (op 1) or the residual's start from x (op 2); next != null: also next's grouped norm into hcb.xn
     void hcCombine(std::uint32_t n, const HcMixW* next = nullptr, int op = 1);
     void hcToDev(DevPtr dst, const std::vector<float>& v, std::uint64_t count);
+    // v0252-qwen4-mtp (forward/hc.cpp): the qwen4exp MTP block over n rows (n <= hcb.mrows) whose token embeddings are in x and
+    // whose hidden rows ([n][hc E]) are at `hidden`: per stream enorm(e) | hnorm(h) -> eh_proj, the block's two mixers, its
+    // full-attention layer (draft window, MTP KV) and MoE; the last row's residual into hcb.mchain; head: its head mixer
+    // output (n_embd) into h, the draft head's input. mtpRowsHc: the rows one call may take (eh_proj runs n * hc rows).
+    void mtpBodyHc(DevPtr hidden, std::uint32_t n, bool head);
+    std::uint32_t mtpRowsHc();
     // a block input written straight into `in` (no norm in front: the hyper-connection mixer output): drop the conversion
     // caches and, when quant (the fused / int8 decode path), quantize it into xq / xd as rmsnormQ8 would have (forward/dispatch.cpp)
     void plainInput(DevPtr in, std::uint32_t n, bool quant);
@@ -694,6 +713,13 @@ protected:
         bool pend_cur = false, pend_prev = false;
         std::uint32_t seq_cur = 0, seq_prev = 0;
         std::shared_ptr<void> pin;  // pinned staging of the deferred rows (qsaDeferEnsure)
+        // v0252-qwen4-mtp: an eager forward of up to max_small_batch rows (an MTP verify) writes each QSA layer's raw keys
+        // into kr [n_slots][max_small_batch][D] f32 and the host pools them once at the end of the forward (qsaRowsPool):
+        // one stream sync instead of one per QSA layer; same writeRow per layer and row, so the same cache bits
+        DevPtr kr = 0;
+        std::shared_ptr<void> pin_rows;  // [n_slots][max_small_batch][D] keys down, [n_slots][max_small_batch][2 D] rows up
+        std::uint32_t kr_n = 0;
+        bool kr_pend = false;
     };
     QsaBufs qsab;
     void qsaEnsure();
@@ -718,6 +744,7 @@ protected:
     void qsaDeferEnsure();
     void qsaDeferred(bool prev);  // pool one deferred row (prev or cur) into the host mirror + device cache
     void qsaFlush();              // pool every deferred row still owed (before an eager forward / a new capture)
+    void qsaRowsPool();           // v0252-qwen4-mtp: pool the small eager forward's rows (qsab.kr), once per forward
 };
 
 }  // namespace whirl::qwen35

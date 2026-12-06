@@ -351,6 +351,24 @@ std::optional<MtpW> WeightLoader::mtpBlock() {
     w.attn.o = mat(n("attn_output.weight"));
     w.attn.q_norm = vec(n("attn_q_norm.weight"));
     w.attn.k_norm = vec(n("attn_k_norm.weight"));
+    if (cfg.q4.hc) {
+        // v0252-qwen4-mtp (qwen4exp, llama.cpp b12969 qwen4exp.cpp graph_mtp): the block's hyper-connection mixers replace
+        // attn_norm / post_attention_norm, its own head mixer nextn.hc_head_* replaces shared_head_norm; hnorm is [hc E]
+        w.q4 = true;
+        w.ffn_gate = mat(n("ffn_gate_shexp.weight"));
+        w.ffn_up = mat(n("ffn_up_shexp.weight"));
+        w.ffn_down = mat(n("ffn_down_shexp.weight"));
+        if (cfg.moe) w.moe = moe(il);
+        w.eh_proj = mat(n("nextn.eh_proj.weight"));
+        w.enorm = vec(n("nextn.enorm.weight"));
+        w.hnorm = vec(n("nextn.hnorm.weight"));
+        w.hc.attn = hcMixer(n("hc_attn"), true);
+        w.hc.ffn = hcMixer(n("hc_ffn"), true);
+        w.hc_head = hcMixer(n("nextn.hc_head"), false);
+        if (w.eh_proj.ncols != 2 * cfg.n_embd || w.eh_proj.nrows != cfg.n_embd)
+            throw ModelError("UnsupportedTensorType", n("nextn.eh_proj.weight") + ": expected [2 n_embd -> n_embd]");
+        return w;
+    }
     w.attn_norm = vec(n("attn_norm.weight"));
     w.post_norm = vec(n("post_attention_norm.weight"));
     w.ffn_gate = mat(n(cfg.moe ? "ffn_gate_shexp.weight" : "ffn_gate.weight"));

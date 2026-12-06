@@ -184,21 +184,26 @@ void Context::runHc(u32 n) {
         q4prof::lap(stream, q4prof::comb_ffn);
     }
     // the head mixer replaces output_norm
-    if (keep_hidden) hcMixRows(hc_head, hcb.res, n, hn, false, normed == &hc_head);
+    // v0252-qwen4-mtp: an MTP prefill (keep_hidden without all_logits) reads the residual rows (mtpHidSrc), not hn: no head
+    // mixer over every row then
+    const bool head_rows = keep_hidden && (all_logits || mtpHidSrc() == hn);
+    if (head_rows) hcMixRows(hc_head, hcb.res, n, hn, false, normed == &hc_head);
     if (keep_hidden && all_logits && n <= small_max) {
         head_phase = true;
         matmul(output, hn, logits, n, false);
         head_phase = false;
         q4prof::lap(stream, q4prof::head);
+        if (qsa_on) qsaRowsPool();  // v0252-qwen4-mtp: a small eager forward's indexer rows, once (forward/qsa.cpp)
         q4prof::end(stream);
         return;
     }
     // the last row only: xn row 0 holds its head norm only in a one-row forward (fused combine, or the mixer just above)
-    hcMixRows(hc_head, hcb.res + static_cast<u64>(n - 1) * W * 4, 1, h, false, n == 1 && (normed == &hc_head || keep_hidden));
+    hcMixRows(hc_head, hcb.res + static_cast<u64>(n - 1) * W * 4, 1, h, false, n == 1 && (normed == &hc_head || head_rows));
     head_phase = true;
     matmul(output, h, logits, 1, false);
     head_phase = false;
     q4prof::lap(stream, q4prof::head);
+    if (qsa_on) qsaRowsPool();  // v0252-qwen4-mtp: a small eager forward's indexer rows, once (forward/qsa.cpp)
     q4prof::end(stream);
 }
 
@@ -268,6 +273,65 @@ void Context::hcSplitPle(u32 n) {
     pleBlock(n);
     hip::Graph::beginCapture(stream);
     hcg.capturing = true;
+}
+
+// ---------------------------------------------------------------------------
+// v0252-qwen4-mtp (PLAN V1-163): the MTP block of a hyper-connection model, llama.cpp b12969 src/models/qwen4exp.cpp
+// graph_mtp (progress\v0252-qwen4-mtp.PRIOR_ART.md): the hidden is the trunk's hc E residual before its head mixer (or the
+// previous draft step's MTP residual); per stream s the eh_proj input is [enorm(e) ; hnorm_s(h_s)] (the embedding's norm
+// repeated, the hidden's grouped norm with its own gamma per stream), eh_proj [2 E -> E] gives the block's residual stream s;
+// then the same sub-blocks as a trunk layer (mixer, full attention with the MTP KV in the draft window as the qwen35 MTP,
+// combine, mixer, MoE, combine) and the block's own head mixer nextn.hc_head_* before the shared output head. Drafts only:
+// the verify decides every token, so precise output does not depend on these numbers. Uses hcb's scratch with its own
+// residual hcb.mres (the trunk's hcb.res keeps the rows the caller copies into mtp_h).
+
+u32 Context::mtpRowsHc() { return std::max<u32>(1, max_batch / std::max<u32>(cfg.q4.hc_count, 1)); }
+
+void Context::mtpBodyHc(DevPtr hidden, u32 n, bool head) {
+    if (!mtp || !mtp->q4) throw ModelError("NoMtp");
+    const MtpW& mw = *mtp;
+    if (k.hc_comb_norm == nullptr || k.hc_lo == nullptr || k.hc_gate_mean == nullptr)
+        throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (gfx1151 only)");
+    const u32 E = cfg.n_embd;
+    const u32 HC = cfg.q4.hc_count;
+    const u64 W = cfg.q4.hcWidth(E);
+    hcEnsure();
+    if (hcb.mres == 0) {
+        hcb.mrows = mtpRowsHc();
+        hcb.mres = alloc(static_cast<u64>(hcb.mrows) * W * 4);
+        hcb.mchain = allocZero(W * 4);
+    }
+    if (n == 0 || n > hcb.mrows) throw ModelError("BatchTooLarge");
+    // mtp_cat = [n][hc][2 E] (n hc <= max_batch rows of 2 E: the buffer's size)
+    const u32 cat_stride = HC * 2 * E;
+    for (u32 s = 0; s < HC; ++s) {
+        rmsnorm(x, mw.enorm, mtp_cat + static_cast<u64>(s) * 2 * E * 4, E, n, E, cat_stride);
+        rmsnorm(hidden + static_cast<u64>(s) * E * 4, mw.hnorm + static_cast<u64>(s) * E * 4, mtp_cat + (static_cast<u64>(s) * 2 * E + E) * 4, E, n,
+                static_cast<u32>(W), cat_stride);
+    }
+    matmul(mw.eh_proj, mtp_cat, hcb.mres, n * HC, false);
+    // the block runs on its own residual: hcMixRows / hcCombine read hcb.res
+    struct ResSwap {
+        DevPtr& r;
+        DevPtr keep;
+        ~ResSwap() { r = keep; }
+    } swap{hcb.res, hcb.res};
+    hcb.res = hcb.mres;
+    hcMixRows(mw.hc.attn, hcb.res, n, h, true, false);
+    plainInput(h, n, fused(n));
+    hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);
+    draftAttn(mw.attn, n);  // drafts only: sink + last W positions (OVH-C1), as the qwen35 MTP
+    hcCombine(n);
+    hcMixRows(mw.hc.ffn, hcb.res, n, h, true, false);
+    hip::copyAsync(x, hcb.zero, static_cast<std::size_t>(n) * E * 4, stream);
+    if (mw.moe)
+        moeBlock(0, mw.ffn_gate, mw.ffn_up, mw.ffn_down, *mw.moe, n);
+    else
+        ffnBlock(0, mw.ffn_gate, mw.ffn_up, mw.ffn_down, n);
+    hcCombine(n);
+    const DevPtr last = hcb.res + static_cast<u64>(n - 1) * W * 4;
+    hip::copyAsync(hcb.mchain, last, static_cast<std::size_t>(W) * 4, stream);  // the next chained draft step's hidden
+    if (head) hcMixRows(mw.hc_head, last, 1, h, false, false);
 }
 
 }  // namespace whirl::qwen35
