@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -126,6 +127,9 @@ struct HcProbe : q::Context {
     using q::Context::mtp;
     using q::Context::mtpBodyHc;
     using q::Context::mtpRowsHc;
+    using q::Context::attn_kv_only;  // v0252-qwen4-mtppf
+    using q::Context::draftAttn;
+    using q::Context::qsab;
 };
 
 whirl::hip::Function hfn(std::uintptr_t i) { return reinterpret_cast<whirl::hip::Function>(i); }
@@ -318,10 +322,138 @@ void testHcMtpResidualKept() {
     ISO_CHECK(err_big == "BatchTooLarge");
 }
 
+// v0252-qwen4-mtppf (PLAN V1-173): an MTP call without a draft slot (head = false: the prompt rows, an n-gram cycle's MTP
+// KV rows) only has to fill the MTP KV - row r's K / V come from row r's own inputs, and the block output after the
+// attention (the ffn mixer, MoE, both combines, hcb.mchain) is read only for a draft - so with hcb.kv_only it stops after
+// the attention: fewer launches than the whole block, the trunk's residual given back; with a draft slot (head = true) the
+// whole block runs either way. Red before V1-173: kv_only did not change the launches.
+std::size_t mtpLaunches(int kv_only, bool head, std::string& err, bool& res_kept) {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    c->mtp = hcMtp(true);
+    c->cfg.n_head = 2;
+    c->cfg.n_head_kv = 1;
+    c->cfg.head_dim = 32;
+    c->hcb.kv_only = static_cast<std::int8_t>(kv_only);
+    fake::recordAllocs(true);
+    fake::recordLaunches(true);
+    fake::recordCopies(true);
+    whirl::hip::DevPtr trunk = 0;
+    try {
+        c->hcEnsure();
+        trunk = c->hcb.res;
+        (void)fake::recordedLaunches();
+        fake::recordLaunches(false);
+        fake::recordLaunches(true);  // count the MTP block's launches only
+        c->mtpBodyHc(0xF7000, 2, head);
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    const std::size_t launches = fake::recordedLaunches().size();
+    fake::recordCopies(false);
+    fake::recordLaunches(false);
+    fake::recordAllocs(false);
+    res_kept = trunk != 0 && c->hcb.res == trunk;
+    return launches;
+}
+
+// the MTP layer's attention with attn_kv_only: the K / V store, then nothing (no attention core, no o-projection)
+std::size_t attnLaunches(bool kv_only, std::string& err) {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    c->mtp = hcMtp(true);
+    c->cfg.n_head = 2;
+    c->cfg.n_head_kv = 1;
+    c->cfg.head_dim = 32;
+    fake::recordAllocs(true);
+    fake::recordCopies(true);
+    std::size_t launches = 0;
+    try {
+        c->hcEnsure();
+        fake::recordLaunches(true);
+        c->attn_kv_only = kv_only;
+        c->draftAttn(c->mtp->attn, 2);
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    launches = fake::recordedLaunches().size();
+    fake::recordLaunches(false);
+    fake::recordCopies(false);
+    fake::recordAllocs(false);
+    return launches;
+}
+
+void testHcMtpKvOnly() {
+    std::string e_aon, e_aoff;
+    const std::size_t a_on = attnLaunches(true, e_aon), a_off = attnLaunches(false, e_aoff);
+    std::printf("  hc mtp kv only: attention with attn_kv_only %zu launches ('%s'), without %zu ('%s')\n", a_on, e_aon.c_str(), a_off, e_aoff.c_str());
+    ISO_CHECK(e_aon.empty());
+    ISO_CHECK(a_on > 0 && a_on < a_off);
+    std::string e_full, e_kv, e_hfull, e_hkv;
+    bool k_full = false, k_kv = false, k_hfull = false, k_hkv = false;
+    const std::size_t full = mtpLaunches(0, false, e_full, k_full);
+    const std::size_t kv = mtpLaunches(1, false, e_kv, k_kv);
+    const std::size_t hfull = mtpLaunches(0, true, e_hfull, k_hfull);
+    const std::size_t hkv = mtpLaunches(1, true, e_hkv, k_hkv);
+    std::printf("  hc mtp kv only: no slot whole %zu ('%s') kv-only %zu ('%s'); with a slot whole %zu kv-only %zu\n", full, e_full.c_str(), kv,
+                e_kv.c_str(), hfull, hkv);
+    ISO_CHECK(e_kv.empty());  // the KV-only pass ends before the FFN (whose fake weights may stop the whole block)
+    ISO_CHECK(kv > 0 && kv < full);
+    ISO_CHECK(hkv == hfull && e_hkv == e_hfull);  // a draft step always runs the whole block
+    ISO_CHECK(k_full && k_kv && k_hfull && k_hkv);
+}
+
+// v0252-qwen4-mtppf: a qwen4exp verify leaves its QSA indexer rows pending (runHc no longer syncs for them at the end of the
+// forward); readCycle - which reads the cycle with its own sync - pools them. Red before V1-173: readCycle left them pending.
+void testHcVerifyPoolInReadCycle() {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    fake::recordCopies(true);
+    std::string err;
+    c->qsab.kr_pend = true;  // as a verify forward leaves it (no rows: the probe has no QSA layers)
+    c->qsab.kr_n = 0;
+    try {
+        std::array<std::uint32_t, 2> out{}, dr{};
+        (void)c->readCycle(std::span<std::uint32_t>(out.data(), 1), std::span<std::uint32_t>(dr.data(), 0));
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    const fake::Copies cp = fake::recordedCopies();
+    fake::recordCopies(false);
+    std::printf("  hc verify pool in readCycle: '%s' pending %d downloads %lld syncs %lld\n", err.c_str(), c->qsab.kr_pend ? 1 : 0, cp.downloads, cp.syncs);
+    ISO_CHECK(err.empty());
+    ISO_CHECK(!c->qsab.kr_pend);
+}
+
+// v0252-qwen4-mtppf: a verify that no readCycle followed (Context::verify, a batched verify) leaves its indexer rows
+// pending; a decode graph replay must not read the indexer cache before they are pooled. Red before: decodeStepHc pooled
+// them only on the capture path (qsaFlush), not before a replay.
+void testHcReplayPoolsPending() {
+    namespace fake = whirl::hip::isofake;
+    auto c = hcProbe();
+    fake::recordCopies(true);  // the pooling's download + sync
+    std::string err;
+    c->decode_graph = std::make_unique<whirl::hip::Graph>();  // as after a capture (the fake replay throws at launch)
+    c->hcg.pos = 5;
+    c->qsab.kr_pend = true;
+    c->qsab.kr_n = 0;
+    try {
+        c->decodeStep();
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    fake::recordCopies(false);
+    std::printf("  hc replay pools pending rows: '%s' pending %d\n", err.c_str(), c->qsab.kr_pend ? 1 : 0);
+    ISO_CHECK(err.find("Graph::launch") != std::string::npos);
+    ISO_CHECK(!c->qsab.kr_pend);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     return iso::run("forward.run", {{"forward_args", testForwardArgs}, {"step", testStep}, {"lend_scratch", testLendScratch}, {"hc_no_host_copy", testHcNoHostCopy},
                                          {"hc_decode_captured", testHcDecodeCaptured}, {"hc_mtp_hidden", testHcMtpHidden},
-                                         {"hc_mtp_residual_kept", testHcMtpResidualKept}}, argc, argv);
+                                         {"hc_mtp_residual_kept", testHcMtpResidualKept}, {"hc_mtp_kv_only", testHcMtpKvOnly},
+                                         {"hc_verify_pool_in_read_cycle", testHcVerifyPoolInReadCycle},
+                                         {"hc_replay_pools_pending", testHcReplayPoolsPending}}, argc, argv);
 }

@@ -82,6 +82,11 @@ void Context::attnBlock(const AttnW& a, const KvLayer& lkv, u32 n) {
         const u32 row = cfg.n_head_kv * hd;
         hip::launch(k.kv_store, D(n), D(256), 0, stream, kv_k, kv_v, kva, pos_buf, I(row));
     }
+    if (attn_kv_only) {  // v0252-qwen4-mtppf: the MTP KV-only pass needs the stored K / V only (forward/hc.cpp mtpBodyHc)
+        xq_src = 0;
+        x16_src = 0;
+        return;
+    }
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     const ops::AttnCore core = ops::chooseAttnCore(n, small_max, hd, nf().naive_attn);
     if (core == ops::AttnCore::decode) {

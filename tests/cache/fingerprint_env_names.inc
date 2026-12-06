@@ -137,6 +137,8 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_Q3K_U16",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_Q4_RELAXED",  // src/common/numerics.cpp
     "WHIRL_Q4PROF",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-prof: the unfused qwen4exp combine / norm path, other bits in balance / fast)
+    "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
+    "WHIRL_Q4VPOOL",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: where a verify's QSA indexer rows are pooled, same cache bits; hashed to be safe)
     "WHIRL_Q8DEC",  // src/common/numerics.cpp
     "WHIRL_RELAX",  // src/common/numerics.cpp
     "WHIRL_RELAX_ALPHA",  // src/common/numerics.cpp

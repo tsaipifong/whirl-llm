@@ -626,6 +626,7 @@ Context::Cycle Context::readCycle(std::span<u32> out, std::span<u32> drafts) {
     } else {
         hip::download(buf, out_tok, sizeof buf);
     }
+    qsaRowsPool();  // v0252-qwen4-mtppf: a qwen4exp verify's pending indexer rows (forward/hc.cpp runHc); nothing pending otherwise
     for (std::size_t r = 0; r < out.size(); ++r) out[r] = static_cast<u32>(buf[ctl_rows + r]);
     for (std::size_t r = 0; r < drafts.size(); ++r) drafts[r] = static_cast<u32>(buf[ctl_drafts + r]);
     Cycle c;

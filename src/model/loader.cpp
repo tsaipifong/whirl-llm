@@ -357,8 +357,8 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     // v0252-qwen4-mtp (PLAN V1-163): qwen4exp loads its MTP block too (WeightLoader::mtpBlock, the hyper-connection form)
     if (!m.mtp_skipped && cfg.n_nextn > 0 && f.tensor(WeightLoader::bn(cfg.n_layer, "nextn.eh_proj.weight")) != nullptr)
         m.mtp = ld.mtpBlock();
-    if (q4) q4_note += m.mtp ? "note: qwen4exp: MTP drafting on (the file's nextn block), DFlash2 drafting off\n"
-                             : "note: qwen4exp: no MTP block in this file (plain decoding), DFlash2 drafting off\n";
+    // v0252-qwen4-mtppf: the note names WHIRL_MTP=0 (the CLI's and the server's switch, config/run_settings.h settings::mtp)
+    if (q4) q4_note += q4load::mtpNote(m.mtp.has_value());
     const auto t1 = std::chrono::steady_clock::now();
     stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
