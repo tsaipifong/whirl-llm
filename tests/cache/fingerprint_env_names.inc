@@ -139,6 +139,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_Q4PROF",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-prof: the unfused qwen4exp combine / norm path, other bits in balance / fast)
     "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
     "WHIRL_Q4VPOOL",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: where a verify's QSA indexer rows are pooled, same cache bits; hashed to be safe)
+    "WHIRL_PLE_DEV",  // src/model/qwen35/forward/ple.cpp (v0252-qwen4-pledev: the prefill PLE injection on the device; same bits as the host path, hashed to be safe)
     "WHIRL_QSA_SPARSE",  // src/config/env_snapshot.cpp (v0252-qwen4-sparse: qwen4exp block-sparse QSA past 2051 tokens, other attention and indexer-cache contents)
     "WHIRL_QSA_WMMA",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsagpu: the WMMA sparse prefill attention, other bits in balance / fast)
     "WHIRL_Q8DEC",  // src/common/numerics.cpp

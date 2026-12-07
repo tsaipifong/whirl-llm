@@ -936,6 +936,9 @@ struct MiscKernels {
     // selection bit rows and attn_sx<NP> masked by them (index 0 / 1 / 2 = NP 2 / 4 / 8)
     F qsa_vis{};
     F qsa_sxm[3]{};
+    // optional (v0252-qwen4-pledev, both sets, kernels/shared/ple_rows_kernels.h): the qwen4exp PLE injection of a prefill on the
+    // device (Context::pleBlock, default on, WHIRL_PLE_DEV=0 = host; forward/ple.cpp; null: the host path)
+    F ple_gate_x{}, ple_conv_inject{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

@@ -72,7 +72,9 @@
     "kernels/gfx1151/prefill_fused_sig.hip",
     "kernels/gfx1151/hc_rows.hip",
     "kernels/prefill_fused_sig.hip",
-    "kernels/hc_rows.hip"
+    "kernels/hc_rows.hip",
+    "kernels/ple_rows.hip",
+    "kernels/gfx1151/ple_rows.hip"
    ],
    "deps": [
     "kernels.common"

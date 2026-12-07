@@ -16,12 +16,22 @@
 // v0252-qwen4-dgraph: a one-row block (decode; in the decode graph it is the host step between graph a and the rest) moves
 // its rows through pinned memory with async copies (two stream syncs instead of seven synchronous copies), and first pools
 // the previous decode-graph token's QSA indexer rows (qsaDeferred). Same data and host arithmetic, same bits.
+// v0252-qwen4-pledev (V1-175): by default (WHIRL_PLE_DEV=0: the host path) a prefill block (more than max_small_batch rows of one sequence at
+// consecutive positions, no batch plan) runs the gate / grouped norms / conv / injection on the device (ple_gate_x,
+// ple_conv_inject: kernels/shared/ple_rows_kernels.h) in the host reference's arithmetic order with the UCRT-matching exp, so
+// the residual gets the host path's bits in every mode: no key / value / residual read-back, no residual upload. The conv
+// input rows of the hist positions before the block go up from the History (xh); the block's last hist() + kRollbackRows conv
+// input rows come back asynchronously (pinned) and enter the History at the start of the next block (which syncs anyway), in
+// position order - the same History the host path leaves. Decode and verify blocks stay on the host.
 
 #include "../forward_internal.h"
 
 #include "whirl/ple.h"
 
-#include "q4prof.h"  // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
+#include <algorithm>
+#include <cmath>
+
+#include "q4prof.h"  // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off); also platform::env (WHIRL_PLE_DEV)
 
 namespace whirl::qwen35 {
 
@@ -37,6 +47,13 @@ struct Context::PleState {
     // v0252-qwen4-dgraph: pinned staging of a one-row block; v0252-qwen4-mtp: of a block of up to max_small_batch rows (a
     // verify): [ids][pos] (max_small_batch i32 each), then [rows][E] emb, [rows][W] key, [rows][E] val, [rows][W] res f32
     std::shared_ptr<void> pin;
+    // v0252-qwen4-pledev: the device path (dev_env: WHIRL_PLE_DEV, -1 = not read yet); gate [max_batch][hc], xh [hist][W]
+    int dev_env = -1;
+    DevPtr gate = 0, xh = 0;
+    std::vector<float> h_xh;
+    std::shared_ptr<void> xpin;  // [hist + kRollbackRows][W] f32: the last conv input rows of a device block
+    u32 pend_rows = 0, pend_seq = 0;
+    std::int64_t pend_pos0 = 0;  // position of xpin row 0
 };
 
 namespace {
@@ -121,6 +138,13 @@ void Context::pleBlock(u32 n) {
         S.meta[r].pos = S.h_pos[r];
         S.meta[r].tok = S.h_ids[r];
     }
+    // v0252-qwen4-pledev: the conv input rows a device block left (its download finished: the ids read-back above synced)
+    if (S.pend_rows != 0) {
+        whirl::ple::History& ph = S.hist[S.pend_seq];
+        const float* xr = static_cast<const float*>(S.xpin.get());
+        for (u32 r = 0; r < S.pend_rows; ++r) ph.putRow(S.pend_pos0 + r, xr + static_cast<std::size_t>(r) * W);
+        S.pend_rows = 0;
+    }
     // image positions hash as the image token (vision rows injected after the embedding lookup)
     for (u32 k = 0; k < n_inj; ++k)
         for (u32 r = inj[k].row; r < inj[k].row + inj[k].n && r < n; ++r) S.meta[r].tok = -2;  // ngram::kImageToken
@@ -152,6 +176,11 @@ void Context::pleBlock(u32 n) {
     matmul(ple_w.key, S.emb, S.key, n, false);
     matmul(ple_w.value, S.emb, S.val, n, false);
     q4prof::lap(stream, q4prof::ple_gemv);
+    if (pleDevBlock(n)) {
+        mark(OpClass::misc);
+        q4prof::lap(stream, q4prof::ple_host);
+        return;
+    }
     const whirl::ple::LayerW lw{S.nk.data(), S.nq.data(), S.nc.data(), S.cw.data()};
     if (one) {
         const auto t = q4prof::on() ? q4prof::Clock::now() : q4prof::Clock::time_point{};
@@ -173,6 +202,62 @@ void Context::pleBlock(u32 n) {
     }
     mark(OpClass::misc);
     q4prof::lap(stream, q4prof::ple_host);
+}
+
+// v0252-qwen4-pledev: the injection of a prefill block on the device (after the key / value GEMVs); false = not this block
+// (switch off, kernels missing, a small block, a batch plan, several sequences or non-consecutive positions): the host path.
+bool Context::pleDevBlock(u32 n) {
+    PleState& S = *ple_st;
+    if (S.dev_env < 0) {
+        // default on since 2026-12-07 (main session KEEP; paired AB/BA screen scratch/qwen4_ple/gpu_summary2.txt, prefill on vs
+        // off, 95 % interval): R9700 2k precise +32.55 % +-4.23, balance +36.91 % +-9.98, fast +35.97 % +-0.93; 8k +14.39 % +-0.82,
+        // +15.17 % +-6.10, +14.42 % +-1.76 (all GAIN); 8060S 2k balance +7.73 % +-4.49, fast +6.70 % +-4.20 (GAIN), precise
+        // +6.34 % +-15.15 and 8k OPEN; decode unchanged, no LOSS; precise logits bit-identical on both cards (DONE_bitcmp2).
+        // WHIRL_PLE_DEV=0: the host path.
+        const auto v = platform::env::get("WHIRL_PLE_DEV");
+        S.dev_env = (v && *v == "0") ? 0 : 1;
+    }
+    const whirl::ple::Dims& d = S.d;
+    const u32 hist = d.hist();
+    if (S.dev_env != 1 || k.ple_gate_x == nullptr || k.ple_conv_inject == nullptr || n <= max_small_batch || bplan != nullptr ||
+        hcg.capturing || hist > 32 || d.kernel == 0 || d.kernel > hist + 1)
+        return false;
+    for (u32 r = 1; r < n; ++r)
+        if (S.h_pos[r] != S.h_pos[0] + static_cast<std::int64_t>(r)) return false;
+    const u32 E = d.E, HC = d.hc, W = d.W(), K = d.kernel;
+    const u32 keep = std::min(n, hist + whirl::ple::kRollbackRows);
+    if (S.gate == 0) {
+        S.gate = alloc(static_cast<u64>(max_batch) * HC * 4);
+        S.xh = alloc(static_cast<u64>(std::max(hist, 1u)) * W * 4);
+    }
+    if (!S.xpin)
+        S.xpin = std::shared_ptr<void>(hip::hostMalloc(static_cast<std::size_t>(hist + whirl::ple::kRollbackRows) * W * 4), hip::hostFree);
+    // the conv input rows of the hist positions before the block (the History after this block's clear, as applyRows reads them)
+    const std::int64_t p0 = S.h_pos[0];
+    const whirl::ple::History& h = S.hist[cur_seq];
+    std::uint32_t hmask = 0;
+    S.h_xh.assign(static_cast<std::size_t>(hist) * W, 0.0f);
+    for (u32 j = 0; j < hist; ++j) {
+        const float* row = h.row(p0 - static_cast<std::int64_t>(hist) + j);
+        if (row == nullptr) continue;
+        std::copy(row, row + W, S.h_xh.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(j) * W));
+        hmask |= 1u << j;
+    }
+    if (hmask != 0) hcToDev(S.xh, S.h_xh, static_cast<u64>(hist) * W);
+    const float inv = 1.0f / std::sqrt(static_cast<float>(E));  // as whirl::ple::gate
+    hip::launch(k.ple_gate_x, D((static_cast<u64>(n) * HC + 63) / 64), D(64), 0, stream, S.key, S.val, hcb.res, ple_w.norm_key,
+                ple_w.norm_query, ple_w.norm_conv, S.gate, I(n), I(E), I(HC), d.eps, inv);
+    hip::launch(k.ple_conv_inject, D((W + 255) / 256, n), D(256), 0, stream, hcb.res, S.key, S.xh, S.val, S.gate, ple_w.conv, I(E),
+                I(HC), I(K), I(d.dil), I(hist), hmask);
+    // the block's last conv input rows (S.key now holds x) for the History; applied at the next block's start
+    hip::downloadAsync(S.xpin.get(), S.key + static_cast<u64>(n - keep) * W * 4, static_cast<std::size_t>(keep) * W * 4, stream);
+    S.pend_rows = keep;
+    S.pend_seq = cur_seq;
+    S.pend_pos0 = p0 + static_cast<std::int64_t>(n - keep);
+    // hcb.res and S.key were rewritten on the device: the conversion caches keyed by pointer are stale
+    xq_src = 0;
+    x16_src = 0;
+    return true;
 }
 
 }  // namespace whirl::qwen35

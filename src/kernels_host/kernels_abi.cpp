@@ -689,6 +689,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::qsa_kpool, "qsa_kpool"},
         {&KernelTable::qsa_score, "qsa_score"},
         {&KernelTable::qsa_topk, "qsa_topk"},
+        {&KernelTable::ple_gate_x, "ple_gate_x"},  // v0252-qwen4-pledev (both sets): qwen4exp PLE injection of a prefill
+        {&KernelTable::ple_conv_inject, "ple_conv_inject"},
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

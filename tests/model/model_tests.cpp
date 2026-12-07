@@ -5269,6 +5269,7 @@ int main(int argc, char** argv) {
     testQwen4Hc();  // v0252-qwen4-hc
     testQwen4HcKernels();  // v0252-qwen4-hcgpu: the HC GPU kernels' host twins vs the CPU reference
     testQwen4Ple();  // v0252-qwen4-ple
+    testQwen4PleKernels();  // v0252-qwen4-pledev: the prefill PLE kernels' host twins vs applyRows, bit for bit
     testQwen4Qsa();  // v0252-qwen4-qsa
     testQwen4QsaSparse();  // v0252-qwen4-sparse: the QSA kernels past 2051 tokens through their host twins
     testQwen4Load();  // v0252-qwen4-load
