@@ -944,6 +944,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-prefill, gfx1151 object only): hc_comb_norm + the f16 copy of the norm (prefill; null: f32_to_f16)
     F hc_comb_norm_h{};
     F hc_up_gm_q8_0{};  // v0252-qwen4-prefill c4 (gfx1151 only): HC up GEMM (Q8_0) + gate-mean epilogue
+    // optional (v0252-qwen4-pledev, both sets, kernels/shared/ple_rows_kernels.h): the qwen4exp PLE injection of a prefill on the
+    // device (Context::pleBlock, default on, WHIRL_PLE_DEV=0 = host; forward/ple.cpp; null: the host path)
+    F ple_gate_x{}, ple_conv_inject{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

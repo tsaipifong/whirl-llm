@@ -54,3 +54,4 @@
 #include "hc_rows.hip"               // v0252-qwen4-hcgpu: hyper-connection kernels hc_comb_norm / hc_lo / hc_gate_mean for qwen4exp (LAST: no existing kernel moves)
 #include "gemm_hcup.hip"             // v0252-qwen4-prefill c4: HC up GEMM + gate-mean epilogue hc_up_gm_q8_0 (gemm family; right after hc_rows.hip, where it was)
 #include "qsa.hip"                   // v0252-qwen4-sparse: QSA indexer pooling / scores / top-k / block-sparse attention for qwen4exp past 2051 tokens (LAST: no existing kernel moves)
+#include "ple_rows.hip"              // v0252-qwen4-pledev: PLE injection kernels ple_gate_x / ple_conv_inject for qwen4exp prefill (LAST: no existing kernel moves)

@@ -61,6 +61,7 @@
 #include "hc_rows.hip"              // v0252-qwen4-r97up: hyper-connection kernels hc_comb_norm / hc_lo / hc_gate_mean for qwen4exp (LAST)
 #include "qsa.hip"                  // v0252-qwen4-r97qsa: QSA indexer pooling / scores / top-k / sparse attention / vis bits for qwen4exp (LAST)
 #include "qsa_kgm.hip"              // v0252-qwen4-r97qsa: WMMA sparse prefill attention qsa_kgm2 / 4 (attn_kgv + vis mask; balance / fast; LAST)
+#include "ple_rows.hip"             // v0252-qwen4-pledev: PLE injection kernels ple_gate_x / ple_conv_inject for qwen4exp prefill (LAST)
 #endif
 
 #if defined(__gfx1151__)

@@ -503,3 +503,146 @@ static void testQwen4Ple() {
         }
     }
 }
+
+// v0252-qwen4-pledev (PLAN V1-175): the prefill PLE kernels ple_gate_x / ple_conv_inject (kernels/shared/ple_rows_kernels.h)
+// through host twins that run the kernels' own per-thread functions (kernels/shared/ple_rows.h pler_gate_x_one /
+// pler_conv_inject_one) the way Context::pleDevBlock launches them, pinned BIT FOR BIT against the CPU reference
+// whirl::ple::applyRows (the host path): the residual of every row, and the History the block leaves. Also pler_expf against
+// the C runtime's std::exp(float) (the UCRT fix table: every entry, its neighbours, a sweep) - a Windows update that changes
+// ucrtbase expf fails here. The device runs the same IEEE operations (no contraction: the kernel set's ISA with and without
+// -ffp-contract=off is identical, scratch/qwen4_ple/devchk); the GPU bit-compare is scratch/qwen4_ple/gpu_ple.sh.
+#include "../../kernels/shared/ple_rows.h"
+
+namespace ple_test {
+
+// the device block on the host: rows [t0, t1) of case c (positions t0 ..), History h of sequence 0 as pleDevBlock reads and
+// leaves it; res_out rows [t0, t1) get the injected residual
+void twinDevBlock(const Case& c, int t0, int t1, std::vector<P::History>& h, std::vector<float>& res_out) {
+    const P::Dims& d = c.d;
+    const int E = static_cast<int>(d.E), HC = static_cast<int>(d.hc), W = static_cast<int>(d.W()), K = static_cast<int>(d.kernel);
+    const int hist = static_cast<int>(d.hist()), n = t1 - t0;
+    std::copy(c.res.begin() + static_cast<std::ptrdiff_t>(t0) * W, c.res.begin() + static_cast<std::ptrdiff_t>(t1) * W,
+              res_out.begin() + static_cast<std::ptrdiff_t>(t0) * W);
+    if (t0 == 0) h[0].clear();
+    std::vector<float> xh(static_cast<std::size_t>(hist) * W, 0.0f);
+    unsigned int hmask = 0;
+    for (int j = 0; j < hist; ++j) {
+        const float* row = h[0].row(static_cast<std::int64_t>(t0) - hist + j);
+        if (row == nullptr) continue;
+        std::copy(row, row + W, xh.begin() + static_cast<std::ptrdiff_t>(j) * W);
+        hmask |= 1u << j;
+    }
+    std::vector<float> kx(c.key.begin() + static_cast<std::ptrdiff_t>(t0) * W, c.key.begin() + static_cast<std::ptrdiff_t>(t1) * W);
+    std::vector<float> gate(static_cast<std::size_t>(n) * HC);
+    const float* val = c.value.data() + static_cast<std::size_t>(t0) * E;
+    float* res = res_out.data() + static_cast<std::size_t>(t0) * W;
+    const float inv = 1.0f / std::sqrt(static_cast<float>(E));
+    for (int idx = 0; idx < n * HC; ++idx)
+        pler_gate_x_one(idx, kx.data(), val, res, c.nk.data(), c.nq.data(), c.nc.data(), gate.data(), E, HC, d.eps, inv);
+    for (int t = 0; t < n; ++t)
+        for (int i = 0; i < W; ++i)
+            pler_conv_inject_one(i, t, res, kx.data(), xh.data(), val, gate.data(), c.w.data(), E, HC, K, static_cast<int>(d.dil), hist,
+                                 hmask);
+    const int keep = std::min(n, hist + static_cast<int>(P::kRollbackRows));
+    for (int r = n - keep; r < n; ++r) h[0].putRow(t0 + r, kx.data() + static_cast<std::size_t>(r) * W);
+}
+
+Case makeCaseE(int T, std::uint64_t seed, std::uint32_t hc, std::uint32_t E) {
+    Case c;
+    c.d.hc = hc;
+    c.d.E = E;
+    c.d.kernel = 4;
+    c.d.dil = 3;
+    c.d.ngram = 3;
+    c.d.eps = 1e-6f;
+    c.T = T;
+    hc_test::Lcg g{seed};
+    const std::size_t W = c.d.W();
+    c.key = hc_test::fill(g, T * W, 3.0f);
+    c.value = hc_test::fill(g, static_cast<std::size_t>(T) * c.d.E, 2.0f);
+    c.res = hc_test::fill(g, T * W, 4.0f);
+    c.nk = hc_test::fill(g, W, 0.5f, 1.0f);
+    c.nq = hc_test::fill(g, W, 0.5f, 1.0f);
+    c.nc = hc_test::fill(g, W, 2.0f, 1.0f);
+    c.w = hc_test::fill(g, W * c.d.kernel, 3.0f);
+    return c;
+}
+
+bool sameBits(const float* a, const float* b, std::size_t n, std::size_t* first = nullptr) {
+    for (std::size_t i = 0; i < n; ++i)
+        if (std::memcmp(a + i, b + i, 4) != 0) {
+            if (first != nullptr) *first = i;
+            return false;
+        }
+    return true;
+}
+
+}  // namespace ple_test
+
+static void testQwen4PleKernels() {
+    using namespace ple_test;
+    // 0. the device side of the shared math uses no approximate intrinsic (12-07 GPU bit-compare: __fsqrt_rn is
+    // __ocml_native_sqrt_f32 - v_sqrt_f32 without the correction steps - unless OCML_BASIC_ROUNDED_OPERATIONS is defined, so
+    // the norms were up to an ulp off on both cards and the outputs drifted; the host twins cannot see it). sqrtf and '/' are
+    // correctly rounded in HIP device code by default (-fhip-fp32-correctly-rounded-divide-sqrt).
+#ifdef WHIRL_SOURCE_DIR
+    {
+        std::ifstream f(std::filesystem::path(WHIRL_SOURCE_DIR) / "kernels" / "shared" / "ple_rows.h", std::ios::binary);
+        const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::string hit;
+        for (const char* bad : {"__fsqrt_rn", "__frsqrt_rn", "__fdividef", "__expf", "__frcp_rn", "native_", "rsqrtf", "__builtin_amdgcn"})
+            if (src.find(bad) != std::string::npos) hit += std::string(hit.empty() ? "" : ", ") + bad;
+        check(!src.empty() && hit.empty(), "pledev: kernels/shared/ple_rows.h uses no approximate device intrinsic" +
+                                               (hit.empty() ? std::string() : " (found: " + hit + ")"));
+    }
+#endif
+    // 1. exp / sigmoid / silu: the table entries, their float neighbours, a sweep of the bit patterns with |x| <= 256, specials
+    {
+        std::size_t n = 0, bad = 0, bad_sig = 0;
+        auto one = [&](float x) {
+            volatile float xv = x;
+            const float r = std::exp(static_cast<float>(xv)), p = pler_expf(xv);
+            ++n;
+            if (std::memcmp(&r, &p, 4) != 0) ++bad;
+            const float s0 = whirl::hc::sigmoid(xv), s1 = pler_sigmoid(xv), u0 = whirl::hc::silu(xv), u1 = pler_silu(xv);
+            if (std::memcmp(&s0, &s1, 4) != 0 || std::memcmp(&u0, &u1, 4) != 0) ++bad_sig;
+        };
+        for (int i = 0; i < PLER_EXP_FIX_N; ++i)
+            for (int dlt = -1; dlt <= 1; ++dlt) one(pler_float(pler_exp_fix[i] + static_cast<unsigned int>(dlt)));
+        const unsigned int top = pler_bits(256.0f);
+        for (unsigned int u = 0; u <= top; u += 997u) {
+            one(pler_float(u));
+            one(pler_float(u | 0x80000000u));
+        }
+        for (const float x : {0.0f, -0.0f, 1e-30f, -1e-30f, 88.7f, 88.73f, 89.0f, -87.0f, -103.0f, -104.0f, -150.0f, 300.0f, -300.0f})
+            one(x);
+        check(bad == 0, "pledev: pler_expf == std::exp(float) bit for bit (" + std::to_string(n) + " inputs, " + std::to_string(bad) + " differ)");
+        check(bad_sig == 0, "pledev: pler_sigmoid / pler_silu == hc::sigmoid / hc::silu bit for bit (" + std::to_string(bad_sig) + " differ)");
+    }
+    // 2. the kernels' twins against applyRows: Qwen4-35B-A3B's shape (hc 4, E 2048) and a small one; a block from position 0,
+    // then a block that reads the first's History (hist rows), then a third; residual and History bit for bit
+    for (const std::uint32_t E : {8u, 2048u}) {
+        const int T = E == 8 ? 120 : 60;
+        const Case c = makeCaseE(T, 777 + E, 4, E);
+        const std::size_t W = c.d.W();
+        std::vector<P::History> hh = hist1(c.d), hd = hist1(c.d);
+        std::vector<float> rh(c.res.size()), rd(c.res.size());
+        const int cut[4] = {0, 23, T - 13, T};  // block 2 starts within hist + kRollbackRows of block 1's end only for E 8
+        for (int b = 0; b < 3; ++b) {
+            if (cut[b] == 0) hh[0].clear();
+            runSpan(c, cut[b], cut[b + 1], hh, rh);
+            twinDevBlock(c, cut[b], cut[b + 1], hd, rd);
+        }
+        std::size_t first = 0;
+        const bool same = sameBits(rh.data(), rd.data(), rh.size(), &first);
+        check(same, "pledev: E " + std::to_string(E) + " device-twin residual == applyRows bit for bit" +
+                        (same ? std::string() : " (first diff at " + std::to_string(first) + ")"));
+        bool hsame = true;
+        for (std::int64_t p = 0; p < T; ++p) {
+            const float* a = hh[0].row(p);
+            const float* b = hd[0].row(p);
+            if ((a == nullptr) != (b == nullptr) || (a != nullptr && !sameBits(a, b, W))) hsame = false;
+        }
+        check(hsame, "pledev: E " + std::to_string(E) + " History after the device-twin blocks == after applyRows");
+    }
+}

@@ -713,6 +713,7 @@ protected:
     struct PleState;
     std::shared_ptr<PleState> ple_st;
     void pleBlock(std::uint32_t n);
+    bool pleDevBlock(std::uint32_t n);  // v0252-qwen4-pledev: the prefill injection on the device (default; WHIRL_PLE_DEV=0 = host)
     // ---- v0252-qwen4-qsa (forward/qsa.cpp): Qwen Sparse Attention of a qwen4exp model, first version (whirl/qsa.h): kraw
     // [max_batch][D] f32 (the forward's raw indexer keys); per sequence slot the indexer cache [qsa layer][denseLimit][2 D]
     // f32 on the device + its host mirror; slot[i] = the qsa layer index of trunk layer i (-1: DeltaNet); h_pos / h_seq the
