@@ -550,6 +550,12 @@ void loadMoe(MoeKernels& k, const Loader& L) {
         k.moep_fq_di[v] = L.opt(std::string("gemm_moepfqdi_") + kMoepDn[v].name + "_mxfp4");  // v0252-8sdet round 3 (COMB 6, fq twin)
     }
     k.moe_fix_zero = L.opt("moe_fix_zero");  // v0252-8sdet (COMB 6)
+    // v0252-qwen4-prefill c5 (gfx1151, optional): the Q8_0 expert twins of the moep GEMMs
+    for (int v = 0; v < kMoepGuN; ++v) k.moep_gu_q8[v] = L.opt(std::string("gemm_moepgu_") + kMoepGu[v].name + "_q8_0");
+    for (int v = 0; v < kMoepDnN; ++v) {
+        k.moep_dn_q8[v] = L.opt(std::string("gemm_moepdn_") + kMoepDn[v].name + "_q8_0");
+        k.moep_dh_q8[v] = L.opt(std::string("gemm_moepdh_") + kMoepDn[v].name + "_q8_0");
+    }
     for (int v = 0; v < kMoepGuN; ++v) k.moep_fq_gu[v] = L.opt(std::string("gemm_moepfqgu_") + kMoepGu[v].name + "_mxfp4");  // v0252-8smoe2 (E)
     k.moe_combine4 = L.opt("moe_combine4");
     k.moe_combine4h = L.opt("moe_combine4h");
@@ -689,6 +695,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::qsa_kpool, "qsa_kpool"},
         {&KernelTable::qsa_score, "qsa_score"},
         {&KernelTable::qsa_topk, "qsa_topk"},
+        {&KernelTable::hc_comb_norm_h, "hc_comb_norm_h"},  // v0252-qwen4-prefill (gfx1151 only): + the f16 norm for the down GEMM
+        {&KernelTable::hc_up_gm_q8_0, "hc_up_gm_q8_0"},  // v0252-qwen4-prefill c4 (gfx1151 only): up GEMM + gate-mean epilogue
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

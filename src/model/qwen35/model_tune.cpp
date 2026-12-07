@@ -19,6 +19,7 @@ std::string Model::writeTune() const {
         Layer& LL = const_cast<Layer&>(L);
         for (Mat* m : const_cast<Model*>(this)->tuneMats(LL)) mats.push_back(m);
     }
+    for (Mat* m : const_cast<Model*>(this)->hcTuneMats()) mats.push_back(m);  // v0252-qwen4-prefill (none without HC)
     return tuneText(mats);
 }
 
@@ -26,6 +27,7 @@ bool Model::readTune(std::string_view text, std::size_t n_buckets) {
     std::vector<Mat*> mats;
     for (Layer& L : layers)
         for (Mat* m : tuneMats(L)) mats.push_back(m);
+    for (Mat* m : hcTuneMats()) mats.push_back(m);  // v0252-qwen4-prefill: a cache without the HC shapes is stale -> re-tune
     return applyTuneText(text, n_buckets, mats);
 }
 

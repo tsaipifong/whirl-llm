@@ -29,7 +29,8 @@ enum Stage : int {
     gdn,          // gdnLayer (DeltaNet layers), incl. plainInput / zeroing of x
     comb_attn,    // hcCombine after the token mixer
     mix_ffn,      // hcMixRows before the FFN
-    moe,          // moeBlock / ffnBlock, incl. zeroing of x
+    moe,          // moeBlock / ffnBlock, incl. zeroing of x (layers whose routed experts are all MXFP4, or a dense FFN)
+    moe_q8,       // v0252-qwen4-prefill: moeBlock of a layer with a non-MXFP4 routed expert tensor (Q8_0 in the C5 file)
     comb_ffn,     // hcCombine after the FFN
     head,         // head mixer + output GEMV (logits)
     n_stage
@@ -38,7 +39,7 @@ enum Stage : int {
 inline const char* stageName(int s) {
     static constexpr const char* k[n_stage] = {"embed+hc_init", "ple.rows(hash)", "ple.fetch(file)", "ple.gemv",     "ple.host",
                                                "hc.mix_attn",   "qsa.indexer",    "attn(full)",      "gdn(deltanet)", "hc.comb_attn",
-                                               "hc.mix_ffn",    "moe/ffn",        "hc.comb_ffn",     "head+logits"};
+                                               "hc.mix_ffn",    "moe/ffn",        "moe(q8 exps)",    "hc.comb_ffn",     "head+logits"};
     return k[s];
 }
 
@@ -53,12 +54,19 @@ enum Sub : int {
     comb_readback,  // (v0252-qwen4-hcgpu: gone, stays 0) block output + residual read back
     comb_gpu,       // hc_comb_norm: res += out * 2 sigmoid(inject) (v0252-qwen4-hcgpu; was on the host)
     comb_upload,    // (v0252-qwen4-hcgpu: gone, stays 0) residual upload
+    mix_gpu_norm,   // v0252-qwen4-prefill: the grouped RMSNorm alone (taken out of mix_gpu_down when the mixer runs it)
+    moe_route,      // v0252-qwen4-prefill (moeBlock prefill path): router logits + top-k + grouping + tile lists + gather
+    moe_gu,         // routed gate + up (+ SwiGLU) grouped GEMM(s)
+    moe_down,       // routed down GEMM (when not fused with the combine)
+    moe_shared,     // shared expert (gate, up, SwiGLU, down)
+    moe_comb,       // combine into x (or down + combine fused)
     n_sub
 };
 
 inline const char* subName(int s) {
     static constexpr const char* k[n_sub] = {"mix.gpu_norm_down", "mix.gpu_lo",    "mix.gpu_up", "mix.readback", "mix.gpu_gatemean",
-                                             "mix.upload",        "comb.readback", "comb.gpu",   "comb.upload"};
+                                             "mix.upload",        "comb.readback", "comb.gpu",   "comb.upload",  "mix.gpu_norm",
+                                             "moe.route_gather",  "moe.gate_up",   "moe.down",   "moe.shared",   "moe.combine"};
     return k[s];
 }
 

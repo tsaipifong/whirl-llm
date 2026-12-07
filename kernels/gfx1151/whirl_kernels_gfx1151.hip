@@ -52,4 +52,5 @@
 #include "gdn_sig.hip"               // v0252-qwen4-gdn: sigmoid-output-gate twins *_sg of the DeltaNet gated norm / step entries for qwen4exp (LAST: no existing kernel moves)
 #include "prefill_fused_sig.hip"       // v0252-qwen4-gdn: sigmoid-output-gate twins gated_norm_x16_sg / _x16h_sg of the fused DeltaNet gated norms for qwen4exp (LAST: no existing kernel moves)
 #include "hc_rows.hip"               // v0252-qwen4-hcgpu: hyper-connection kernels hc_comb_norm / hc_lo / hc_gate_mean for qwen4exp (LAST: no existing kernel moves)
+#include "gemm_hcup.hip"             // v0252-qwen4-prefill c4: HC up GEMM + gate-mean epilogue hc_up_gm_q8_0 (gemm family; right after hc_rows.hip, where it was)
 #include "qsa.hip"                   // v0252-qwen4-sparse: QSA indexer pooling / scores / top-k / block-sparse attention for qwen4exp past 2051 tokens (LAST: no existing kernel moves)

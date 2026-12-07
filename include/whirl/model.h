@@ -267,6 +267,10 @@ private:
     void allocScratch(std::uint32_t fd_splits_, std::uint32_t dq_ctx = 0);
     Mat requantQ4k(const Mat& w);
     std::vector<Mat*> tuneMats(Layer& L);
+    // v0252-qwen4-prefill (PLAN V1-175): the hyper-connection mixers' GEMM matrices (qwen4exp trunk layers + the MTP block;
+    // down / down_inject / inject / up, the bound ones), tuned with the layers' (autotuneGemm, writeTune / readTune) unless
+    // WHIRL_HC_TUNE=0; empty for a model without hyper-connections (qwen35 / qwen35moe: no change). src/model/loader.cpp
+    std::vector<Mat*> hcTuneMats();
 };
 
 // ---------------------------------------------------------------------------

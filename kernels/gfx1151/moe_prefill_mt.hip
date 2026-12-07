@@ -470,6 +470,12 @@ extern "C" __global__ void __launch_bounds__(256)
         gemm_moepgu_##NAME##_mxfp4(const uint8_t *W1, const uint8_t *W2, uint64_t row_bytes, int ff, const _Float16 *X, \
                                    _Float16 *A, int ncols, const int4 *tiles, const int *n_tiles) {                \
         moepgu_impl<QT_MXFP4, BK, GR, BN>(W1, W2, row_bytes, ff, X, A, ncols, tiles, n_tiles);                     \
+    }                                                                                                              \
+    /* v0252-qwen4-prefill c5: the Q8_0 expert twin (dec_group_h<QT_Q8_0>: same f16 weights as gemm_moegu_q8_0) */ \
+    extern "C" __global__ void __launch_bounds__(256)                                                              \
+        gemm_moepgu_##NAME##_q8_0(const uint8_t *W1, const uint8_t *W2, uint64_t row_bytes, int ff, const _Float16 *X, \
+                                  _Float16 *A, int ncols, const int4 *tiles, const int *n_tiles) {                 \
+        moepgu_impl<QT_Q8_0, BK, GR, BN>(W1, W2, row_bytes, ff, X, A, ncols, tiles, n_tiles);                      \
     }
 #define MOEPDN_ENTRY(NAME, BM, WM, BN, BK)                                                                         \
     extern "C" __global__ void __launch_bounds__(256)                                                              \
@@ -477,6 +483,19 @@ extern "C" __global__ void __launch_bounds__(256)
                                    int ncols, const int4 *tiles, const int *n_tiles) {                             \
         moepdn_impl<QT_MXFP4, BK, BM, WM, BN, 0>(W, row_bytes, rows_e, X, Y, ncols, tiles, n_tiles, nullptr,       \
                                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);        \
+    }                                                                                                              \
+    /* v0252-qwen4-prefill c5: the Q8_0 expert twins of gemm_moepdn / gemm_moepdh */                                \
+    extern "C" __global__ void __launch_bounds__(256)                                                              \
+        gemm_moepdn_##NAME##_q8_0(const uint8_t *W, uint64_t row_bytes, int rows_e, const _Float16 *X, float *Y,   \
+                                  int ncols, const int4 *tiles, const int *n_tiles) {                              \
+        moepdn_impl<QT_Q8_0, BK, BM, WM, BN, 0>(W, row_bytes, rows_e, X, Y, ncols, tiles, n_tiles, nullptr,        \
+                                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);         \
+    }                                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256)                                                              \
+        gemm_moepdh_##NAME##_q8_0(const uint8_t *W, uint64_t row_bytes, int rows_e, const _Float16 *X,             \
+                                  _Float16 *Y, int ncols, const int4 *tiles, const int *n_tiles) {                 \
+        moepdn_impl<QT_Q8_0, BK, BM, WM, BN, 2>(W, row_bytes, rows_e, X, Y, ncols, tiles, n_tiles, nullptr,        \
+                                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);         \
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(256)                                                              \
         gemm_moepdh_##NAME##_mxfp4(const uint8_t *W, uint64_t row_bytes, int rows_e, const _Float16 *X,            \

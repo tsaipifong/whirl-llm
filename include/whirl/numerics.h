@@ -264,6 +264,11 @@ struct Target {
     bool has_mxfp4 = false;          // any MXFP4 tensor
     bool moe = false;
     bool moe_mxfp4 = false;          // routed experts are MXFP4
+    // v0252-qwen4-prefill (PLAN V1-175): some MoE layer's three routed expert tensors are MXFP4 while the first MoE layer's are
+    // not (a mixed file: the Qwen4 C5 file keeps Q8_0 experts in its edge layers); the 8060S moep prefill defaults then apply
+    // as for an all-MXFP4 file (ops::chooseMoe takes the moep GEMMs per layer only where all three are MXFP4). moeskip / moefp8
+    // still follow moe_mxfp4. tune.cpp numericsTarget; WHIRL_MOEP_MIXED=0 leaves it false (the previous plan; any other value or unset = on).
+    bool moe_mxfp4_some = false;
     bool k_gemm8 = false;            // fp8 WMMA GEMMs present
     bool k_gemm8_moe = false;        // MXFP4 x fp8 grouped expert GEMMs present
     bool k_gdn_wmma = false;         // f16-WMMA DeltaNet kernels present

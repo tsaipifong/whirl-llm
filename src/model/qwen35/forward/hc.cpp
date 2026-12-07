@@ -49,6 +49,31 @@ void Context::hcEnsure() {
     hcb.zero = allocZero(B * cfg.n_embd * 4);
 }
 
+// v0252-qwen4-prefill (PLAN V1-175): hc_comb_norm grid (n, hc); with a norm (gamma) on a prefill forward (n > small_max: never a
+// decode / verify step, so the decode graphs are unchanged) and hc_comb_norm_h in the code object, the same launch also stores
+// (_Float16) of every norm value into x16 - exactly f32_to_f16's rounding - and registers x16 as hcb.xn's conversion, so the
+// down / inject GEMM's f32_to_f16 pass over [n][hc E] goes away; res / xn bits as hc_comb_norm (same arithmetic). Opt-in:
+// WHIRL_HC_XH=1 (any other value or unset: the previous launches), because the paired screen (2026-12-07, 3 rounds) was open:
+// precise pp +0.57 % +- 0.72, balance +0.47 % +- 1.66 (progress/v0252-qwen4-prefill.HANDOFF.md).
+void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32 n, int op) {
+    const u32 E = cfg.n_embd;
+    const u32 HC = cfg.q4.hc_count;
+    if (hcb.xh_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_XH");
+        hcb.xh_mode = (v && *v == "1") ? 1 : 0;
+    }
+    const u64 count = static_cast<u64>(n) * cfg.q4.hcWidth(E);
+    if (gamma != 0 && hcb.xh_mode > 0 && k.hc_comb_norm_h != nullptr && n > small_max && count * 2 <= x16_bytes) {
+        hip::launch(k.hc_comb_norm_h, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, hcb.xn, x16, I(E), I(HC), I(op), cfg.eps);
+        x16_src = hcb.xn;
+        x16_count = static_cast<u32>(count);
+        x16_fp8 = false;
+        return;
+    }
+    hip::launch(k.hc_comb_norm, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, hcb.xn, I(E), I(HC), I(op), cfg.eps);
+    if (gamma != 0 && x16_src == hcb.xn) x16_src = 0;  // xn rewritten behind the conversion cache
+}
+
 // The mixer over rows [0, n) of res ([n][hc E] f32 on the device) into out ([n][E] f32 on the device); keep_inject: the
 // [n][hc] scatter weights (already * 1/hc) into hcb.inj (the layer mixers; the head mixers have none). normed: hcb.xn
 // already holds w's grouped norm of these rows (written by the hcCombine before it). Device only: no copy, no sync.
@@ -59,10 +84,13 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     if (w.norm == 0 || w.up.ptr == 0 || (w.down.ptr == 0 && w.down_inject.ptr == 0)) throw ModelError("HcUnsupported", "hyper-connection mixer not bound");
     q4prof::subBegin(stream);
     // hcb.xn / hcb.loa are rewritten by kernels below (or by the combine before): the conversion caches keyed by pointer are stale
+    // - except x16 registered for hcb.xn by the combine's hc_comb_norm_h (hcNormLaunch: these rows' f16 norm, just written)
     xq_src = 0;
-    x16_src = 0;
-    if (!normed)
-        hip::launch(k.hc_comb_norm, D(n, HC), D(256), 0, stream, res, DevPtr{0}, DevPtr{0}, w.norm, hcb.xn, I(E), I(HC), I(0), cfg.eps);
+    if (!(normed && x16_src == hcb.xn && x16_count == static_cast<u64>(n) * cfg.q4.hcWidth(E) && !x16_fp8)) x16_src = 0;
+    if (!normed) {
+        hcNormLaunch(res, DevPtr{0}, DevPtr{0}, w.norm, n, 0);
+        q4prof::sub(stream, q4prof::mix_gpu_norm);  // v0252-qwen4-prefill: the norm apart from the down GEMM (timer only)
+    }
     const bool merged = w.down_inject.ptr != 0;
     const u32 nlo = merged ? R + HC : R;
     matmul(merged ? w.down_inject : w.down, hcb.xn, hcb.lo, n, false);
@@ -77,9 +105,30 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     xq_src = 0;
     x16_src = 0;
     q4prof::sub(stream, q4prof::mix_gpu_lo);
-    matmul(w.up, hcb.loa, hcb.gate, n, false);
-    q4prof::sub(stream, q4prof::mix_gpu_up);
-    hip::launch(k.hc_gate_mean, D((E + 255) / 256, n), D(256), 0, stream, hcb.xn, hcb.gate, out, I(E), I(HC));
+    // v0252-qwen4-prefill c4 (PLAN V1-175): on a prefill the up GEMM and hc_gate_mean run as one kernel (hc_up_gm_q8_0: the
+    // [n][hc E] f32 gate never goes through memory; gate bits = gemm_wmma_impl's = every tuned choice's, then hcr_gate_mean
+    // in the same order). WHIRL_HC_UPGM=0: off (the tuned up GEMM + hc_gate_mean).
+    if (hcb.upgm_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_UPGM");
+        hcb.upgm_mode = (v && *v == "0") ? 0 : 1;
+    }
+    if (hcb.upgm_mode > 0 && k.hc_up_gm_q8_0 != nullptr && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 && E % 16 == 0 &&
+        w.up.ncols % 64 == 0 && w.up.nrows == HC * E) {
+        const u32 count = n * w.up.ncols;
+        if (x16_src != hcb.loa || x16_count != count || x16_fp8) {
+            hip::launch(k.f32_to_f16, D((count / 4 + 255) / 256), D(256), 0, stream, hcb.loa, x16, I(count));
+            x16_src = hcb.loa;
+            x16_count = count;
+            x16_fp8 = false;
+        }
+        hip::launch(k.hc_up_gm_q8_0, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,
+                    I(w.up.ncols), I(E), I(n), I(HC));
+        q4prof::sub(stream, q4prof::mix_gpu_up);
+    } else {
+        matmul(w.up, hcb.loa, hcb.gate, n, false);
+        q4prof::sub(stream, q4prof::mix_gpu_up);
+        hip::launch(k.hc_gate_mean, D((E + 255) / 256, n), D(256), 0, stream, hcb.xn, hcb.gate, out, I(E), I(HC));
+    }
     if (out == xq_src) xq_src = 0;
     if (out == x16_src) x16_src = 0;
     q4prof::sub(stream, q4prof::mix_gpu_gate);
@@ -90,11 +139,8 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
 // op 2: res[t][s] = x[t] (the start of the streams). next != null: in the same launch also next's grouped norm of the
 // updated rows into hcb.xn (that mixer then runs with normed = true). Device only: no copy, no sync.
 void Context::hcCombine(u32 n, const HcMixW* next, int op) {
-    const u32 E = cfg.n_embd;
-    const u32 HC = cfg.q4.hc_count;
     q4prof::subBegin(stream);
-    hip::launch(k.hc_comb_norm, D(n, HC), D(256), 0, stream, hcb.res, x, hcb.inj, next != nullptr ? next->norm : DevPtr{0}, hcb.xn, I(E),
-                I(HC), I(op), cfg.eps);
+    hcNormLaunch(hcb.res, x, hcb.inj, next != nullptr ? next->norm : DevPtr{0}, n, op);
     q4prof::sub(stream, q4prof::comb_gpu);
     mark(OpClass::misc);
 }
@@ -178,7 +224,10 @@ void Context::runHc(u32 n) {
             moeBlock(0, L.ffn_gate, L.ffn_up, L.ffn_down, *L.moe, n);
         else
             ffnBlock(0, L.ffn_gate, L.ffn_up, L.ffn_down, n);
-        q4prof::lap(stream, q4prof::moe);
+        // v0252-qwen4-prefill: layers with a non-MXFP4 routed expert tensor (the C5 file's Q8_0 edge layers) apart
+        q4prof::lap(stream, L.moe && (L.moe->gate.ty != GgmlType::mxfp4 || L.moe->up.ty != GgmlType::mxfp4 || L.moe->down.ty != GgmlType::mxfp4)
+                                ? q4prof::moe_q8
+                                : q4prof::moe);
         normed = nextOf(i);
         hcCombine(n, normed);
         q4prof::lap(stream, q4prof::comb_ffn);

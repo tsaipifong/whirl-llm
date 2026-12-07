@@ -80,12 +80,18 @@ public:
     // Model::load (v0252-qwen4-sparse, PLAN V1-166): WHIRL_QSA_SPARSE=1, qwen4exp's block-sparse QSA past 2051 tokens (opt-in;
     // lifts q4load::ctxCap; forward/qsa.cpp reads the same variable)
     Value qsa_sparse;
+    // tune.cpp numericsTarget (v0252-qwen4-prefill, PLAN V1-175): WHIRL_MOEP_MIXED=0 keeps the 8060S moep prefill plan off on a
+    // mixed-expert file (Target::moe_mxfp4_some false: the previous plan)
+    Value moep_mixed;
+    // Model::hcTuneMats (v0252-qwen4-prefill, PLAN V1-175): WHIRL_HC_TUNE=0 leaves the hyper-connection mixer GEMMs untuned
+    // (tune choice 0, the previous plan)
+    Value hc_tune;
 
     struct Entry {
         const char* name;  // without the WHIRL_ prefix
         Value EnvSnapshot::* field;
     };
-    static constexpr std::size_t n_names = 88;  // v0252-qwen4-sparse: + qsa_sparse (87 -> 88)  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
+    static constexpr std::size_t n_names = 90;  // merge v0252-qwen4-sparse + v0252-qwen4-prefill: + qsa_sparse, moep_mixed, hc_tune (87 -> 90)  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
     // every field, once; the reflection test checks the count against sizeof(EnvSnapshot)
     static const std::array<Entry, n_names>& names();
 

@@ -112,9 +112,15 @@ void Model::autotuneGemm(std::size_t bucket, u32 reps, std::string* log) {
     // Every choice computes the same bits, so this only affects which fast kernel is found.
     const bool fast = device::profile(arch).tune_fast && !tune_cold;
     const bool early_reject = fast && n >= kTuneRejectMinN;  // else time like the full tune
+    // v0252-qwen4-prefill (PLAN V1-175): the layers' matrices, then the hyper-connection mixers' (hcTuneMats; none without HC)
+    std::vector<Mat> todo;
     for (const Layer& L : layers) {
         const MatList all = layerMats(L);
-        for (const Mat& w : all.slice()) {
+        for (const Mat& w : all.slice()) todo.push_back(w);
+    }
+    for (Mat* mp : hcTuneMats()) todo.push_back(*mp);
+    {
+        for (const Mat& w : todo) {
             const auto key = std::make_tuple(static_cast<u32>(w.ty), w.nrows, w.ncols);
             if (chosen.count(key)) continue;
             std::uint8_t best_ci = 0;
@@ -181,6 +187,7 @@ void Model::autotuneGemm(std::size_t bucket, u32 reps, std::string* log) {
     }
     for (Layer& L : layers)
         for (Mat* mp : tuneMats(L)) mp->tune[bucket] = chosen.at(std::make_tuple(static_cast<u32>(mp->ty), mp->nrows, mp->ncols));
+    for (Mat* mp : hcTuneMats()) mp->tune[bucket] = chosen.at(std::make_tuple(static_cast<u32>(mp->ty), mp->nrows, mp->ncols));
     prof = saved_prof;
     num_plan.flags.fp8_prefill = saved_fp8;
     num_plan.flags.prec_dec = saved_prec;
@@ -868,6 +875,19 @@ whirl::numerics::Target numericsTarget(const Model& m) {
             t.moe_mxfp4 = L.moe->gate.ty == GgmlType::mxfp4 && L.moe->up.ty == GgmlType::mxfp4 && L.moe->down.ty == GgmlType::mxfp4;
             break;
         }
+    // v0252-qwen4-prefill (PLAN V1-175): a mixed file (first MoE layer not MXFP4, some other layer all-MXFP4: the Qwen4 C5
+    // file) gets the 8060S moep prefill plan for its MXFP4 layers; WHIRL_MOEP_MIXED=0 = off (the previous plan, the screen's
+    // reference arm). A qwen35 / qwen35moe file is all-MXFP4 or all-not, so moe_mxfp4_some stays false for it.
+    if (!t.moe_mxfp4) {
+        const auto env_p = whirl::config::snapshotOf(m);  // the load's (arch025-N1)
+        const auto& v = env_p->moep_mixed;
+        if (!(v && *v == "0"))
+            for (const Layer& L : m.layers)
+                if (L.moe && L.moe->gate.ty == GgmlType::mxfp4 && L.moe->up.ty == GgmlType::mxfp4 && L.moe->down.ty == GgmlType::mxfp4) {
+                    t.moe_mxfp4_some = true;
+                    break;
+                }
+    }
     t.k_gemm8 = m.k.gemm8[0] != nullptr;
     t.k_gemm8_moe = m.k.gemm8_moe != nullptr && m.k.gemm8_moe32 != nullptr && m.k.gemm8_moeh != nullptr && m.k.gemm8_moe32h != nullptr &&
                     m.k.moe_gather_fp8 != nullptr;

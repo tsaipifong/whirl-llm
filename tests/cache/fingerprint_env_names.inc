@@ -107,6 +107,8 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_MOEP_DHS",   // src/common/numerics.cpp (v0252-8smoe2 C: coalesced f16 down epilogue; same bits, hashed like MOEP_GU)
     "WHIRL_MOEP_DNA",   // src/common/numerics.cpp (v0252-8smoe2 D: COMB 5 atomic down variant; hashed like MOEP_COMB)
     "WHIRL_MOEP_FQ",    // src/common/numerics.cpp (v0252-8smoe2 E: fused-dequant moep twins; same bits, hashed like MOEP_GU)
+    "WHIRL_MOEP_Q8",  // src/model/qwen35/forward/ffn.cpp (v0252-qwen4-prefill c5: moep for Q8_0 expert layers, opt-in; balance COMB changes bits)
+    "WHIRL_MOEP_MIXED",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c1: moep plan for mixed Q8_0 / MXFP4 expert files; balance COMB changes bits)
     "WHIRL_MOE_RFUSE",  // src/common/numerics.cpp (feat026-router, v0251-a11port)
     "WHIRL_MOE_FUSE",   // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits; hashed as MOE_RFUSE)
     "WHIRL_MOESKIP",  // src/common/numerics.cpp (feat027 moeskip, v0252-f5: fast-only, drops routed MoE experts)
@@ -138,6 +140,9 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_Q4_RELAXED",  // src/common/numerics.cpp
     "WHIRL_Q4PROF",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-prof: the unfused qwen4exp combine / norm path, other bits in balance / fast)
     "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
+    "WHIRL_HC_TUNE",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c2: HC mixer GEMMs in the prefill tune; same bits, hashed to be safe)
+    "WHIRL_HC_UPGM",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c4: up GEMM + gate-mean epilogue; same bits, hashed to be safe)
+    "WHIRL_HC_XH",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c3: f16 norm copy, opt-in; same bits, hashed to be safe)
     "WHIRL_Q4VPOOL",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: where a verify's QSA indexer rows are pooled, same cache bits; hashed to be safe)
     "WHIRL_QSA_SPARSE",  // src/config/env_snapshot.cpp (v0252-qwen4-sparse: qwen4exp block-sparse QSA past 2051 tokens, other attention and indexer-cache contents)
     "WHIRL_QSA_WMMA",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsagpu: the WMMA sparse prefill attention, other bits in balance / fast)

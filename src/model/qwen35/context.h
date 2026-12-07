@@ -671,8 +671,23 @@ protected:
         // v0252-qwen4-mtppf: a verify forward leaves its QSA indexer rows for readCycle to pool (runHc); -1: read WHIRL_Q4VPOOL
         // at the first verify ("0" = pool at the end of the forward, as before)
         std::int8_t vpool_defer = -1;
+        // v0252-qwen4-prefill (PLAN V1-175): -1 read WHIRL_HC_XH at the first prefill norm (opt-in: "1" = on, else off; the
+        // paired screen 2026-12-07 was open, precise +0.57 % +- 0.72, balance +0.47 % +- 1.66): a prefill norm (rows >
+        // small_max) then also writes its f16 copy into x16 (hc_comb_norm_h), registered as x16_src = xn for the down GEMM
+        std::int8_t xh_mode = -1;
+        // v0252-qwen4-prefill c4: -1 read WHIRL_HC_UPGM at the first prefill mixer ("0" = off): the up GEMM and hc_gate_mean as
+        // one kernel (hc_up_gm_q8_0) on a prefill (rows > 64, Q8_0 up, hc 4)
+        std::int8_t upgm_mode = -1;
     };
     HcBufs hcb;
+    // v0252-qwen4-prefill c5: the MoE kernel table a Q8_0-expert layer plans with (forward/ffn.cpp moeQ8View): moep_gu /
+    // moep_dn / moep_dh = the _q8_0 twins, every other moep variant table (fused combine, atomic, fixed-point, coalesced,
+    // fused-dequant) empty; -1 = not built yet (opt-in WHIRL_MOEP_Q8=1; otherwise the layer keeps the fused_gu plan)
+    kernels::MoeKernels moe_q8v{};
+    std::int8_t moe_q8v_on = -1;
+    const kernels::MoeKernels& moeQ8View(GgmlType gate, GgmlType up, GgmlType down);
+    // v0252-qwen4-prefill: the grouped norm launch of hcCombine / hcMixRows (hc_comb_norm, or hc_comb_norm_h on a prefill)
+    void hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, std::uint32_t n, int op);
     void runHc(std::uint32_t n);
     void hcEnsure();
     // normed: hcb.xn already holds this mixer's grouped norm of rows [0, n) of res (the previous hcCombine / init did it)
