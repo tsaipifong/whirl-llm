@@ -412,7 +412,9 @@ int Context::qsaWmmaPick(u32 n) {
     if (qsab.wmma_env != 1 || hcg.capturing || n <= max_small_batch || bplan != nullptr || mtp_batch || num_plan.mode == numerics::Mode::precise)
         return -1;
     const u32 grp = cfg.n_head / cfg.n_head_kv;
-    const int idx = grp % 8 == 0 ? 2 : grp % 4 == 0 ? 1 : grp % 2 == 0 ? 0 : -1;
+    // gfx1151 qsa_sxm2 / 4 / 8 (attn_sx); v0252-qwen4-r97qsa: gfx1201 qsa_kgm2 / 4 (attn_kgv form, NP 2 << idx) in slots 0 / 1
+    const int idx = arch == hip::Arch::gfx1201 ? (grp % 4 == 0 ? 1 : grp % 2 == 0 ? 0 : -1)
+                                               : (grp % 8 == 0 ? 2 : grp % 4 == 0 ? 1 : grp % 2 == 0 ? 0 : -1);
     if (idx < 0 || k.qsa_vis == nullptr || k.qsa_sxm[idx] == nullptr || cfg.head_dim != 256 || kv_fmt == KvFormat::q8v) return -1;
     const u64 keys = static_cast<u64>(fwd_pos0) + n;
     if (kv_fmt != KvFormat::f16 && (k.kv_dq_rows_r == nullptr || dq_ptab == 0 || keys > dq_rows || keys > kDqMaxKeys)) return -1;
@@ -478,9 +480,11 @@ void Context::qsaSparseAttn(std::size_t i, u32 n) {
         while (parts > 1 && (cfg.n_head / np) % parts != 0) parts += 1;
         const u32 hp = cfg.n_head / parts;
         const u32 cols = 64 / np;
+        const bool kgm = arch == hip::Arch::gfx1201;  // v0252-qwen4-r97qsa: qsa_kgm<NP> grid (ceil(n / 16), hp / NP), block 64 * NP
         for (u32 p = 0; p < parts; ++p)
-            hip::launch(k.qsa_sxm[wm], D((n + cols - 1) / cols * (hp / np)), D(256), 0, stream, qf, kv, attn_out, I(cfg.n_head), I(cfg.n_head_kv),
-                        I(2 * hd), pos_buf, I(n), scale, I(p * hp), qsab.vis, I(qsab.vis_words));
+            hip::launch(k.qsa_sxm[wm], kgm ? D((n + 15) / 16, hp / np) : D((n + cols - 1) / cols * (hp / np)), kgm ? D(64 * np) : D(256), 0,
+                        stream, qf, kv, attn_out, I(cfg.n_head), I(cfg.n_head_kv), I(2 * hd), pos_buf, I(n), scale, I(p * hp), qsab.vis,
+                        I(qsab.vis_words));
     }
     mark(OpClass::attn);
     matmul(a.o, attn_out, x, n, true);
