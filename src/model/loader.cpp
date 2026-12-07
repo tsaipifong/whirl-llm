@@ -277,7 +277,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     // entries here, once per load; qwen35 / qwen35moe (silu) leave the table untouched
     if (whirl::gdn_gate::gateOf(cfg) == whirl::gdn_gate::Gate::sigmoid) {
         if (!whirl::gdn_gate::sigmoidTwinsComplete(m.k))
-            throw ModelError("UnsupportedArch", "qwen4exp: this code object has no sigmoid-gate DeltaNet kernels (gfx1151 only)");
+            throw ModelError("UnsupportedArch", "qwen4exp: this code object has no sigmoid-gate DeltaNet kernels (gdn_sig.hip)");
         whirl::gdn_gate::applyTo(m.k, whirl::gdn_gate::Gate::sigmoid);
     }
     // v0252-f1arg3 (PLAN V1-63 / V1-64): the multi-block verify argmax twins (device::Profile::argmax_mb_dense / _moe,

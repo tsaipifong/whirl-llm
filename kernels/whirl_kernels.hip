@@ -56,6 +56,9 @@
 #include "moe_silu_w.hip"          // silu_mul_x8h for short rows, one wave per row (v0252-silu; LAST: no existing kernel moves)
 #include "moe_skip.hip"            // moeskip (fast): routing / grouping / combine / decode-expert twins (v0252-f5; after attn_kgv: LAST)
 #include "sample_argmax_mb.hip"     // multi-block verify argmax + F1 rank twin (v0252-f1arg; LAST: no existing kernel moves)
+#include "gdn_sig.hip"              // v0252-qwen4-r97up: sigmoid-gate twins gdn_gated_norm_sg / gdn_step_norm_sg for qwen4exp (LAST: no existing kernel moves)
+#include "prefill_fused_sig.hip"    // v0252-qwen4-r97up: sigmoid-gate twins gated_norm_x16_sg / _x16h_sg for qwen4exp (LAST: no existing kernel moves)
+#include "hc_rows.hip"              // v0252-qwen4-r97up: hyper-connection kernels hc_comb_norm / hc_lo / hc_gate_mean for qwen4exp (LAST)
 #endif
 
 #if defined(__gfx1151__)

@@ -107,7 +107,7 @@ void Context::runHc(u32 n) {
     if (!psegs.empty()) throw ModelError("HcUnsupported", "segmented prefill on a hyper-connection model");
     if (hc_layers.size() != layers.size()) throw ModelError("HcUnsupported", "hyper-connection weights not bound");
     if (k.hc_comb_norm == nullptr || k.hc_lo == nullptr || k.hc_gate_mean == nullptr)
-        throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (gfx1151 only)");
+        throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (kernels/shared/hc_rows_kernels.h)");
     const bool qsa_on = qsa::qsaPath(cfg);
     if (qsa_on && !hcg.capturing) qsaFlush();  // v0252-qwen4-dgraph: indexer rows owed by decode graph replays come first
     if (qsa_on && hcg.capturing) {
@@ -314,7 +314,7 @@ void Context::mtpBodyHc(DevPtr hidden, u32 n, bool head) {
     if (!mtp || !mtp->q4) throw ModelError("NoMtp");
     const MtpW& mw = *mtp;
     if (k.hc_comb_norm == nullptr || k.hc_lo == nullptr || k.hc_gate_mean == nullptr)
-        throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (gfx1151 only)");
+        throw ModelError("HcUnsupported", "this code object has no hyper-connection kernels (kernels/shared/hc_rows_kernels.h)");
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
     const u64 W = cfg.q4.hcWidth(E);
