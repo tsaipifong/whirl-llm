@@ -59,6 +59,8 @@
 #include "gdn_sig.hip"              // v0252-qwen4-r97up: sigmoid-gate twins gdn_gated_norm_sg / gdn_step_norm_sg for qwen4exp (LAST: no existing kernel moves)
 #include "prefill_fused_sig.hip"    // v0252-qwen4-r97up: sigmoid-gate twins gated_norm_x16_sg / _x16h_sg for qwen4exp (LAST: no existing kernel moves)
 #include "hc_rows.hip"              // v0252-qwen4-r97up: hyper-connection kernels hc_comb_norm / hc_lo / hc_gate_mean for qwen4exp (LAST)
+#include "qsa.hip"                  // v0252-qwen4-r97qsa: QSA indexer pooling / scores / top-k / sparse attention / vis bits for qwen4exp (LAST)
+#include "qsa_kgm.hip"              // v0252-qwen4-r97qsa: WMMA sparse prefill attention qsa_kgm2 / 4 (attn_kgv + vis mask; balance / fast; LAST)
 #endif
 
 #if defined(__gfx1151__)

@@ -685,7 +685,7 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_comb_norm, "hc_comb_norm"},  // v0252-qwen4-hcgpu / -r97up (both sets): qwen4exp hyper-connection kernels
         {&KernelTable::hc_lo, "hc_lo"},
         {&KernelTable::hc_gate_mean, "hc_gate_mean"},
-        {&KernelTable::qsa_kstore, "qsa_kstore"},  // v0252-qwen4-sparse (gfx1151 only): qwen4exp QSA past the dense limit
+        {&KernelTable::qsa_kstore, "qsa_kstore"},  // v0252-qwen4-sparse / -r97qsa (both sets): qwen4exp QSA past the dense limit
         {&KernelTable::qsa_kpool, "qsa_kpool"},
         {&KernelTable::qsa_score, "qsa_score"},
         {&KernelTable::qsa_topk, "qsa_topk"},
@@ -697,6 +697,12 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         k.qsa_vis = L.opt("qsa_vis");  // v0252-qwen4-qsagpu
         static constexpr const char* sm[3] = {"qsa_sxm2", "qsa_sxm4", "qsa_sxm8"};
         for (int i = 0; i < 3; ++i) k.qsa_sxm[i] = L.opt(sm[i]);
+        // v0252-qwen4-r97qsa: the gfx1201 set has no attn_sx; its WMMA form is qsa_kgm<NP> (attn_kgv + the vis mask, same
+        // arguments, grid (ceil(n / 16), heads / NP), block 64 * NP; Context::qsaWmmaPick / qsaSparseAttn pick NP and grid
+        // by arch) in slots 0 / 1 (NP 2 / 4); slot 2 stays null there
+        static constexpr const char* km[2] = {"qsa_kgm2", "qsa_kgm4"};
+        for (int i = 0; i < 2; ++i)
+            if (k.qsa_sxm[i] == nullptr) k.qsa_sxm[i] = L.opt(km[i]);
     }
     k.copy_rows_map = L.opt("copy_rows_map");
     k.dflash_conv = L.opt("dflash_conv");
