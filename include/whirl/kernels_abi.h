@@ -740,6 +740,7 @@ struct MatmulKernels {
     std::array<F, kGemmCfgs.size()> gemmch{};
     std::array<F, kGemmFqCfgs.size()> gemmfq{};  // gemmfq_<kGemmFqNames[i]>_mxfp4 (gfx1151 code object; null elsewhere)
     std::array<F, kGemmFqCfgs.size()> gemmfq_grp{};  // v0252-8sbadopt: the slot's g8 twin (gemmFqNames; null: none / WHIRL_FQ_RASTER set)
+    std::array<F, kGemmFqCfgs.size()> gemmfq8{};  // v0252-qwen4-gdnpf: gemmfq8_<kGemmFqNames[i]>_q8_0, the Q8_0 twin (gfx1151 code object; null elsewhere)
     F gemmh_f16{}, gemmhh_f16{};
     // v0252-w4a4k2 (PLAN V1-144 K2; gfx1151 code object only, kernels/gfx1151/gemm_w4a4s.hip): the W4A4 fake-quant research
     // arm (numerics flag w4a4_sim, fast only): w4s_dequant_f16_mxfp4 (dequant_f16 ABI, re-quantized int4 grid per 32) and
@@ -886,6 +887,9 @@ struct DeltaNetKernels {
     F gdn_chunk_prep{}, gdn_chunk_scan{}, gdn_wprep{}, gdn_wscan8{}, gdn_sx_prep{}, gdn_sx_scan{};
     F gdn_conv_par{}, gdn_conv_state{}, gdn_ab_q8_0{}, gdn_conv_l2{}, gdn_step_norm{};
     F gdn_conv_l2n{}, gdn_conv_l2n_h{}, gdn_conv_state_h{};
+    // v0252-qwen4-gdnpf c2: gdn_chunk_prep with a 2-way (not 8-way) LDS bank map in its B / M stages, bitwise equal
+    // (gfx1151 object only, kernels/gfx1151/gdn_prep2.hip; opt-in WHIRL_GDN_PREP16, precise f32 chunk path)
+    F gdn_chunk_prep_s16{}, gdn_chunk_prep_t{};  // c6 gdn_chunk_prep_t: q staged in LDS for Q K^T (bitwise), WHIRL_GDN_PREP16=2
     // v0252-e1s8 round 2: the select-mode twins of gdn_conv_l2 / gdn_abconv_<T> / gdn_step_norm (gfx1151 object only,
     // kernels/gfx1151/gdn_select.hip; Caps::gdn_select): launched only for a select verify (Context::gdnDecodeFns)
     PerType<F> gdn_abconv_sel{};

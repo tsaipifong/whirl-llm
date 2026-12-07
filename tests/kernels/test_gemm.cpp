@@ -617,6 +617,105 @@ void testGemm(Ctx& c) {
         }
     }
 
+    // v0252-qwen4-gdnpf (PLAN V1-175): the gfx1151 fused-dequant Q8_0 GEMMs gemmfq8_<v>_q8_0 == dequant_f16_q8_0 + gemm_c2_f16
+    // and == the Q8_0 gemms slots 1 / 3 (the tuned choices of the Qwen4 DeltaNet projections at 2k rows), bitwise, on a
+    // many-block grid with partial row / token blocks (1000 rows, K 768 = 24 blocks of 34 bytes: odd blocks start 2-byte
+    // aligned), random scales plus a matrix with tiny scales (f16-subnormal products), n = 17 / 700 / 1100 / 2027, plain and
+    // accumulate. gfx1151 must export both slots and load them (kernels_abi.cpp); any other object none.
+    {
+        const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
+        std::vector<hip::Function> fq8(wk::kGemmFqCfgs.size(), nullptr);
+        for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
+            const std::string kn = std::string("gemmfq8_") + wk::kGemmFqNames[fi] + "_q8_0";
+            fq8[fi] = c.fnOpt(kn);
+            Result r;
+            r.kind = Kind::invariant;
+            r.n = 1;
+            if (g1151) {
+                r.name = kn + " in the gfx1151 code object and loaded into the host table";
+                r.pass = fq8[fi] != nullptr && c.k.gemmfq8[fi] == fq8[fi];
+                if (!r.pass) r.note = fq8[fi] == nullptr ? "missing from the code object" : "not in MatmulKernels::gemmfq8 (loadMatmul)";
+            } else {
+                r.name = kn + " absent from this non-gfx1151 code object and from the host table";
+                r.pass = fq8[fi] == nullptr && c.k.gemmfq8[fi] == nullptr;
+            }
+            r.mismatches = r.pass ? 0 : 1;
+            c.rep.add(r);
+        }
+        bool any = false;
+        for (const auto f : fq8) any = any || f != nullptr;
+        const int ti = static_cast<int>(QType::q8_0);
+        const hip::Function c2f16 = c.k.gemmc[2][static_cast<int>(QType::f16)];
+        if (!any || !c.k.dequant_f16[ti] || !c2f16) {
+            c.rep.skip("gemm", "gemmfq8_*_q8_0 == dequant + gemm_c2_f16", "no gemmfq8 kernels in this code object");
+        } else {
+            const int nr = 1000, nc = 768;
+            for (int variant = 0; variant < 2; ++variant) {
+                HostMat hm = randomMat(c, QType::q8_0, nr, nc);
+                if (variant == 1) {  // scales 2^-20 .. 2^-14: many products below the f16 normal range
+                    std::uniform_int_distribution<int> ex(0x0010, 0x0400);
+                    for (std::size_t b = 0; b < hm.data.size(); b += 34) {
+                        const std::uint16_t d = static_cast<std::uint16_t>(ex(c.rng));
+                        std::memcpy(&hm.data[b], &d, 2);
+                    }
+                }
+                Buf w(hm.data), w16(static_cast<std::size_t>(nr) * nc * 2);
+                const std::uint64_t groups = static_cast<std::uint64_t>(nc / 8) * nr;
+                hip::launch(c.k.dequant_f16[ti], {static_cast<unsigned>(std::min<std::uint64_t>(cdiv(groups, 256), 65535)), 1, 1}, {256, 1, 1}, 0,
+                            c.s, w.p(), hm.row_bytes, w16.p(), nc, nr);
+                c.sync();
+                const std::vector<int> ns = c.quick ? std::vector<int>{17, 700} : std::vector<int>{17, 700, 1100, 2027};
+                for (int nt : ns) {
+                    const std::vector<float> x = c.randn(static_cast<std::size_t>(nt) * nc);
+                    Buf dx(x), x16(static_cast<std::size_t>(nt) * nc * 2);
+                    hip::launch(c.k.f32_to_f16, {cdiv(static_cast<std::uint64_t>(nt) * nc / 4, 256), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), x16.p(),
+                                nt * nc);
+                    const std::vector<float> y0 = c.randn(static_cast<std::size_t>(nt) * nr);  // accumulate base
+                    const auto& c2 = wk::kGemmCfgs[2];
+                    auto runRef = [&](int accumulate) {
+                        Buf y(static_cast<std::size_t>(nt) * nr * 4);
+                        if (accumulate) y.up(y0); else y.fill(0xff);
+                        hip::launch(c2f16, {cdiv(nt, c2.bn), cdiv(nr, c2.bm), 1}, {static_cast<unsigned>(c2.nth), 1, 1}, 0, c.s, w16.p(),
+                                    static_cast<std::uint64_t>(nc) * 2, x16.p(), y.p(), nc, nr, nt, accumulate);
+                        c.sync();
+                        return y.down<float>(static_cast<std::size_t>(nt) * nr);
+                    };
+                    const std::vector<float> ref0 = runRef(0), ref1 = runRef(1);
+                    // the tuned Q8_0 gemms slots of the Qwen4 projections (bucket 1: 3 for qkv / z, 1 for ssm_out)
+                    for (int si : {1, 3}) {
+                        const hip::Function gs = c.k.gemms[static_cast<std::size_t>(si)][ti];
+                        if (!gs) continue;
+                        const auto& sg = c.k.gemms_geom[static_cast<std::size_t>(si)];
+                        Buf y(static_cast<std::size_t>(nt) * nr * 4);
+                        y.fill(0xff);
+                        hip::launch(gs, {cdiv(nt, sg.bn), cdiv(nr, sg.bm), 1}, {static_cast<unsigned>(sg.nth), 1, 1}, 0, c.s, w.p(), hm.row_bytes,
+                                    x16.p(), y.p(), nc, nr, nt, 0);
+                        c.sync();
+                        c.rep.add(cmpExact("gemms" + std::to_string(si) + "_q8_0 == dequant + gemm_c2_f16 (" + (variant ? "tiny d" : "random") +
+                                               ", n=" + std::to_string(nt) + ")",
+                                           y.down<float>(static_cast<std::size_t>(nt) * nr), ref0, Kind::invariant));
+                    }
+                    for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
+                        const hip::Function f = fq8[fi];
+                        if (!f) continue;
+                        const auto& g = wk::kGemmFqCfgs[fi];
+                        for (int accumulate = 0; accumulate < 2; ++accumulate) {
+                            Buf y(static_cast<std::size_t>(nt) * nr * 4);
+                            if (accumulate) y.up(y0); else y.fill(0xff);
+                            hip::launch(f, {cdiv(nt, g.bn), cdiv(nr, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, w.p(), hm.row_bytes,
+                                        x16.p(), y.p(), nc, nr, nt, accumulate);
+                            c.sync();
+                            const std::string name = std::string("gemmfq8_") + wk::kGemmFqNames[fi] + "_q8_0 == dequant + gemm_c2_f16 (" +
+                                                     (variant ? "tiny d" : "random") + ", 1000 rows, n=" + std::to_string(nt) +
+                                                     (accumulate ? ", accumulate)" : ")");
+                            c.rep.add(cmpExact(name, y.down<float>(static_cast<std::size_t>(nt) * nr), accumulate ? ref1 : ref0, Kind::invariant));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // GDN [beta; alpha]: one 96-row Q8_0 GEMM == the two 48-row GEMMs side by side
     // (rows 0-47 of each token from beta, 48-95 from alpha), bitwise, for every choice.
     {

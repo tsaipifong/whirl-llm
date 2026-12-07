@@ -315,6 +315,55 @@ void testGdn(Ctx& c) {
                              dout.down<float>(out.size()), out, 1e-3));
             c.rep.add(tolRms("gdn_chunk_scan final state vs CPU", dst.down<float>(st.size()), st, 1e-3));
         }
+        // v0252-qwen4-gdnpf (WHIRL_GDN_PREP16): gdn_chunk_prep_s16 == gdn_chunk_prep, bitwise, on all four outputs (the precise
+        // path's prep; only the thread -> output map of the B / M stages differs). gfx1151 object only.
+        if (const hip::Function p16 = c.fnOpt("gdn_chunk_prep_s16")) {
+            Buf W2(gsz * 128 * 4), U2(gsz * 128 * 4), M2(gsz * 64 * 4), G2(gsz * 4);
+            W.fill(0x7f); U.fill(0x7f); M.fill(0x7f); G.fill(0x7f);
+            W2.fill(0x3f); U2.fill(0x3f); M2.fill(0x3f); G2.fill(0x3f);
+            hip::launch(c.k.gdn_chunk_prep, {static_cast<unsigned>(nchunks), kNv, 1}, {256, 1, 1}, 0, c.s, dq.p(), dg.p(),
+                        db.p(), W.p(), U.p(), M.p(), G.p(), n, kNk, kNv, kCh);
+            hip::launch(p16, {static_cast<unsigned>(nchunks), kNv, 1}, {256, 1, 1}, 0, c.s, dq.p(), dg.p(), db.p(), W2.p(), U2.p(),
+                        M2.p(), G2.p(), n, kNk, kNv, kCh);
+            c.sync();
+            c.rep.add(cmpExact("gdn_chunk_prep_s16 W == gdn_chunk_prep", W2.down<float>(gsz * 128), W.down<float>(gsz * 128), Kind::invariant));
+            c.rep.add(cmpExact("gdn_chunk_prep_s16 U == gdn_chunk_prep", U2.down<float>(gsz * 128), U.down<float>(gsz * 128), Kind::invariant));
+            c.rep.add(cmpExact("gdn_chunk_prep_s16 M == gdn_chunk_prep", M2.down<float>(gsz * 64), M.down<float>(gsz * 64), Kind::invariant));
+            c.rep.add(cmpExact("gdn_chunk_prep_s16 G == gdn_chunk_prep", G2.down<float>(gsz), G.down<float>(gsz), Kind::invariant));
+        } else if (c.mod.arch() == hip::Arch::gfx1151) {
+            Result r;
+            r.kind = Kind::invariant;
+            r.n = 1;
+            r.name = "gdn_chunk_prep_s16 in the gfx1151 code object";
+            r.pass = false;
+            r.mismatches = 1;
+            r.note = "missing from the code object";
+            c.rep.add(r);
+        }
+        // v0252-qwen4-gdnpf c6 (WHIRL_GDN_PREP16=2): gdn_chunk_prep_t (q staged in LDS for Q K^T) == gdn_chunk_prep, bitwise
+        if (const hip::Function pt = c.fnOpt("gdn_chunk_prep_t")) {
+            Buf W3(gsz * 128 * 4), U3(gsz * 128 * 4), M3(gsz * 64 * 4), G3(gsz * 4);
+            W.fill(0x7f); U.fill(0x7f); M.fill(0x7f); G.fill(0x7f);
+            W3.fill(0x3f); U3.fill(0x3f); M3.fill(0x3f); G3.fill(0x3f);
+            hip::launch(c.k.gdn_chunk_prep, {static_cast<unsigned>(nchunks), kNv, 1}, {256, 1, 1}, 0, c.s, dq.p(), dg.p(),
+                        db.p(), W.p(), U.p(), M.p(), G.p(), n, kNk, kNv, kCh);
+            hip::launch(pt, {static_cast<unsigned>(nchunks), kNv, 1}, {256, 1, 1}, 0, c.s, dq.p(), dg.p(), db.p(), W3.p(), U3.p(),
+                        M3.p(), G3.p(), n, kNk, kNv, kCh);
+            c.sync();
+            c.rep.add(cmpExact("gdn_chunk_prep_t W == gdn_chunk_prep", W3.down<float>(gsz * 128), W.down<float>(gsz * 128), Kind::invariant));
+            c.rep.add(cmpExact("gdn_chunk_prep_t U == gdn_chunk_prep", U3.down<float>(gsz * 128), U.down<float>(gsz * 128), Kind::invariant));
+            c.rep.add(cmpExact("gdn_chunk_prep_t M == gdn_chunk_prep", M3.down<float>(gsz * 64), M.down<float>(gsz * 64), Kind::invariant));
+            c.rep.add(cmpExact("gdn_chunk_prep_t G == gdn_chunk_prep", G3.down<float>(gsz), G.down<float>(gsz), Kind::invariant));
+        } else if (c.mod.arch() == hip::Arch::gfx1151) {
+            Result r;
+            r.kind = Kind::invariant;
+            r.n = 1;
+            r.name = "gdn_chunk_prep_t in the gfx1151 code object";
+            r.pass = false;
+            r.mismatches = 1;
+            r.note = "missing from the code object";
+            c.rep.add(r);
+        }
         if (c.k.gdn_wprep && c.k.gdn_wscan8) {
             Buf dst(state0), dout(out.size() * 4);
             hip::launch(c.k.gdn_wprep, {kNv, static_cast<unsigned>(nchunks), 1}, {256, 1, 1}, 0, c.s, dq.p(), dg.p(), db.p(),

@@ -173,6 +173,10 @@ struct GemmFlags {
     // round 3: 0 = no gain, 1 = one gain per tensor (g), 2 = one per row (r): the dequant becomes MatmulKernels::w4s_dqg[grid]
     // (GemmPlan::dq_gain; the caller passes the gain array); without that entry the arm is off
     std::uint8_t w4s_gain = 0;
+    // v0252-qwen4-gdnpf (PLAN V1-175): 0 = off, s = slot s of MatmulKernels::gemmfq8 (1 c2, 2 t2): a Q8_0 matrix at n >= fdq_min
+    // rows runs the fused-dequant Q8_0 GEMM gemmfq8_<kGemmFqNames[s - 1]>_q8_0 whatever its tuned choice (every Q8_0 choice
+    // computes the same bits). Context::gemmFlags: only inside gdnLayer's projections, with WHIRL_GDN_FQ8 set
+    int fq8 = 0;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {

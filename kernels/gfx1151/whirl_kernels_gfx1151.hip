@@ -55,3 +55,5 @@
 #include "gemm_hcup.hip"             // v0252-qwen4-prefill c4: HC up GEMM + gate-mean epilogue hc_up_gm_q8_0 (gemm family; right after hc_rows.hip, where it was)
 #include "qsa.hip"                   // v0252-qwen4-sparse: QSA indexer pooling / scores / top-k / block-sparse attention for qwen4exp past 2051 tokens (LAST: no existing kernel moves)
 #include "ple_rows.hip"              // v0252-qwen4-pledev: PLE injection kernels ple_gate_x / ple_conv_inject for qwen4exp prefill (LAST: no existing kernel moves)
+#include "gemm_fq8.hip"              // v0252-qwen4-gdnpf: fused-dequant Q8_0 prefill GEMM gemmfq8_<v>_q8_0 (gemm family; opt-in WHIRL_GDN_FQ8; LAST: no existing kernel moves)
+#include "gdn_prep2.hip"             // v0252-qwen4-gdnpf c2: gdn_chunk_prep_s16, gdn_chunk_prep with a 2-way LDS bank map (gdn family; opt-in WHIRL_GDN_PREP16; LAST: no existing kernel moves)
