@@ -257,6 +257,13 @@ public:
     std::uint32_t fwd_pos0 = 0;
     static constexpr std::uint32_t kDqMaxKeys = ops::kDqMaxKeys;  // dq_ptab covers keys [0, kDqMaxKeys)
     bool out_h16 = false;
+    // v0252-qwen4-gdnpf (PLAN V1-175): GemmFlags::fq8 while gdnLayer runs its qkv / z / out projections (forward/gdn.cpp), from
+    // WHIRL_GDN_FQ8 read at the first DeltaNet layer (-1 = not read yet; "0" = 0 off, "c2" / "1" = 1, unset / other = 2 t2: default on since the 12-08 screen)
+    int fq8_slot = 0;
+    int gdn_fq8_mode = -1;
+    // v0252-qwen4-gdnpf c2: WHIRL_GDN_PREP16 (gdnChunked f32 path launches gdn_chunk_prep_s16, bitwise equal) read at the first
+    // f32 chunked prep (-1 = not read yet, 0 off, 1 on; 2 = c6 gdn_chunk_prep_t, q staged in LDS)
+    int gdn_prep16_mode = -1;
 
     // ---- per-layer state
     // (arch025-M2: kcache / vcache / kscale / vscale, mtp_kc / _vc / _ks / _vs, pool_pages and the KV format kv_fmt

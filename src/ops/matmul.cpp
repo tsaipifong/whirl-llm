@@ -220,6 +220,18 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
             return p;
         }
     }
+    // v0252-qwen4-gdnpf (GemmFlags::fq8): the gfx1151 fused-dequant Q8_0 GEMM (bitwise == dequant_f16_q8_0 + gemm_c<i>_f16
+    // == every tuned Q8_0 choice: the same f16 weights in LDS, the same WMMA chain over k), any tuned choice replaced
+    if (f.fq8 > 0 && static_cast<std::size_t>(f.fq8) <= k.gemmfq8.size() && w.ty == GgmlType::q8_0 && !f.out_h16 && n >= f.fdq_min &&
+        w.ncols % 64 == 0 && k.gemmfq8[static_cast<std::size_t>(f.fq8 - 1)] != nullptr) {
+        const std::size_t si = static_cast<std::size_t>(f.fq8 - 1);
+        const kernels::GemmCfg fc = kernels::kGemmFqCfgs[si];
+        p.kind = GemmKind::gemmfq;
+        p.f = k.gemmfq8[si];
+        p.grid = Dim3{static_cast<unsigned>((n + fc.bn - 1) / fc.bn), static_cast<unsigned>((w.nrows + fc.bm - 1) / fc.bm), 1};
+        p.block = D(fc.nth);
+        return p;
+    }
     std::uint32_t choice = precise_rows && !w4s ? precChoice(w, n, tuned, f, k) : tuned;
     if (w4s && (choice < G || choice >= 2 * G)) choice = static_cast<std::uint32_t>(G + (choice < G ? choice : 0));
     // h16_dq: a fused quantized choice cannot write f16; its dequant twin (same bits) can

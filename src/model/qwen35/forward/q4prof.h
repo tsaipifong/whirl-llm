@@ -60,13 +60,25 @@ enum Sub : int {
     moe_down,       // routed down GEMM (when not fused with the combine)
     moe_shared,     // shared expert (gate, up, SwiGLU, down)
     moe_comb,       // combine into x (or down + combine fused)
+    // v0252-qwen4-gdnpf: the DeltaNet layer (forward/gdn.cpp gdnLayer), each inside the gdn(deltanet) stage; also counted
+    // for qwen35 / qwen35moe (no hc forward timer there: printed as a gdn-only table per 1k layer rows)
+    gdn_proj_in,    // qkv + z GEMMs (matmulGroup)
+    gdn_gates,      // beta / alpha GEMM(s) + the gates kernel (decode: the fused gates / conv launch)
+    gdn_conv,       // short conv (+ the fused q / k L2 norm when the kernel has it) + the conv state write
+    gdn_l2,         // the separate q / k L2 norm (when the conv kernel does not fuse it)
+    gdn_prep,       // the chunked recurrence's prep launch (gdn_chunk_prep / gdn_wprep / gdn_sx_prep; 0 for the sequential scan)
+    gdn_scan,       // the recurrence's scan: chunked scan, strix scan, or the sequential scan (decode: the step)
+    gdn_norm,       // gated RMSNorm (sigmoid / silu output gate), fused or not into the out-proj input
+    gdn_proj_out,   // output projection GEMM into x
     n_sub
 };
 
 inline const char* subName(int s) {
     static constexpr const char* k[n_sub] = {"mix.gpu_norm_down", "mix.gpu_lo",    "mix.gpu_up", "mix.readback", "mix.gpu_gatemean",
                                              "mix.upload",        "comb.readback", "comb.gpu",   "comb.upload",  "mix.gpu_norm",
-                                             "moe.route_gather",  "moe.gate_up",   "moe.down",   "moe.shared",   "moe.combine"};
+                                             "moe.route_gather",  "moe.gate_up",   "moe.down",   "moe.shared",   "moe.combine",
+                                             "gdn.proj_in",       "gdn.gates",     "gdn.conv",   "gdn.l2",       "gdn.chunk_prep",
+                                             "gdn.scan",          "gdn.gated_norm", "gdn.proj_out"};
     return k[s];
 }
 
@@ -77,6 +89,7 @@ struct Acc {
     std::array<double, n_sub> sub{};
     double total_ms = 0, xfer_ms = 0;
     long long calls = 0, rows = 0, syncs = 0;
+    long long gdn_layers = 0, gdn_rows = 0;  // v0252-qwen4-gdnpf: gdnLayer calls and their rows (summed over the layers)
 };
 
 struct State {
@@ -84,6 +97,8 @@ struct State {
     std::array<Acc, 2> a;  // 0 decode (1 row), 1 prefill (> 1 row)
     int kind = 0;
     Clock::time_point t0, lap, sub_t;
+    bool hc_fwd = false;  // v0252-qwen4-gdnpf: inside an hc forward (begin() .. end(); that forward already syncs per stage)
+    bool gdn_on = false;  // v0252-qwen4-gdnpf: this gdnLayer is timed (gdnBegin)
 };
 
 inline void printAtExit();
@@ -112,6 +127,7 @@ inline void begin(hip::Stream s, std::uint32_t n) {
     S.kind = n > 1 ? 1 : 0;
     S.a[S.kind].calls++;
     S.a[S.kind].rows += n;
+    S.hc_fwd = true;
     S.t0 = S.lap = Clock::now();
 }
 
@@ -142,11 +158,37 @@ inline void sub(hip::Stream s, Sub k) {
     S.sub_t = now;
 }
 
+// v0252-qwen4-gdnpf: start of a gdnLayer of n rows (sub-step cursor; the row kind from n, as begin() sets it). Outside an hc
+// forward (qwen35 / qwen35moe) only prefill-wide layers (n > 64) are timed: their decode / verify forwards may be inside a
+// HIP graph capture, where a stream sync fails (hipError 900, seen on Ornith decode with the first version of this timer).
+inline void gdnBegin(hip::Stream s, std::uint32_t n) {
+    State& S = st();
+    if (!S.on) return;
+    S.gdn_on = S.hc_fwd || n > 64;
+    if (!S.gdn_on) return;
+    hip::streamSync(s);
+    S.kind = n > 1 ? 1 : 0;
+    S.a[S.kind].gdn_layers++;
+    S.a[S.kind].gdn_rows += n;
+    S.sub_t = Clock::now();
+}
+
+// v0252-qwen4-gdnpf: close a gdnLayer sub-step (no-op when gdnBegin did not time this layer)
+inline void gdnSub(hip::Stream s, Sub k) {
+    State& S = st();
+    if (!S.on || !S.gdn_on) return;
+    hip::streamSync(s);
+    const auto now = Clock::now();
+    S.a[S.kind].sub[k] += std::chrono::duration<double, std::milli>(now - S.sub_t).count();
+    S.sub_t = now;
+}
+
 inline void end(hip::Stream s) {
     State& S = st();
     if (!S.on) return;
     hip::streamSync(s);
     S.a[S.kind].total_ms += since(S.t0);
+    S.hc_fwd = false;
 }
 
 // one host <-> device copy that follows a stream sync (counted inside the stage that makes it)
@@ -161,6 +203,18 @@ inline void printAtExit() {
     State& S = st();
     for (int k = 0; k < 2; ++k) {
         const Acc& A = S.a[k];
+        if (A.calls == 0 && A.gdn_layers > 0) {
+            // v0252-qwen4-gdnpf: a model without the hc forward timer (qwen35 / qwen35moe): the gdn sub-steps alone
+            double g = 0;
+            for (int i = gdn_proj_in; i <= gdn_proj_out; ++i) g += A.sub[i];
+            const double per = static_cast<double>(A.gdn_rows) / 1000.0;
+            std::fprintf(stderr, "q4prof | %s gdn only: %lld gdnLayer calls, %lld layer rows, gdn sub sum %.1f ms (per 1k layer rows below)\n",
+                         k == 0 ? "decode" : "prefill", A.gdn_layers, A.gdn_rows, g);
+            for (int i = gdn_proj_in; i <= gdn_proj_out; ++i)
+                std::fprintf(stderr, "q4prof | %s   sub %-18s %10.3f ms %6.1f %%\n", k == 0 ? "decode " : "prefill", subName(i), A.sub[i] / per,
+                             g > 0 ? 100.0 * A.sub[i] / g : 0.0);
+            continue;
+        }
         if (A.calls == 0) continue;
         double sum = 0;
         for (double v : A.ms) sum += v;

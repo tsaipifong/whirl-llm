@@ -263,6 +263,8 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
         k.gemmhqh[i] = L.opt("gemmhqh_mxfp4");
         // v0251-a3port: the gfx1151 fused-dequant GEMMs (absent from the gfx1201 object: null there)
         for (std::size_t fi = 0; fi < kGemmFqCfgs.size(); ++fi) k.gemmfq[fi] = L.opt(std::string("gemmfq_") + kGemmFqNames[fi] + "_mxfp4");
+        // v0252-qwen4-gdnpf: the fused-dequant Q8_0 twins (gfx1151 object only; ops::chooseGemmF16 with GemmFlags::fq8)
+        for (std::size_t fi = 0; fi < kGemmFqCfgs.size(); ++fi) k.gemmfq8[fi] = L.opt(std::string("gemmfq8_") + kGemmFqNames[fi] + "_q8_0");
         // v0252-8sbal / v0252-8sbadopt (PLAN V1-53): WHIRL_FQ_RASTER=<slot>g<G>[,...] (development A/B, e.g. "c2g8") loads
         // that grouped-raster prototype into its slot and no twin; unset, the slots keep the product kernels and
         // gemmfq_grp gets their g8 twins, which ops::chooseGemmF16 runs where GemmFlags::fq_grp has the slot's bit (the
@@ -624,6 +626,8 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_step_norm_sg, "gdn_step_norm_sg"},
         {&KernelTable::gdn_step_norm_sel_sg, "gdn_step_norm_sel_sg"},
         {&KernelTable::gdn_step_norm_rep_sg, "gdn_step_norm_rep_sg"},
+        {&KernelTable::gdn_chunk_prep_s16, "gdn_chunk_prep_s16"},  // v0252-qwen4-gdnpf c2 (gfx1151)
+        {&KernelTable::gdn_chunk_prep_t, "gdn_chunk_prep_t"},      // v0252-qwen4-gdnpf c6 (gfx1151)
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

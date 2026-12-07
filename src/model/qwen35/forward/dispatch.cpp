@@ -533,6 +533,7 @@ ops::GemmFlags Context::gemmFlags() const {
     f.gv_max = gvMax();
     // v0252-pp2k2: the GEMM token-tail split, WHIRL_GEMM_TAIL when set (Model::load -> gemm_tail >= 0), else the device default
     f.gemm_tail = gemm_tail >= 0 ? gemm_tail != 0 : device::profile(arch).gemm_tail;
+    f.fq8 = fq8_slot;  // v0252-qwen4-gdnpf: set only around gdnLayer's projections
     return f;
 }
 

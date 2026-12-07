@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../forward_internal.h"
+#include "q4prof.h"  // v0252-qwen4-gdnpf: gdnLayer sub-steps under WHIRL_Q4PROF (default off: no sync)
 
 namespace whirl::qwen35 {
 
@@ -148,6 +149,7 @@ void Context::gdnChunked(std::size_t i, DevPtr conv_o, DevPtr alpha_b, DevPtr be
         const u64 H = cfg.n_v_heads, Hk = cfg.n_k_heads, nch = pl.nch, tp = pl.tp, qk = pl.qk;
         hip::launch(k.gdn_sx_prep, D(Hk, nch), D(256), 0, stream, conv_o, alpha_b, beta_b, gc_m, gc_m + tp, gc_u + 2 * qk, gc_u, gc_u + qk, gc_w,
                     I(H), I(Hk), I(n), I(nch), I(ch), scale);
+        q4prof::gdnSub(stream, q4prof::gdn_prep);  // v0252-qwen4-gdnpf
         // state in place (curr_state == state); no fused output norm (on_* = null)
         hip::launch(k.gdn_sx_scan, D(H), D(256), 0, stream, gc_u, gc_u + qk, gc_w, ssm_state[i], out, ssm_state[i], gc_m, gc_m + tp,
                     gc_u + 2 * qk, I(H), I(Hk), I(n), I(nch), scale, u64(0), u64(0), u64(0), u64(0), 0.0f, false);
@@ -162,6 +164,7 @@ void Context::gdnChunked(std::size_t i, DevPtr conv_o, DevPtr alpha_b, DevPtr be
     if (pl.kind == ops::GdnChunk::wmma) {
         hip::launch(k.gdn_wprep, D(cfg.n_v_heads, n_chunks), D(256), 0, stream, conv_o, alpha_b, beta_b, gc_w, gc_g, I(n), I(cfg.n_k_heads),
                     I(cfg.n_v_heads), I(ch));
+        q4prof::gdnSub(stream, q4prof::gdn_prep);  // v0252-qwen4-gdnpf
         if (cap == 0) {
             hip::launch(k.gdn_wscan8, D(cfg.n_v_heads, cfg.headV() / 128), D(256), 0, stream, conv_o, gc_w, gc_g, beta_b, ssm_state[i], out, I(n),
                         I(cfg.n_k_heads), I(cfg.n_v_heads), I(ch), scale);
@@ -175,8 +178,16 @@ void Context::gdnChunked(std::size_t i, DevPtr conv_o, DevPtr alpha_b, DevPtr be
                     I(n - cap), I(cfg.n_k_heads), I(cfg.n_v_heads), I(ch), scale);
         return;
     }
-    hip::launch(k.gdn_chunk_prep, D(n_chunks, cfg.n_v_heads), D(256), 0, stream, conv_o, alpha_b, beta_b, gc_w, gc_u, gc_m, gc_g, I(n),
+    if (gdn_prep16_mode < 0) {  // v0252-qwen4-gdnpf c2 ("1": gdn_chunk_prep_s16) / c6 ("2": gdn_chunk_prep_t); all bitwise equal
+        const auto v = platform::env::get("WHIRL_GDN_PREP16");
+        gdn_prep16_mode = (!v || v->empty() || *v == "0") ? 0 : (*v == "2") ? 2 : 1;
+    }
+    const auto prep_fn = (gdn_prep16_mode == 2 && k.gdn_chunk_prep_t != nullptr)     ? k.gdn_chunk_prep_t
+                         : (gdn_prep16_mode == 1 && k.gdn_chunk_prep_s16 != nullptr) ? k.gdn_chunk_prep_s16
+                                                                                     : k.gdn_chunk_prep;
+    hip::launch(prep_fn, D(n_chunks, cfg.n_v_heads), D(256), 0, stream, conv_o, alpha_b, beta_b, gc_w, gc_u, gc_m, gc_g, I(n),
                 I(cfg.n_k_heads), I(cfg.n_v_heads), I(ch));
+    q4prof::gdnSub(stream, q4prof::gdn_prep);  // v0252-qwen4-gdnpf
     if (cap == 0) {
         hip::launch(k.gdn_chunk_scan, D(cfg.n_v_heads, cfg.headV() / 32), D(256), 0, stream, conv_o, gc_w, gc_u, gc_m, gc_g, ssm_state[i], out, I(n),
                     I(cfg.n_k_heads), I(cfg.n_v_heads), I(ch), scale);
@@ -223,13 +234,24 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
     hf.ffn_h16 = nf().ffn_h16;
     hf.act_fuse = nf().act_fuse;
     const bool gdn_h16 = ops::chooseGdnH16(hp, hf, matmulFlags(), h16Tune(), k);
+    q4prof::gdnBegin(stream, n);  // v0252-qwen4-gdnpf: WHIRL_Q4PROF sub-steps (off: returns at once)
+    // v0252-qwen4-gdnpf (PLAN V1-175): WHIRL_GDN_FQ8 runs the qkv / z / out projections of a Q8_0 file (Qwen4-35B-A3B C5) on
+    // the fused-dequant Q8_0 GEMM gemmfq8 (ops::chooseGemmF16, GemmFlags::fq8; the same bits as every tuned Q8_0 choice)
+    if (gdn_fq8_mode < 0) {
+        const auto v = platform::env::get("WHIRL_GDN_FQ8");
+        // 12-08 screen KEEP (pp GAIN in all three modes, bitwise): default on (t2); "0" turns it off, "c2" / "1" the c2 tile
+        gdn_fq8_mode = (v && *v == "0") ? 0 : (v && (*v == "c2" || *v == "1")) ? 1 : 2;
+    }
     out_h16 = gdn_h16;
+    fq8_slot = gdn_fq8_mode;
     {
         const Mat ws[2] = {g.qkv, g.gate};
         const DevPtr ys[2] = {qkv, z};
         matmulGroup(ws, h, ys, n);
     }
+    fq8_slot = 0;
     out_h16 = false;
+    q4prof::gdnSub(stream, q4prof::gdn_proj_in);
     if (ops::gdnFusable(fused(n), matShape(g.beta), matShape(g.alpha), gs, k)) {
         const u32 nh = cfg.n_v_heads;
         const u32 n_seg = bplan ? static_cast<u32>(bplan->segs.size()) : 1;
@@ -266,6 +288,7 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
                         segs_c);
         }
         mark(OpClass::gdn_prep);
+        q4prof::gdnSub(stream, q4prof::gdn_gates);
         const float scale_g = 1.0f / std::sqrt(static_cast<float>(cfg.d_state));
         const GdnSegs segs_s = bplan ? gdnSegsBatch(*bplan, i, false) : gdnSegsSingle(i, false, n);
         hip::launch(lf.step, D(nh, n_seg), D(512), 0, stream, conv_out, alpha, beta, z, g.norm, gdn_out, xq, xd, I(cfg.n_k_heads),
@@ -274,6 +297,7 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
         xq_n = n;
         x16_src = 0;
         mark(OpClass::gdn_rec);
+        q4prof::gdnSub(stream, q4prof::gdn_scan);
     } else {
         const u32 nh = n * cfg.n_v_heads;
         const ops::GdnGates gt = ops::chooseGdnGates(gdn_in2, bap, k);
@@ -295,6 +319,7 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
             matmul(g.alpha, h, alpha, n, false);
             hip::launch(k.gdn_gates, D((nh + 63) / 64), D(64), 0, stream, beta, alpha, g.dt, g.a, I(nh), I(cfg.n_v_heads));
         }
+        q4prof::gdnSub(stream, q4prof::gdn_gates);
         const ops::GdnConvPlan cv = ops::chooseGdnConv(!psegs.empty(), gdn_h16, n, gs, nf().act_fuse, k);
         if (cv.conv == ops::GdnConv::seg_h16) {
             // the solo f16 conv kernels per segment (segmented == solo bitwise)
@@ -335,10 +360,12 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
         } else {
             hip::launch(k.gdn_conv_seq, D((ch + 255) / 256), D(256), 0, stream, qkv, conv_state[i], g.conv, conv_out, I(ch), I(n));
         }
+        q4prof::gdnSub(stream, q4prof::gdn_conv);
         // q and k heads are contiguous at the front of each token's conv row
         if (cv.l2norm)
             hip::launch(k.l2norm, D(2 * cfg.n_k_heads, n), D(128), 0, stream, conv_out, I(cfg.d_state), I(cfg.d_state), I(ch), cfg.eps);
         mark(OpClass::gdn_prep);
+        q4prof::gdnSub(stream, q4prof::gdn_l2);
         const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.d_state));
         if (!psegs.empty()) {
             for (const PRows& ps : psegs) {
@@ -355,6 +382,7 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
                         snap_rows > 0 ? snap_ssm[0][i] : u64(0), i32(0));
         }
         mark(OpClass::gdn_rec);
+        q4prof::gdnSub(stream, q4prof::gdn_scan);
         // gated norm straight into the out-proj GEMM input when possible
         const ops::GdnNormPlan gn = ops::chooseGdnGatedNorm(matShape(g.out), n, gs, gdn_h16, nf().act_fuse, nf().g8t, matmulFlags(), k);
         if (gn.f != nullptr) {
@@ -369,8 +397,12 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
             x16_src = 0;
         }
         mark(OpClass::gdn_norm);
+        q4prof::gdnSub(stream, q4prof::gdn_norm);
     }
+    fq8_slot = gdn_fq8_mode;
     matmul(g.out, gdn_out, x, n, true);
+    fq8_slot = 0;
+    q4prof::gdnSub(stream, q4prof::gdn_proj_out);
 }
 
 }  // namespace whirl::qwen35
