@@ -288,6 +288,10 @@
    "forward.dispatch"
   ],
   [
+   "forward.ffn",
+   "forward.q4prof"
+  ],
+  [
    "forward.gdn",
    "forward.dispatch"
   ],

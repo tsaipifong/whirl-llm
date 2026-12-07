@@ -101,6 +101,8 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"DQ4_SPLITS", &S::dq4_splits},  // v0252-8sq5 (measured split table)
     {"FAST_KVQ8H", &S::fast_kvq8h},  // v0252-8sq4 (fallback, Model::load)
     {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
+    {"MOEP_MIXED", &S::moep_mixed},  // v0252-qwen4-prefill (tune.cpp numericsTarget: moep on a mixed-expert file)
+    {"HC_TUNE", &S::hc_tune},  // v0252-qwen4-prefill (loader.cpp Model::hcTuneMats: the HC mixer GEMMs tuned)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

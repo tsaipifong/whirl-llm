@@ -867,6 +867,11 @@ struct MoeKernels {
     // v0252-8sdet round 3: the fused-dequant twin gemm_moepfqdi_<v> (moe_prefill_fq.hip; null where gemm_moepfqdn_<v> is null)
     std::array<F, kMoepDnN> moep_fq_di{};
     F moe_fix_zero{};
+    // v0252-qwen4-prefill c5 (optional, gfx1151): the Q8_0 expert twins gemm_moepgu_<v>_q8_0 / gemm_moepdn_<v>_q8_0 /
+    // gemm_moepdh_<v>_q8_0. ops::chooseMoe takes a Q8_0 layer to moep only from a table whose moep_gu / moep_dn /
+    // moep_dh ARE these (Context's Q8_0 view, forward/ffn.cpp): the base table keeps refusing non-MXFP4 experts.
+    std::array<F, kMoepGuN> moep_gu_q8{};
+    std::array<F, kMoepDnN> moep_dn_q8{}, moep_dh_q8{};
     // v0252-f5 moeskip (optional, fast; kernels/moe_skip.hip, kernels/gfx1151/moe_skip.hip, kernels/shared/moe_skip.h)
     F moe_topk_skip{}, moe_skip_apply{}, moe_route_skip{}, moe_combine_skip{};  // both code objects
     F moe_gu_skip_mx{}, moe_down_skip_mx{};    // generic MXFP4 decode experts (moe_gu_skip_mxfp4 / moe_down_skip_mxfp4), both
@@ -928,6 +933,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-hcgpu, gfx1151 object only, kernels/gfx1151/hc_rows.hip): the qwen4exp hyper-connection kernels
     // (Context::runHc, forward/hc.cpp; null: a qwen4exp forward refuses with HcUnsupported)
     F hc_comb_norm{}, hc_lo{}, hc_gate_mean{};
+    // optional (v0252-qwen4-prefill, gfx1151 object only): hc_comb_norm + the f16 copy of the norm (prefill; null: f32_to_f16)
+    F hc_comb_norm_h{};
+    F hc_up_gm_q8_0{};  // v0252-qwen4-prefill c4 (gfx1151 only): HC up GEMM (Q8_0) + gate-mean epilogue
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

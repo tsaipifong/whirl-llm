@@ -548,6 +548,28 @@ bool Model::setDraftVocab(std::span<const u32> vocab_ids) {
     return true;
 }
 
+// v0252-qwen4-prefill (PLAN V1-175): before this, the HC mixers' GEMMs (down_inject 260 x 8192, up 8192 x 256 on the C5 file)
+// ran tune choice 0 at every batch (they are not in tuneMats); every choice computes the same bits (autotuneGemm), so tuning
+// them changes only which kernel runs. WHIRL_HC_TUNE=0: none (the previous plan; the tune cache then needs no HC lines).
+std::vector<Mat*> Model::hcTuneMats() {
+    std::vector<Mat*> out;
+    const auto env_p = whirl::config::snapshotOf(*this);  // the load's (arch025-N1)
+    if (env_p->hc_tune && *env_p->hc_tune == "0") return out;
+    auto mixer = [&out](HcMixW& w) {
+        for (Mat* m : {&w.down, &w.down_inject, &w.inject, &w.up})
+            if (m->ptr != 0) out.push_back(m);
+    };
+    for (HcLayerW& H : hc_layers) {
+        mixer(H.attn);
+        mixer(H.ffn);
+    }
+    if (mtp && mtp->q4) {
+        mixer(mtp->hc.attn);
+        mixer(mtp->hc.ffn);
+    }
+    return out;
+}
+
 std::vector<Mat*> Model::tuneMats(Layer& L) {
     std::vector<Mat*> out;
     if (L.kind == LayerKind::attn) {

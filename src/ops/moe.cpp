@@ -51,8 +51,13 @@ bool moepOk(const MoeProblem& p, const MoeFlags& f, const kernels::MoeKernels& k
     if (k.moep_gu[f.moep_gu] == nullptr || k.moep_dn[f.moep_dn] == nullptr || k.moe_tiles == nullptr) return false;
     // the gate + up list goes into the 64-token tile buffer: its bn must be >= 64; the down list into moe_route's
     // (sized for bn 32)
-    return p.gate_ty == GgmlType::mxfp4 && p.up_ty == GgmlType::mxfp4 && p.down_ty == GgmlType::mxfp4 && p.gate_rb == p.up_rb && p.tiles64_buf &&
-           kernels::kMoepGu[f.moep_gu].bn >= 64 && kernels::kMoepDn[f.moep_dn].bn >= 32;
+    // v0252-qwen4-prefill c5: Q8_0 experts only from a Q8_0 view (its moep_gu / moep_dn are the _q8_0 twins); MXFP4 experts
+    // never from one (a view's moep tables decode Q8_0)
+    const bool q8_view = k.moep_gu[f.moep_gu] == k.moep_gu_q8[f.moep_gu] && k.moep_dn[f.moep_dn] == k.moep_dn_q8[f.moep_dn];
+    const bool mx = p.gate_ty == GgmlType::mxfp4 && p.up_ty == GgmlType::mxfp4 && p.down_ty == GgmlType::mxfp4 && !q8_view;
+    const bool q8 = p.gate_ty == GgmlType::q8_0 && p.up_ty == GgmlType::q8_0 && p.down_ty == GgmlType::q8_0 && q8_view;
+    return (mx || q8) && p.gate_rb == p.up_rb && p.tiles64_buf && kernels::kMoepGu[f.moep_gu].bn >= 64 &&
+           kernels::kMoepDn[f.moep_dn].bn >= 32;
 }
 // v0252-f5 (moeskip, feat027-moeskip-r1 4b6474b as NEW entry points; DISCOVERY v4 rule 3.0-1): the block drops slots only
 // when the flag is on (fast; never with prec_dec, whose precise decode experts have no -1 twin), the experts are MXFP4 (the

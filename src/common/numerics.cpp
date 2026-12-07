@@ -450,10 +450,14 @@ std::uint32_t srvU32(const Raw& v, std::uint32_t def) {
 // v0252-b5 round 3 (PLAN V1-95 / V1-94, item (d)): the gfx1151 FAST plan takes 3 as well (fast prefill +1.05..+1.61 %
 // +-0.80) - where moeskip is off: this function is the mode's combine WITHOUT moeskip; loadOverrides replaces it by
 // moepCombMoeSkip when the fast plan runs moeskip (the default for MXFP4 MoE models since round 3, PLAN V1-116).
+// v0252-qwen4-prefill (PLAN V1-175): the 8060S moep prefill plan's MXFP4 condition - every MoE layer, or (a mixed file,
+// Target::moe_mxfp4_some) some of them: ops::chooseMoe takes the moep GEMMs per layer only where the experts are MXFP4
+bool moepMx(const Target& t) { return t.moe_mxfp4 || t.moe_mxfp4_some; }
+
 std::uint32_t moepCombDefault(const Request& r, const Target& t) {
     const bool h16 = r.has(Item::h16);
     if (t.gfx1151) {
-        if (!t.moe_mxfp4) return 0u;
+        if (!moepMx(t)) return 0u;
         return r.mode != Mode::precise && h16 ? 3u : kernels::kMoepDefault.comb;
     }
     return t.moe_mxfp4 && h16 ? 3u : 0u;
@@ -480,7 +484,7 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // v0251-a7port: the Radeon 8060S MoE prefill expert GEMMs (feat026-moep) by default on the gfx1151 code object with
     // MXFP4 routed experts, every mode (bit-identical: kt moemx, golden); ops::chooseMoe still needs the kernels in the
     // code object and falls back to the fused_gu path without them. Everything else: off, as before.
-    if (t.gfx1151 && t.moe_mxfp4) {
+    if (t.gfx1151 && moepMx(t)) {
         F.moep_gu = static_cast<std::uint32_t>(kernels::kMoepDefault.gu) + 1;
         F.moep_dn = static_cast<std::uint32_t>(kernels::kMoepDefault.dn) + 1;
     }
@@ -504,7 +508,7 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // card's moep plan (gfx1151, MXFP4 routed experts); ops::chooseMoe takes it per forward from bn tokens per expert. Every
     // moep gate + up variant stores the same bits (kt moemx), so WHIRL_MOEP_GUW names a variant in any mode ("0", "" or an
     // unknown name = off), as WHIRL_MOEP_GU does
-    if (t.gfx1151 && t.moe_mxfp4 && r.mode != Mode::precise) F.moep_guw = t.moep_guw_profile;
+    if (t.gfx1151 && moepMx(t) && r.mode != Mode::precise) F.moep_guw = t.moep_guw_profile;
     if (e.moep_guw) {
         F.moep_guw = 0;
         for (int i = 0; i < kernels::kMoepGuN; ++i)
@@ -520,11 +524,11 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // WHIRL_MOEP_GUW: MOEP_DHS / MOEP_FQ "0" / "" = off (the previous kernels: the reference arm of later screens), any
     // other value on; MOEP_DNA a kMoepDn name ("0", "", unknown = off). ops::chooseMoe uses each only where its kernel
     // exists and its path is taken.
-    if (t.gfx1151 && t.moe_mxfp4) {
+    if (t.gfx1151 && moepMx(t)) {
         F.moep_fq = t.moep_fq_profile;
         if (r.mode != Mode::precise) F.moep_dhs = t.moep_dhs_profile;
     }
-    if (t.gfx1151 && t.moe_mxfp4 && r.mode == Mode::fast) F.moep_dna = t.moep_dna_profile;
+    if (t.gfx1151 && moepMx(t) && r.mode == Mode::fast) F.moep_dna = t.moep_dna_profile;
     auto onOff = [](const Raw& v) { return !v->empty() && *v != "0"; };
     if (e.moep_dhs) F.moep_dhs = onOff(e.moep_dhs);
     if (e.moep_fq) F.moep_fq = onOff(e.moep_fq);

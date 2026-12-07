@@ -1273,6 +1273,21 @@ static void testMoepDefault() {
     tq.moe_mxfp4 = false;
     NCHECK(fl(tq, "balance", {}).moep_gu == 0 && fl(tq, "balance", {}).moep_dn == 0 && fl(tq, "balance", {}).moep_comb == 0,
            "8060s, non-MXFP4 experts: off");
+    // v0252-qwen4-prefill (PLAN V1-175): a mixed file - the first MoE layer's experts are not MXFP4 but other layers' are (the
+    // Qwen4 C5 file: Q8_0 edge layers, MXFP4 middle): the moep defaults of an all-MXFP4 file (ops::chooseMoe still takes the
+    // moep GEMMs only in the layers whose three expert tensors are MXFP4); moeskip stays off (moe_mxfp4 false), so fast takes
+    // the non-skip combine (3 with h16); WHIRL_MOEP_MIXED=0 (tune.cpp numericsTarget) leaves moe_mxfp4_some false = off as above.
+    nu::Target tm = tq;
+    tm.moe_mxfp4_some = true;
+    for (const char* mode : {"precise", "balance", "fast"}) {
+        const nu::Flags a = fl(tm, mode, {}), b = fl(t8, mode, {});
+        const bool fast = std::string_view(mode) == "fast";
+        NCHECK(a.moep_gu == b.moep_gu && a.moep_dn == b.moep_dn && a.moep_gu != 0 && a.moep_dn != 0, "8060s mixed experts {}: moep gu {} dn {} (want {} {})",
+               mode, a.moep_gu, a.moep_dn, b.moep_gu, b.moep_dn);
+        NCHECK(a.moep_comb == (fast ? 3u : b.moep_comb), "8060s mixed experts {}: comb {}", mode, a.moep_comb);
+        NCHECK(a.moep_fq == b.moep_fq && a.moep_dhs == b.moep_dhs && a.moep_guw == b.moep_guw, "8060s mixed experts {}: fq / dhs / guw as all-MXFP4", mode);
+        NCHECK(a.moep_dna == (fast ? b.moep_dna : 0u) && a.moe_skip_thr <= 0.f, "8060s mixed experts {}: dna as all-MXFP4, no moeskip", mode);
+    }
 }
 
 // v0251-a7pol (B26-41): WHIRL_MOEP_COMB by the MODE (owner mode standard 2026-10-26), in the bug-fastonly refusal form:
