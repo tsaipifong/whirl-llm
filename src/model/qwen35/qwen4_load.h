@@ -55,8 +55,9 @@ inline void tableCheck(const ngram::Choice& c, const ngram::TableInfo& t) {
 
 // The context this build can run: requested tokens capped at qsa::denseLimit(cfg) on a QSA model (0 = the server's
 // "allocate later" stays 0). note: set to a load-log line when the cap lowered the request.
-inline std::uint32_t ctxCap(const Config& c, std::uint32_t req, std::string* note = nullptr) {
-    if (!qsa::qsaPath(c) || req == 0) return req;
+// v0252-qwen4-sparse (PLAN V1-166): sparse = WHIRL_QSA_SPARSE=1, the block-sparse path past the limit: no cap.
+inline std::uint32_t ctxCap(const Config& c, std::uint32_t req, std::string* note = nullptr, bool sparse = false) {
+    if (!qsa::qsaPath(c) || req == 0 || sparse) return req;
     const std::uint32_t lim = qsa::denseLimit(c);
     if (req <= lim) return req;
     if (note)

@@ -101,6 +101,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"DQ4_SPLITS", &S::dq4_splits},  // v0252-8sq5 (measured split table)
     {"FAST_KVQ8H", &S::fast_kvq8h},  // v0252-8sq4 (fallback, Model::load)
     {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
+    {"QSA_SPARSE", &S::qsa_sparse},  // v0252-qwen4-sparse (qwen4exp block-sparse QSA past 2051 tokens)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

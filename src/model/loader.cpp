@@ -200,7 +200,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
                                    gguf::typeName(q4_table->table.info().type), q4_table->table.info().rows);
         }
         std::string cap_note;
-        max_ctx_req = q4load::ctxCap(cfg, max_ctx_req, &cap_note);
+        max_ctx_req = q4load::ctxCap(cfg, max_ctx_req, &cap_note, env.qsa_sparse && *env.qsa_sparse == "1");  // v0252-qwen4-sparse
         q4_note += cap_note;
     }
     // integrated GPU (Radeon 8060S): the weights, buffers and a minimal KV cache must fit the BIOS

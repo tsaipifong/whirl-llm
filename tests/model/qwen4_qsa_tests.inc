@@ -444,3 +444,193 @@ void testQwen4Qsa() {
         }
     }
 }
+
+// v0252-qwen4-sparse (PLAN V1-166): the QSA kernels past the dense limit (kernels/gfx1151/qsa.hip) through their host twins
+// (kernels/shared/qsa_rows.h), against the CPU reference whirl/qsa.h:
+//  8a. qsr_select_host (the kernel's threshold + ascending emission) == qsa::selectedCells, cell for cell, for random
+//      scores, scores with many ties (the lower block wins), at the limit and far past it, tiny and real budgets.
+//  8b. qsr_n_sel == the selection's size; the pooled key and the score built from the twins are bit-identical to
+//      qsa::poolKey / qsa::score (the kernels keep the order; only powf / cosf / sinf of the device may differ).
+//  8c. the kernel's attention algebra (chunks of 32 cells, online softmax, split ranges merged as attn_combine) against
+//      a double softmax over exactly the selected cells (the masked dense attention of llama.cpp), within 2e-5.
+//  8d. q4load::ctxCap keeps the request when the sparse path is on (WHIRL_QSA_SPARSE=1).
+#include "../../kernels/shared/qsa_rows.h"
+#include "model/qwen35/qwen4_load.h"  // 8d (q4load::ctxCap)
+
+#include <random>
+
+namespace qsa_sparse_test {
+
+// the qsa_attn_impl + attn_combine algebra for one query head over cells[0, n), ns splits
+double attnTwin(const std::vector<float>& q, const std::vector<std::vector<float>>& K, const std::vector<std::vector<float>>& V,
+                const std::vector<int>& cells, int ns, int d_out, float scale) {
+    const int n = static_cast<int>(cells.size()), per = (n + ns - 1) / ns;
+    std::vector<float> m(ns, -INFINITY), l(ns, 0.f), acc(ns, 0.f);
+    for (int sp = 0; sp < ns; ++sp) {
+        const int j0 = sp * per, j1 = std::min(n, j0 + per);
+        for (int c0 = j0; c0 < j1; c0 += 32) {
+            const int mm = std::min(32, j1 - c0);
+            float sc[32];
+            for (int ci = 0; ci < mm; ++ci) {
+                float dot = 0.f;
+                const std::vector<float>& k = K[cells[c0 + ci]];
+                for (std::size_t e = 0; e < q.size(); ++e) dot += q[e] * k[e];
+                sc[ci] = dot * scale;
+            }
+            float mx = m[sp];
+            for (int ci = 0; ci < mm; ++ci) mx = std::max(mx, sc[ci]);
+            const float f = m[sp] == -INFINITY ? 0.f : std::exp(m[sp] - mx);
+            float ll = l[sp] * f;
+            for (int ci = 0; ci < mm; ++ci) {
+                sc[ci] = std::exp(sc[ci] - mx);
+                ll += sc[ci];
+            }
+            m[sp] = mx;
+            l[sp] = ll;
+            float a = acc[sp] * f;
+            for (int ci = 0; ci < mm; ++ci) a += sc[ci] * V[cells[c0 + ci]][d_out];
+            acc[sp] = a;
+        }
+    }
+    float M = -INFINITY;
+    for (int sp = 0; sp < ns; ++sp) M = std::max(M, m[sp]);
+    float L = 0.f, A = 0.f;
+    for (int sp = 0; sp < ns; ++sp)
+        if (m[sp] > -INFINITY) {
+            L += std::exp(m[sp] - M) * l[sp];
+            A += std::exp(m[sp] - M) * acc[sp];
+        }
+    return A / L;
+}
+
+}  // namespace qsa_sparse_test
+
+void testQwen4QsaSparse() {
+    // 8a / 8b. selection
+    {
+        std::mt19937 rng(1207);
+        bool ok = true, nsel_ok = true;
+        int cases = 0;
+        const std::uint32_t c = 4;
+        for (const std::uint32_t budget : {2u, 8u, 512u}) {
+            const std::uint32_t lim = c * budget + c - 1;
+            std::vector<std::uint32_t> ranks = {0, 3, lim - 1, lim, lim + 1, lim + 2, lim + 5, lim + 4 * budget + 2, 4 * lim + 3};
+            for (int k = 0; k < 6; ++k) ranks.push_back(static_cast<std::uint32_t>(rng() % (6 * lim)));
+            for (const std::uint32_t r : ranks)
+                for (int kind = 0; kind < 3; ++kind) {
+                    const std::uint32_t nv = (r + 1) / c;
+                    std::vector<float> s(nv);
+                    for (std::uint32_t b = 0; b < nv; ++b) {
+                        if (kind == 0) s[b] = std::uniform_real_distribution<float>(0.f, 10.f)(rng);
+                        if (kind == 1) s[b] = static_cast<float>(rng() % 5);  // many ties
+                        if (kind == 2) s[b] = (b % 3 == 0) ? 0.0f : -0.0f + static_cast<float>(rng() % 2) * 0.5f;  // +0 / -0 / ties
+                    }
+                    const std::vector<std::uint32_t> want = whirl::qsa::selectedCells(r, c, s, budget);
+                    std::vector<int> got(static_cast<std::size_t>(budget) * c + c + r + 1);
+                    const int n = qsr_select_host(s.data(), static_cast<int>(r), static_cast<int>(c), static_cast<int>(budget), got.data());
+                    bool same = n == static_cast<int>(want.size());
+                    for (int j = 0; same && j < n; ++j) same = got[j] == static_cast<int>(want[j]);
+                    if (!same && ok) std::printf("  qsa select twin differs: budget %u rank %u kind %d (got %d cells, want %zu)\n", budget, r, kind, n, want.size());
+                    ok = ok && same;
+                    nsel_ok = nsel_ok && qsr_n_sel(static_cast<int>(r), static_cast<int>(c), static_cast<int>(budget)) == static_cast<int>(want.size());
+                    ++cases;
+                }
+        }
+        check(ok, "qsa sparse: the top-k kernel's twin (threshold + ascending emission) == qsa::selectedCells (random, ties, +-0, around and past the limit)");
+        check(nsel_ok, "qsa sparse: qsr_n_sel == the selection's size");
+        std::printf("  qsa sparse: %d selection cases\n", cases);
+    }
+    // 8b. pooled key and score twins, bit for bit
+    {
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        const std::uint32_t D = 128, c = 4, H = 4, n_rot = 64;
+        const float eps = 1e-6f, base = 1e7f;
+        std::vector<float> raw(static_cast<std::size_t>(c) * 2 * D), kn(D), qn(D);
+        for (float& v : raw) v = nd(rng);
+        for (float& v : kn) v = 1.0f + 0.1f * nd(rng);
+        for (float& v : qn) v = 1.0f + 0.1f * nd(rng);
+        bool ok = true;
+        for (const std::int32_t first : {0, 4, 2048, 32764, 131068}) {
+            std::vector<float> want(D);
+            whirl::qsa::poolKey(raw.data(), 2 * D, c, D, kn.data(), eps, first, whirl::qsa::Rope{n_rot, base}, want.data());
+            std::vector<float> v(D), got(D);
+            for (std::uint32_t e = 0; e < D; ++e) v[e] = qsr_pool_mean(raw.data(), 2 * D, static_cast<int>(c), static_cast<int>(e));
+            float ss = 0.f;
+            for (std::uint32_t e = 0; e < D; ++e) ss += v[e] * v[e];
+            const float scl = qsr_norm_scale(ss, static_cast<int>(D), eps);
+            for (std::uint32_t e = 0; e < D; ++e) v[e] = v[e] * scl * kn[e];
+            got = v;
+            for (std::uint32_t i = 0; i < n_rot / 2; ++i) {
+                const float th = qsr_theta(first, static_cast<int>(i), static_cast<int>(n_rot), base);
+                const float a = v[i], b = v[i + n_rot / 2];
+                got[i] = a * std::cos(th) - b * std::sin(th);
+                got[i + n_rot / 2] = a * std::sin(th) + b * std::cos(th);
+            }
+            ok = ok && std::memcmp(got.data(), want.data(), D * 4) == 0;
+            // score: the kernel's head loop == qsa::score
+            std::vector<float> q(static_cast<std::size_t>(H) * D);
+            for (float& x : q) x = nd(rng);
+            float s = 0.f;
+            for (std::uint32_t h = 0; h < H; ++h) s += qsr_head_score(q.data() + static_cast<std::size_t>(h) * D, want.data(), static_cast<int>(D));
+            const float sr = whirl::qsa::score(q.data(), H, D, want.data());
+            ok = ok && std::memcmp(&s, &sr, 4) == 0;
+        }
+        check(ok, "qsa sparse: pooled key and score built from the kernel twins == qsa::poolKey / qsa::score, bit for bit");
+    }
+    // 8c. attention algebra vs a double softmax over the selected cells
+    {
+        std::mt19937 rng(11);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        const int hd = 32, ncell = 3000;
+        std::vector<std::vector<float>> K(ncell, std::vector<float>(hd)), V(ncell, std::vector<float>(hd));
+        for (auto& r : K)
+            for (float& x : r) x = nd(rng);
+        for (auto& r : V)
+            for (float& x : r) x = nd(rng);
+        std::vector<float> q(hd);
+        for (float& x : q) x = nd(rng);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        bool ok = true;
+        double worst = 0;
+        for (const int nsel : {1, 31, 33, 2051, 2048}) {
+            std::vector<int> cells(nsel);
+            for (int j = 0; j < nsel; ++j) cells[j] = (j * 7 + 3) % ncell;
+            std::sort(cells.begin(), cells.end());
+            cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+            for (const int ns : {1, 2, 32}) {
+                for (int d = 0; d < hd; d += 7) {
+                    double mx = -1e300;
+                    std::vector<double> sc(cells.size());
+                    for (std::size_t j = 0; j < cells.size(); ++j) {
+                        double dot = 0;
+                        for (int e = 0; e < hd; ++e) dot += static_cast<double>(q[e]) * K[cells[j]][e];
+                        sc[j] = dot * scale;
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double L = 0, A = 0;
+                    for (std::size_t j = 0; j < cells.size(); ++j) {
+                        const double p = std::exp(sc[j] - mx);
+                        L += p;
+                        A += p * V[cells[j]][d];
+                    }
+                    const double want = A / L, got = qsa_sparse_test::attnTwin(q, K, V, cells, ns, d, scale);
+                    worst = std::max(worst, std::fabs(got - want));
+                    ok = ok && hc_test::close(got, want, 2e-5);
+                }
+            }
+        }
+        std::printf("  qsa sparse: attention twin vs double softmax over the selection: max |diff| %.3g\n", worst);
+        check(ok, "qsa sparse: chunked online softmax + split merge == softmax over exactly the selected cells (2e-5)");
+    }
+    // 8d. the context cap with the sparse path on
+    {
+        whirl::qwen35::Config big;
+        big.q4.qsa = true;
+        big.q4.compress = 4;
+        big.q4.idx_top_k = 2048;
+        std::string note;
+        check(whirl::qwen35::q4load::ctxCap(big, 32768, &note, true) == 32768 && note.empty(), "qsa sparse: ctxCap keeps 32768 with the sparse path on");
+        check(whirl::qwen35::q4load::ctxCap(big, 32768, &note, false) == 2051, "qsa sparse: ctxCap still caps at 2051 with it off");
+    }
+}
