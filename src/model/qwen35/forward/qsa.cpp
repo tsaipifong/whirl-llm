@@ -19,11 +19,17 @@
 // design until V1-166. v0252-qwen4-dgraph: in a captured decode token (forward/hc.cpp decodeStepHc) the raw keys go
 // to per-layer deferred rows on the device and the host pooling runs at the next host step (qsaDeferred, below).
 
+// v0252-qwen4-sparse (PLAN V1-166): with WHIRL_QSA_SPARSE=1 a sequence may run past the limit: the indexer cache holds
+// max_ctx rows (qsaRows), and a forward with a row past the limit runs the block-sparse path at the end of this file
+// (qsaSparseAttn: kernels/gfx1151/qsa.hip). Forwards within the limit are unchanged. Without the switch: as above.
+
 #include "../forward_internal.h"
 
 #include "whirl/qsa.h"
 
 #include "q4prof.h"  // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
+
+#include <cstdio>  // v0252-qwen4-sparse: WHIRL_QSA_DUMPSEL
 
 namespace whirl::qwen35 {
 
@@ -50,7 +56,7 @@ Context::QsaSeqCache& Context::qsaSeq(u32 s) {
     if (qsab.seqs.size() <= s) qsab.seqs.resize(static_cast<std::size_t>(s) + 1);
     QsaSeqCache& c = qsab.seqs[s];
     if (c.dev == 0) {
-        const qsa::CacheGeom g{cfg.q4.idx_dim, cfg.q4.compress, qsa::denseLimit(cfg)};
+        const qsa::CacheGeom g{cfg.q4.idx_dim, cfg.q4.compress, qsaRows()};
         const u64 floats = static_cast<u64>(qsab.n_slots) * g.floats();
         c.dev = allocZero(floats * 4);
         c.host.assign(static_cast<std::size_t>(floats), 0.0f);
@@ -82,7 +88,8 @@ void Context::qsaBegin(u32 n) {
     }
     std::int64_t top = 0;
     for (u32 t = 0; t < n; ++t) top = std::max<std::int64_t>(top, static_cast<std::int64_t>(qsab.h_pos[t]) + 1);
-    if (const std::string why = qsa::contextRefusal(cfg, static_cast<u64>(top)); !why.empty()) throw ModelError("QsaContextLimit", why);
+    // v0252-qwen4-sparse: past the dense limit the block-sparse path when it is available, else the refusal as before
+    qsab.sparse_fwd = qsaSparseNeeded(static_cast<u64>(top));
 }
 
 // One attention layer of a QSA model: the indexer cache write, then the dense attention (equal to QSA up to the limit).
@@ -90,7 +97,7 @@ void Context::qsaAttn(std::size_t i, u32 n) {
     if (qsa_layers.size() != layers.size() || qsa_layers[i].k_proj.ptr == 0) throw ModelError("QsaUnsupported", "indexer weights not bound");
     qsaEnsure();
     const u32 D = cfg.q4.idx_dim;
-    const qsa::CacheGeom g{D, cfg.q4.compress, qsa::denseLimit(cfg)};
+    const qsa::CacheGeom g{D, cfg.q4.compress, qsaRows()};
     const qsa::Rope rope{cfg.n_rot, cfg.rope_base};
     const std::size_t slot_floats = g.floats() * static_cast<std::size_t>(qsab.slot[i]);
     if (hcg.capturing) {
@@ -98,6 +105,11 @@ void Context::qsaAttn(std::size_t i, u32 n) {
         // step (qsaDeferred); the attention below reads nothing of the indexer cache
         if (n != 1 || qsab.kd_cur == 0) throw ModelError("QsaUnsupported", "captured QSA forward without its deferred rows");
         matmul(qsa_layers[i].k_proj, h, qsab.kd_cur + static_cast<u64>(qsab.slot[i]) * D * 4, 1, false);
+        if (qsab.sparse_fwd) {  // v0252-qwen4-sparse: this token's row into the device cache (pooled there), then sparse attention
+            qsaDevRows(i, 1, qsab.kd_cur + static_cast<u64>(qsab.slot[i]) * D * 4, D);
+            qsaSparseAttn(i, n);
+            return;
+        }
         mark(OpClass::attn);
         attnBlock(layers[i].attn, kvLayer(i), n);
         return;
@@ -113,6 +125,13 @@ void Context::qsaAttn(std::size_t i, u32 n) {
         matmul(qsa_layers[i].k_proj, h, qsab.kr + static_cast<u64>(qsab.slot[i]) * max_small_batch * D * 4, n, false);
         qsab.kr_n = n;
         qsab.kr_pend = true;
+        if (qsab.sparse_fwd) {  // v0252-qwen4-sparse: the rows into the device cache now (the host pooling still follows)
+            qsaDevRows(i, n, qsab.kr + static_cast<u64>(qsab.slot[i]) * max_small_batch * D * 4, D);
+            mark(OpClass::attn);
+            q4prof::lap(stream, q4prof::qsa_idx);
+            qsaSparseAttn(i, n);
+            return;
+        }
         mark(OpClass::attn);
         q4prof::lap(stream, q4prof::qsa_idx);
         attnBlock(layers[i].attn, kvLayer(i), n);
@@ -142,6 +161,10 @@ void Context::qsaAttn(std::size_t i, u32 n) {
     }
     mark(OpClass::attn);
     q4prof::lap(stream, q4prof::qsa_idx);
+    if (qsab.sparse_fwd) {  // v0252-qwen4-sparse: the cache rows of this forward are on the device (synchronous upload above)
+        qsaSparseAttn(i, n);
+        return;
+    }
     attnBlock(layers[i].attn, kvLayer(i), n);
 }
 
@@ -156,7 +179,7 @@ void Context::qsaDeferEnsure() {
     if (qsab.kd_cur != 0) return;
     const u32 D = cfg.q4.idx_dim;
     const u64 S = std::max<u32>(qsab.n_slots, 1);
-    const qsa::CacheGeom g{D, cfg.q4.compress, qsa::denseLimit(cfg)};
+    const qsa::CacheGeom g{D, cfg.q4.compress, qsaRows()};
     qsab.kd_cur = allocZero(S * D * 4);
     qsab.kd_prev = allocZero(S * D * 4);
     qsab.pos_cur = allocZero(4);
@@ -173,7 +196,7 @@ void Context::qsaDeferred(bool prev) {
     if (!pend) return;
     pend = false;
     const u32 D = cfg.q4.idx_dim;
-    const qsa::CacheGeom g{D, cfg.q4.compress, qsa::denseLimit(cfg)};
+    const qsa::CacheGeom g{D, cfg.q4.compress, qsaRows()};
     const qsa::Rope rope{cfg.n_rot, cfg.rope_base};
     const u32 s = prev ? qsab.seq_prev : qsab.seq_cur;
     auto* base = static_cast<unsigned char*>(qsab.pin.get());
@@ -207,7 +230,7 @@ void Context::qsaRowsPool() {
     qsab.kr_pend = false;
     const u32 n = qsab.kr_n;
     const u32 D = cfg.q4.idx_dim;
-    const qsa::CacheGeom g{D, cfg.q4.compress, qsa::denseLimit(cfg)};
+    const qsa::CacheGeom g{D, cfg.q4.compress, qsaRows()};
     const qsa::Rope rope{cfg.n_rot, cfg.rope_base};
     const u64 S = std::max<u32>(qsab.n_slots, 1);
     auto* pin_k = static_cast<float*>(qsab.pin_rows.get());
@@ -251,6 +274,216 @@ void Context::qsaFlush() {
     qsaRowsPool();
     qsaDeferred(true);
     qsaDeferred(false);
+}
+
+// ---------------------------------------------------------------------------
+// v0252-qwen4-sparse (PLAN V1-166): QSA past the dense limit. A forward whose last row lies past qsa::denseLimit (2051
+// tokens for Qwen4-35B-A3B) runs, per QSA layer: the q / k / v projections and the K / V store (attnBlock with
+// attn_kv_only), the indexer query (q_proj), then per chunk of kSpRows rows qsa_score (every visible block's score),
+// qsa_topk (the budget best blocks + the tail cells) and qsa_attn_* (attention over those cells of the paged KV),
+// attn_combine (the existing merge + sigmoid gate) and the o projection. Below the limit nothing here runs (the dense
+// attnBlock, bit for bit as before). The decode graph captures the same launches (fixed shapes, lengths from pos_buf).
+// WHIRL_QSA_SPARSE=1 turns the path on (default off until its screen is read); off, a longer sequence is refused as before.
+
+namespace {
+constexpr u32 kSpRows = 64;     // rows per score / top-k / attention chunk (the scores scratch is kSpRows x max_blocks)
+constexpr u32 kSpUnits = 128;   // rows x splits of the attention partials
+int kvKernelFormat(KvFormat f) {
+    switch (f) {
+        case KvFormat::f16: return 0;
+        case KvFormat::q8:
+        case KvFormat::q8h: return 1;
+        case KvFormat::q8v: return 2;
+        case KvFormat::q4: return 3;
+    }
+    return -1;
+}
+}  // namespace
+
+std::uint32_t Context::qsaRows() {
+    if (qsab.rows != 0) return qsab.rows;
+    const u32 lim = qsa::denseLimit(cfg);
+    u32 r = lim;
+    if (qsaSparseReady()) {
+        const u32 c = std::max<u32>(cfg.q4.compress, 1);
+        r = std::max<u32>(max_ctx, lim + 1);
+        r = (r + c - 1) / c * c;
+    }
+    qsab.rows = r;
+    return r;
+}
+
+// The sparse path exists on this build / model / mode (the switch, the kernels, the shapes the kernels are written for);
+// its scratch is allocated here (before any capture).
+bool Context::qsaSparseReady() {
+    if (qsab.sparse_env < 0) {
+        const auto v = platform::env::get("WHIRL_QSA_SPARSE");
+        qsab.sparse_env = (v && *v == "1") ? 1 : 0;
+    }
+    if (qsab.sparse_env != 1 || !qsa::qsaPath(cfg)) return false;
+    const int fmt = kvKernelFormat(kv_fmt);
+    if (k.qsa_kstore == nullptr || k.qsa_kpool == nullptr || k.qsa_score == nullptr || k.qsa_topk == nullptr || fmt < 0 ||
+        k.qsa_attn[fmt] == nullptr || k.attn_combine == nullptr)
+        return false;
+    const u32 dim = cfg.q4.idx_dim, H = cfg.q4.idx_heads;
+    if (cfg.head_dim != 256 || cfg.n_head_kv == 0 || cfg.n_head % cfg.n_head_kv != 0 || cfg.n_head / cfg.n_head_kv > 8 || dim == 0 || dim > 256 ||
+        H == 0 || H > 8 || H * dim > 1024 || cfg.n_rot > dim)
+        return false;
+    if (qsa_layers.size() != layers.size()) return false;
+    if (qsab.qidx == 0 && !hcg.capturing) {
+        const u32 c = std::max<u32>(cfg.q4.compress, 1);
+        const u32 rows = std::max<u32>(max_ctx, qsa::denseLimit(cfg) + 1);
+        qsab.max_blocks = (rows + c - 1) / c;
+        qsab.sel_stride = (qsa::blockBudget(cfg) * c + c - 1 + 3) / 4 * 4;
+        qsab.qidx = alloc(static_cast<u64>(max_batch) * H * dim * 4);
+        qsab.scores = alloc(static_cast<u64>(kSpRows) * qsab.max_blocks * 4);
+        qsab.sel = alloc(static_cast<u64>(kSpRows) * qsab.sel_stride * 4);
+        qsab.nsel = alloc(static_cast<u64>(kSpRows) * 4);
+        qsab.pml = alloc(static_cast<u64>(kSpUnits) * cfg.n_head * 2 * 4);
+        qsab.pacc = alloc(static_cast<u64>(kSpUnits) * cfg.n_head * cfg.head_dim * 4);
+    }
+    return qsab.qidx != 0;
+}
+
+// A forward whose last row is at position top - 1: false = dense (top within the limit); true = the sparse path; refused
+// when the sparse path cannot run it.
+bool Context::qsaSparseNeeded(std::uint64_t top) {
+    if (top <= qsa::denseLimit(cfg)) return false;
+    std::string why;
+    if (!qsaSparseReady())
+        why = qsa::contextRefusal(cfg, top) + " (WHIRL_QSA_SPARSE=1 runs the block-sparse path)";
+    else if (bplan != nullptr || !psegs.empty())
+        why = "qwen4exp sparse attention: a batch of several sequences past " + std::to_string(qsa::denseLimit(cfg)) + " tokens is not supported yet";
+    else if (top > qsaRows())
+        why = "qwen4exp sparse attention: position " + std::to_string(top) + " past the indexer cache (" + std::to_string(qsaRows()) + " rows)";
+    if (!why.empty()) throw ModelError("QsaContextLimit", why);
+    return true;
+}
+
+// The raw indexer keys of the forward's n rows (kraw, row stride ks floats) into the current sequence's device cache of
+// QSA layer i, and the pooled key of every block a row completes (positions from pos_buf).
+void Context::qsaDevRows(std::size_t i, u32 n, DevPtr kraw, u32 ks) {
+    const u32 dim = cfg.q4.idx_dim;
+    const qsa::CacheGeom g{dim, cfg.q4.compress, qsaRows()};
+    const DevPtr cache = qsaSeq(cur_seq).dev + g.floats() * static_cast<u64>(qsab.slot[i]) * 4;
+    hip::launch(k.qsa_kstore, D(n), D(128), 0, stream, kraw, I(ks), pos_buf, cache, I(dim), I(g.rows));
+    hip::launch(k.qsa_kpool, D(n), D(256), 0, stream, cache, pos_buf, qsa_layers[i].k_norm, I(dim), I(cfg.q4.compress), I(g.rows), cfg.eps,
+                I(cfg.n_rot), cfg.rope_base);
+}
+
+// Debug (WHIRL_QSA_DUMPSEL=<file>, eager forwards only): appends the last row's position, selected cells and block scores of
+// trunk layer WHIRL_QSA_DUMPLAYER (default 3) to <file> as text, for the comparison with llama.cpp's indexer_top_k /
+// indexer_score (scratch/qwen4_sparse). One sync and download per dump; never inside a capture.
+void Context::qsaDumpSel(std::size_t i, u32 r0, u32 rn) {
+    static const auto path = platform::env::get("WHIRL_QSA_DUMPSEL");
+    if (!path || path->empty() || hcg.capturing) return;
+    static const auto lay = platform::env::get("WHIRL_QSA_DUMPLAYER");
+    const std::size_t want = lay ? static_cast<std::size_t>(std::stoul(*lay)) : 3;
+    if (i != want) return;
+    hip::streamSync(stream);
+    std::int32_t ns = 0, p = 0;
+    hip::download(&ns, qsab.nsel + static_cast<u64>(rn - 1) * 4, 4);
+    hip::download(&p, pos_buf + static_cast<u64>(r0 + rn - 1) * 4, 4);
+    std::vector<std::int32_t> cells(static_cast<std::size_t>(std::max(ns, 0)));
+    if (ns > 0) hip::download(cells.data(), qsab.sel + static_cast<u64>(rn - 1) * qsab.sel_stride * 4, cells.size() * 4);
+    const u32 nv = static_cast<u32>(p + 1) / cfg.q4.compress;
+    std::vector<float> sc(nv);
+    if (nv > 0) hip::download(sc.data(), qsab.scores + static_cast<u64>(rn - 1) * qsab.max_blocks * 4, nv * 4);
+    if (std::FILE* f = std::fopen(path->c_str(), "a")) {
+        std::fprintf(f, "layer %zu pos %d nsel %d\ncells", i, p, ns);
+        for (const std::int32_t x : cells) std::fprintf(f, " %d", x);
+        std::fprintf(f, "\nscores");
+        for (const float x : sc) std::fprintf(f, " %.9g", x);
+        std::fprintf(f, "\n");
+        std::fclose(f);
+    }
+}
+
+// v0252-qwen4-qsagpu (PLAN V1-175, progress/v0252-qwen4-qsagpu.PRIOR_ART.md): the WMMA form of the sparse prefill attention:
+// per chunk the same scores and exact top-k as below, then qsa_vis (selection bit rows); after the chunks one f16 K / V copy
+// (KG-3 kv_dq_rows_r into ffn_g / ffn_u, as prefillAttn) and one qsa_sxm<NP> over all n rows (attn_sx<NP> masked by the bits,
+// llama.cpp's form). Not bitwise the scalar qsa_attn_* (f16 P, WMMA order): balance / fast only, WHIRL_QSA_WMMA=1 (opt-in until
+// its screen is read). Eager prefill forwards of one sequence with more than max_small_batch rows; otherwise -1 (scalar).
+int Context::qsaWmmaPick(u32 n) {
+    if (qsab.wmma_env < 0) {
+        const auto v = platform::env::get("WHIRL_QSA_WMMA");
+        qsab.wmma_env = (v && *v == "1") ? 1 : 0;
+    }
+    if (qsab.wmma_env != 1 || hcg.capturing || n <= max_small_batch || bplan != nullptr || mtp_batch || num_plan.mode == numerics::Mode::precise)
+        return -1;
+    const u32 grp = cfg.n_head / cfg.n_head_kv;
+    const int idx = grp % 8 == 0 ? 2 : grp % 4 == 0 ? 1 : grp % 2 == 0 ? 0 : -1;
+    if (idx < 0 || k.qsa_vis == nullptr || k.qsa_sxm[idx] == nullptr || cfg.head_dim != 256 || kv_fmt == KvFormat::q8v) return -1;
+    const u64 keys = static_cast<u64>(fwd_pos0) + n;
+    if (kv_fmt != KvFormat::f16 && (k.kv_dq_rows_r == nullptr || dq_ptab == 0 || keys > dq_rows || keys > kDqMaxKeys)) return -1;
+    const u32 words = (qsaRows() + 31) / 32;
+    if (words > 4096) return -1;  // qsa.hip QSA_VIS_MAXW; attn_sx MAX_CLS steps (8192) then hold as well
+    if (qsab.vis == 0) {
+        qsab.vis_words = words;
+        qsab.vis = alloc(static_cast<u64>(max_batch) * words * 4);
+    }
+    return idx;
+}
+
+void Context::qsaSparseAttn(std::size_t i, u32 n) {
+    const AttnW& a = layers[i].attn;
+    if (qsa_layers[i].q_proj.ptr == 0 || qsa_layers[i].q_norm == 0) throw ModelError("QsaUnsupported", "indexer q weights not bound");
+    {
+        ValueScope<bool> kv_only(attn_kv_only, true);  // q / k / v projections, norm + RoPE, K / V store
+        attnBlock(a, kvLayer(i), n);
+    }
+    matmul(qsa_layers[i].q_proj, h, qsab.qidx, n, false);
+    const u32 dim = cfg.q4.idx_dim, H = cfg.q4.idx_heads, c = cfg.q4.compress, hd = cfg.head_dim;
+    const qsa::CacheGeom g{dim, c, qsaRows()};
+    const DevPtr cache = qsaSeq(cur_seq).dev + g.floats() * static_cast<u64>(qsab.slot[i]) * 4;
+    const bool batched = bplan != nullptr || mtp_batch;
+    const KvArgs kva = kvArgs(kvLayer(i), batched ? kvbase_buf : 0, kv_off);
+    const auto fa = k.qsa_attn[kvKernelFormat(kv_fmt)];
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const int wm = qsaWmmaPick(n);  // v0252-qwen4-qsagpu: >= 0 = the WMMA form after the chunk loop
+    for (u32 r0 = 0; r0 < n; r0 += kSpRows) {
+        const u32 rn = std::min<u32>(kSpRows, n - r0);
+        const DevPtr pos = pos_buf + static_cast<u64>(r0) * 4;
+        hip::launch(k.qsa_score, D((qsab.max_blocks + 255) / 256, rn), D(256), 0, stream, qsab.qidx + static_cast<u64>(r0) * H * dim * 4,
+                    qsa_layers[i].q_norm, pos, cache, qsab.scores, I(qsab.max_blocks), I(H), I(dim), I(c), cfg.eps, I(cfg.n_rot), cfg.rope_base);
+        hip::launch(k.qsa_topk, D(rn), D(256), 0, stream, qsab.scores, pos, qsab.sel, qsab.nsel, I(qsab.max_blocks), I(qsa::blockBudget(cfg)),
+                    I(c), I(qsab.sel_stride));
+        if (r0 + rn == n) qsaDumpSel(i, r0, rn);
+        if (wm >= 0) {
+            hip::launch(k.qsa_vis, D(rn), D(256), 0, stream, qsab.sel, qsab.nsel, I(qsab.sel_stride), qsab.vis, I(qsab.vis_words), I(r0));
+            continue;
+        }
+        const u32 ns = std::clamp<u32>(kSpUnits / rn, 1, 32);
+        const DevPtr qrow = qf + static_cast<u64>(r0) * cfg.n_head * 2 * hd * 4;
+        hip::launch(fa, D(cfg.n_head_kv, ns, rn), D(256), 0, stream, qrow, kva, qsab.sel, qsab.nsel, I(qsab.sel_stride), I(r0), qsab.pml, qsab.pacc,
+                    I(cfg.n_head), I(cfg.n_head_kv), I(hd), I(2 * hd), scale);
+        hip::launch(k.attn_combine, D(cfg.n_head, rn), D(256), 0, stream, qsab.pml, qsab.pacc, qrow, attn_out + static_cast<u64>(r0) * cfg.n_head * hd * 4,
+                    I(cfg.n_head), I(hd), I(2 * hd), I(ns));
+    }
+    if (wm >= 0) {
+        const u32 keys = fwd_pos0 + n, row_el = cfg.n_head_kv * hd;
+        KvArgs kv = kva;
+        if (kv_fmt != KvFormat::f16) {  // keys [0, keys) as f16 rows in ffn_g / ffn_u (prefillAttn's KG-3 copy)
+            hip::launch(k.kv_dq_rows_r, D(static_cast<u32>((static_cast<u64>(keys) * row_el + 2047) / 2048)), D(256), 0, stream, kva, ffn_g, ffn_u,
+                        I(0), I(keys), I(row_el));
+            kv = KvArgs{};
+            kv.k = ffn_g;
+            kv.v = ffn_u;
+            kv.ptab = dq_ptab;
+        }
+        const u32 np = 2u << wm;
+        // head ranges of at most ~4096 x 128k query-key pairs per launch (Windows TDR), as ops::chooseAttnPrefill
+        const u64 work = static_cast<u64>(n) * keys, budget = 4096ull * 131072ull;
+        u32 parts = static_cast<u32>(std::min<u64>(cfg.n_head / np, (work + budget - 1) / budget));
+        while (parts > 1 && (cfg.n_head / np) % parts != 0) parts += 1;
+        const u32 hp = cfg.n_head / parts;
+        const u32 cols = 64 / np;
+        for (u32 p = 0; p < parts; ++p)
+            hip::launch(k.qsa_sxm[wm], D((n + cols - 1) / cols * (hp / np)), D(256), 0, stream, qf, kv, attn_out, I(cfg.n_head), I(cfg.n_head_kv),
+                        I(2 * hd), pos_buf, I(n), scale, I(p * hp), qsab.vis, I(qsab.vis_words));
+    }
+    mark(OpClass::attn);
+    matmul(a.o, attn_out, x, n, true);
 }
 
 }  // namespace whirl::qwen35

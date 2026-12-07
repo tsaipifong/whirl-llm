@@ -729,12 +729,36 @@ protected:
         std::shared_ptr<void> pin_rows;  // [n_slots][max_small_batch][D] keys down, [n_slots][max_small_batch][2 D] rows up
         std::uint32_t kr_n = 0;
         bool kr_pend = false;
+        // v0252-qwen4-sparse (PLAN V1-166): rows = the cache rows per layer (max_ctx rounded up to c, at least the dense limit);
+        // sparse_fwd: this forward runs the block-sparse path (a row past the dense limit, WHIRL_QSA_SPARSE on). Device
+        // scratch of qsaSparseAttn for up to kSpRows rows at a time: qidx [max_batch][H D] (the indexer query rows),
+        // scores [kSpRows][max_blocks], sel [kSpRows][sel_stride] cells + nsel [kSpRows], the split partials pml / pacc.
+        std::uint32_t rows = 0;
+        bool sparse_fwd = false;
+        int sparse_env = -1;  // WHIRL_QSA_SPARSE read once: 1 on, 0 off
+        DevPtr qidx = 0, scores = 0, sel = 0, nsel = 0, pml = 0, pacc = 0;
+        std::uint32_t max_blocks = 0, sel_stride = 0;
+        // v0252-qwen4-qsagpu (PLAN V1-175): WHIRL_QSA_WMMA=1 (read once; balance / fast prefill only): vis [max_batch][vis_words]
+        // selection bit rows of the forward's rows for qsa_sxm<NP> (allocated at the first such forward)
+        int wmma_env = -1;
+        DevPtr vis = 0;
+        std::uint32_t vis_words = 0;
     };
     QsaBufs qsab;
     void qsaEnsure();
     QsaSeqCache& qsaSeq(std::uint32_t s);
     void qsaBegin(std::uint32_t n);
     void qsaAttn(std::size_t i, std::uint32_t n);
+    // v0252-qwen4-sparse (forward/qsa.cpp): the cache rows per layer (from max_ctx), whether a forward whose last row
+    // is at position top may run (dense up to the limit; the sparse path past it when it is available), and the sparse
+    // attention of one QSA layer (indexer query, scores, top-k, block-sparse attention, combine, o projection).
+    std::uint32_t qsaRows();
+    bool qsaSparseReady();
+    bool qsaSparseNeeded(std::uint64_t top);
+    void qsaDevRows(std::size_t i, std::uint32_t n, DevPtr kraw, std::uint32_t ks);
+    void qsaSparseAttn(std::size_t i, std::uint32_t n);
+    int qsaWmmaPick(std::uint32_t n);  // v0252-qwen4-qsagpu: qsa_sxm index for this forward, -1 = the scalar qsa_attn_*
+    void qsaDumpSel(std::size_t i, std::uint32_t r0, std::uint32_t rn);  // debug: WHIRL_QSA_DUMPSEL
     // ---- v0252-qwen4-dgraph (forward/hc.cpp decodeStepHc, PLAN V1-166 follow-up): the decode graph of a hyper-connection
     // model. A token has one host step (PLE: the table rows need the token, which only the device knows in pipelined
     // decode), so it is two graphs: a = the embedding up to the PLE layer, decode_graph = the rest + argmax; pleBlock runs
@@ -745,6 +769,8 @@ protected:
         std::unique_ptr<hip::Graph> a;
         bool capturing = false;
         std::int64_t pos = -1;
+        bool sparse = false;  // v0252-qwen4-sparse: the captured graphs run the sparse QSA path (re-captured when it flips)
+        std::uint32_t seq = 0;  // v0252-qwen4-sparse: the sequence the graphs were captured for (its indexer cache pointer)
     };
     HcGraph hcg;
     void decodeStepHc();

@@ -928,6 +928,14 @@ struct MiscKernels {
     // optional (v0252-qwen4-hcgpu, gfx1151 object only, kernels/gfx1151/hc_rows.hip): the qwen4exp hyper-connection kernels
     // (Context::runHc, forward/hc.cpp; null: a qwen4exp forward refuses with HcUnsupported)
     F hc_comb_norm{}, hc_lo{}, hc_gate_mean{};
+    // optional (v0252-qwen4-sparse, gfx1151 object only, kernels/gfx1151/qsa.hip): the qwen4exp QSA kernels past the dense
+    // limit (Context::qsaSparse, forward/qsa.cpp; null: a longer sequence is refused with QsaContextLimit)
+    F qsa_kstore{}, qsa_kpool{}, qsa_score{}, qsa_topk{};
+    F qsa_attn[4]{};  // by KV kernel format: f16, q8 (q8 / q8h), q8v, q4
+    // optional (v0252-qwen4-qsagpu, gfx1151 only): the WMMA sparse prefill attention (balance / fast, WHIRL_QSA_WMMA=1): the
+    // selection bit rows and attn_sx<NP> masked by them (index 0 / 1 / 2 = NP 2 / 4 / 8)
+    F qsa_vis{};
+    F qsa_sxm[3]{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

@@ -82,7 +82,8 @@
     "kernels/attn*.hip",
     "kernels/misc_kv_argmax.hip",
     "kernels/gfx1151/misc_kv_argmax.hip",
-    "kernels/gfx1151/attn*.hip"
+    "kernels/gfx1151/attn*.hip",
+    "kernels/gfx1151/qsa.hip"
    ],
    "deps": [
     "kernels.common",

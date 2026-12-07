@@ -237,9 +237,21 @@ void Context::decodeStepHc() {
     // without readCycle (Context::verify, a batched verify) gets them pooled here, before a graph replay reads the cache
     qsaRowsPool();
     if (qsa_on) {
-        // qsaBegin's refusal (it cannot read pos_buf inside a graph): the host knows the step's position
-        if (const std::string why = qsa::contextRefusal(cfg, static_cast<u64>(hcg.pos) + 1); !why.empty()) throw ModelError("QsaContextLimit", why);
+        // qsaBegin's refusal (it cannot read pos_buf inside a graph): the host knows the step's position. v0252-qwen4-sparse:
+        // past the dense limit the sparse path (or the refusal); the graphs are captured again when the path flips or the
+        // sequence (its indexer cache pointer) changes, and every buffer the capture uses exists before it begins
+        const bool sp = qsaSparseNeeded(static_cast<u64>(hcg.pos) + 1);
         qsaDeferEnsure();
+        if (sp) (void)qsaSeq(cur_seq);
+        if (decode_graph && (sp != hcg.sparse || (sp && hcg.seq != cur_seq))) {
+            qsaFlush();
+            hip::streamSync(stream);  // the old graphs' last replay has finished before they are destroyed
+            decode_graph.reset();
+            hcg.a.reset();
+        }
+        hcg.sparse = sp;
+        hcg.seq = cur_seq;
+        qsab.sparse_fwd = sp;
     }
     if (!decode_graph) {
         qsaFlush();  // rows owed by earlier replays first: the capture pass runs pleBlock eagerly

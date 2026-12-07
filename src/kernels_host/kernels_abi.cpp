@@ -685,8 +685,19 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_comb_norm, "hc_comb_norm"},  // v0252-qwen4-hcgpu (gfx1151 only): qwen4exp hyper-connection kernels
         {&KernelTable::hc_lo, "hc_lo"},
         {&KernelTable::hc_gate_mean, "hc_gate_mean"},
+        {&KernelTable::qsa_kstore, "qsa_kstore"},  // v0252-qwen4-sparse (gfx1151 only): qwen4exp QSA past the dense limit
+        {&KernelTable::qsa_kpool, "qsa_kpool"},
+        {&KernelTable::qsa_score, "qsa_score"},
+        {&KernelTable::qsa_topk, "qsa_topk"},
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
+    {
+        static constexpr const char* qa[4] = {"qsa_attn", "qsa_attn_q8", "qsa_attn_q8v", "qsa_attn_q4"};  // v0252-qwen4-sparse
+        for (int i = 0; i < 4; ++i) k.qsa_attn[i] = L.opt(qa[i]);
+        k.qsa_vis = L.opt("qsa_vis");  // v0252-qwen4-qsagpu
+        static constexpr const char* sm[3] = {"qsa_sxm2", "qsa_sxm4", "qsa_sxm8"};
+        for (int i = 0; i < 3; ++i) k.qsa_sxm[i] = L.opt(sm[i]);
+    }
     k.copy_rows_map = L.opt("copy_rows_map");
     k.dflash_conv = L.opt("dflash_conv");
     k.dflash_topk = L.opt("dflash_topk");

@@ -319,10 +319,14 @@ static __device__ __forceinline__ half16_t load_Vt_operand(const _Float16 * sVt,
 //                mismatches at L 32768 / 129166 - both with EVEN kv_end; round 2's 33 rows: it differs whenever kv_end is odd)
 //   5 zst:       (the product form attn_sxn<NP>, round 3) raw loads, the key < kv_end select applied at the LDS store
 //   6 ksel / 7 vsel: (diagnosis probes) only K / only V selected at the load, the other raw
-template <int D, int NCOLS2, bool Q8, int PRB = 0>
+// v0252-qwen4-qsagpu (PLAN V1-175): SPV = true only in the qwen4exp sparse entries qsa_sxm<NP> (kernels/gfx1151/qsa.hip): the
+// visibility of key k for token t is bit k % 32 of vis[t * vis_words + k / 32] (qsa_vis: the QSA selection, causal included);
+// the step classes come from the OR / AND of the tile's words (OFF_CLS, 2 bits a step) and a mixed step masks the keys whose
+// bit is 0. SPV = false (every attn_sx / attn_sxn entry): not one instruction changes.
+template <int D, int NCOLS2, bool Q8, int PRB = 0, bool SPV = false>
 static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q, const KvArgs & kv, float * __restrict__ out,
         const int n_head, const int n_kv, const int q_stride, const int * __restrict__ pos, const int n_tok, const float scale,
-        const int h0) {
+        const int h0, const uint32_t * __restrict__ vis = nullptr, const int vis_words = 0) {
 #ifdef FATTN_RDNA35_AVAILABLE
     using C = cfg<D>;
     constexpr int NCOLS  = C::NCOLS;
@@ -337,6 +341,7 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
     static_assert(!Q8, "WHIRL attn_sx: f16 K / V only");
     static_assert(KV_PAGE % NKEYS == 0, "a key step never straddles a KV page");
     static_assert(PRB >= 0 && PRB <= 7 && (PRB == 0 || (C::OWN && !C::TIGHT)), "v0252-attnsx probes: D = 256 only");
+    static_assert(!SPV || (C::OWN && NKEYS == 32 && PRB != 3), "v0252-qwen4-qsagpu: sparse visibility at D = 256 (one word a step)");
     constexpr bool P_LOAD = PRB != 1 && PRB != 3;  // global K / V loads in the key loop
     // key < kv_end select at the load: K (P_SELK) and V (P_SELV); round 3: 5 = both at the LDS store instead (P_ZST),
     // 6 = K selected at the load, V raw; 7 = V selected at the load, K raw (diagnosis probes)
@@ -399,7 +404,11 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
     }
     // step class (strix mask_classify): 0 = no key of the step is masked for any column of the tile, 2 = mixed
     // (diagonal steps; 1 = all masked cannot occur below kv_end)
+    const uint8_t * sCls = (const uint8_t *) (smem + C::OFF_CLS); // SPV: 2 bits a step
     auto step_class = [&](const int st) -> int {
+        if constexpr (SPV) {
+            return (sCls[st >> 2] >> (2*(st & 3))) & 3;
+        }
         return st*NKEYS + NKEYS - 1 <= p_first ? 0 : 2;
     };
     auto next_active = [&](int st) -> int {
@@ -410,6 +419,26 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
     };
     // the position of column c_s (padding columns of the last tile: the last token, as strix clamps the mask row)
     const int pos_c = pos0 + min(jt*NCOLS1 + c_s/NCOLS2, ne01 - 1);
+    // SPV: the visibility row of column c_s (same clamp) and the step classes of the tile: 1 = no token of the tile sees a key
+    // of the step (skipped), 0 = every token sees every key (no mask), 2 = mixed
+    const uint32_t * vis_c = SPV ? vis + int64_t(min(jt*NCOLS1 + c_s/NCOLS2, ne01 - 1))*vis_words : nullptr;
+    if constexpr (SPV) {
+        uint8_t * sC = (uint8_t *) (smem + C::OFF_CLS);
+        const int t0 = jt*NCOLS1, t1 = min((jt + 1)*NCOLS1, ne01);
+        for (int b = threadIdx.x; b < (n_steps + 3)/4; b += C::NTHR) {
+            uint32_t byte = 0u;
+            for (int s4 = 0; s4 < 4 && 4*b + s4 < n_steps; ++s4) {
+                uint32_t o = 0u, a = ~0u;
+                for (int t = t0; t < t1; ++t) {
+                    const uint32_t wv = vis[int64_t(t)*vis_words + 4*b + s4];
+                    o |= wv;
+                    a &= wv;
+                }
+                byte |= uint32_t(o == 0u ? 1 : a == ~0u ? 0 : 2) << (2*s4);
+            }
+            sC[b] = (uint8_t) byte;
+        }
+    }
 
     // Q of column c_s, dims [128dq, 128dq+128) -> registers as B operands, pre-scaled by scale*log2(e)
     // so that the softmax can use exp2.
@@ -515,6 +544,7 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
         const int  nxt      = next_active(cur + 1);
         const bool has_next = nxt < st_end;
         const bool mixed    = step_class(cur) == 2;
+        const uint32_t vw   = SPV && mixed ? vis_c[cur] : 0u; // SPV: this column's visibility bits of the step
 
         // V of this step (not at D = 512) and K of the next one: in flight while the scores are computed.
         if constexpr (P_LOAD) {
@@ -601,9 +631,14 @@ static __device__ __forceinline__ void attn_sx_impl(const float * __restrict__ q
             softcap(S[0]);
             if (mixed) {
                 // WHIRL: causal mask from the positions; lane key k0 + 16dq + 2r + hh (strix: mask row of the column's token)
+                // (SPV: the column's visibility bit of that key instead, causal included)
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    S[0][r] = k0 + 16*dq + 2*r + hh > pos_c ? -INFINITY : S[0][r];
+                    if constexpr (SPV) {
+                        S[0][r] = (vw >> (16*dq + 2*r + hh)) & 1u ? S[0][r] : -INFINITY;
+                    } else {
+                        S[0][r] = k0 + 16*dq + 2*r + hh > pos_c ? -INFINITY : S[0][r];
+                    }
                 }
             }
             float mx = S[0][0];

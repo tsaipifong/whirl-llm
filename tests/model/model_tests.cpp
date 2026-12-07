@@ -2625,7 +2625,8 @@ void testEnvSnapshot() {
                                      "HEADQ",  // v0252-headq: numerics loadOverrides, not in the exec dump (unit testHeadqPlan)
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
-                                     "GEMM_TAIL"};  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
+                                     "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
+                                     "QSA_SPARSE"};  // v0252-qwen4-sparse: Model::load -> q4load::ctxCap (model qwen4_qsa 8d ctxCap keeps the request)
     for (const auto& e : names) {
         const bool in_table = std::find(covered.begin(), covered.end(), e.name) != covered.end();
         const bool in_empty = std::find(empty_names.begin(), empty_names.end(), e.name) != empty_names.end();
@@ -3393,6 +3394,7 @@ void testPlanVsLoadOrTune() {
         // next to the code object's kernel caps and the device row), not a numerics flag: chooseKv sees it through the caps; the plan
         // only sees the KV format the load fixed (like CODE_OBJECT decides which kernels exist)
         {"FAST_KVQ8H", "loader.cpp Model::load -> numerics::fastKvQ8hMoe -> KvCaps::fast_q8h_moe: fast MoE KV format q8h instead of q4 at load (v0252-8sq4), no numerics flag"},
+        {"QSA_SPARSE", "loader.cpp Model::load -> q4load::ctxCap and qwen35/forward/qsa.cpp qsaSparseReady: qwen4exp block-sparse QSA past 2051 tokens (v0252-qwen4-sparse), no numerics flag"},
         {"GEMM_TAIL", "loader.cpp Model::load -> config::gemmTailEnv -> Context::gemm_tail: the f16 GEMM token-tail split (ops::planGemmF16), class f16_gemm = same bits, no numerics flag (v0252-pp2k2)"},
     };
     for (const auto& e : EnvSnapshot::names()) {
@@ -5268,6 +5270,7 @@ int main(int argc, char** argv) {
     testQwen4HcKernels();  // v0252-qwen4-hcgpu: the HC GPU kernels' host twins vs the CPU reference
     testQwen4Ple();  // v0252-qwen4-ple
     testQwen4Qsa();  // v0252-qwen4-qsa
+    testQwen4QsaSparse();  // v0252-qwen4-sparse: the QSA kernels past 2051 tokens through their host twins
     testQwen4Load();  // v0252-qwen4-load
     testQwen4GdnGate();  // v0252-qwen4-gdn
     testQwen4Weights();  // v0252-qwen4-run1
