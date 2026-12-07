@@ -231,6 +231,7 @@ int main() {
     testGemvWide();
     testOpsGemm();
     testOpsGemmFq();  // v0251-a3port
+    testOpsGemmFq8();  // v0252-qwen4-gdnpf
     testGemvhF32();   // v0252-c3port (fails before the port: gemvhF32 is a stub)
     testGemvhGroup();  // v0252-8sdec (fails to build before the change: no chooseGemvhGroup)
     testOpsGemmTail();  // v0252-pp2k2 (fails to build before F1: no planGemmF16 / GemmFlags::gemm_tail)

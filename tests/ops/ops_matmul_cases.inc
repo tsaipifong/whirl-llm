@@ -513,6 +513,65 @@ void testOpsGemmFq() {
     CHECK(ops::chooseGemmF16(gate, 2048, deq2, ga, k01).kind == ops::GemmKind::gemmh);
 }
 
+// v0252-qwen4-gdnpf (PLAN V1-175): the gfx1151 fused-dequant Q8_0 GEMM gemmfq8_<slot>_q8_0 replaces ANY tuned choice of a
+// Q8_0 matrix (every Q8_0 choice computes the same bits: dequant + gemm_c<i>, fused gemm_c<i>, gemms<i>) at n >= fdq_min
+// rows when GemmFlags::fq8 names a slot (Context::gemmFlags: only inside the DeltaNet projections with WHIRL_GDN_FQ8 set)
+// and the code object has it: slot 2 = t2 (128 x 256 tiles), 1 = c2 (256 x 128). Not for another weight type, f16
+// outputs, ncols % 64 != 0, below the row threshold, slot 0 / out of range or a missing kernel. Shapes: Qwen4-35B-A3B
+// qkv 8192 x 2048 and ssm_out 2048 x 4096 (Q8_0, 34-byte blocks), 2027 rows (the 2k QA prompt).
+void testOpsGemmFq8() {
+    const std::uint32_t G = static_cast<std::uint32_t>(kn::kGemmCfgs.size());
+    auto qkv = mat(GgmlType::q8_0, 8192, 2048);
+    qkv.row_bytes = 2048 / 32 * 34;
+    auto out = mat(GgmlType::q8_0, 2048, 4096);
+    out.row_bytes = 4096 / 32 * 34;
+    auto odd = mat(GgmlType::q8_0, 2048, 2080);  // 65 blocks: not whole 64-column K chunks
+    odd.row_bytes = 2080 / 32 * 34;
+    auto mxg = mat(GgmlType::mxfp4, 8192, 2048);
+    mxg.row_bytes = 2048 / 256 * 136;
+    static const kn::KernelTable kb = gemmTable(true, true, false);  // gfx1151-like (heap copies below: v0252-opsasan)
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    k.gemmfq8[0] = tag("gemmfq8_c2_q8_0");
+    k.gemmfq8[1] = tag("gemmfq8_t2_q8_0");
+    const std::uint8_t gs3 = static_cast<std::uint8_t>(2 * G + 3), gs1 = static_cast<std::uint8_t>(2 * G + 1), deq2 = static_cast<std::uint8_t>(G + 2);
+    ops::GemmFlags off;
+    CHECK(off.fq8 == 0);
+    const auto base = ops::chooseGemmF16(qkv, 2027, gs3, off, k);
+    CHECK(base.kind == ops::GemmKind::gemms);
+    ops::GemmFlags t2;
+    t2.fq8 = 2;
+    auto p = ops::chooseGemmF16(qkv, 2027, gs3, t2, k);  // the tuned gemms slot 3 of bucket 1
+    CHECK(p.kind == ops::GemmKind::gemmfq && !p.dequant && nameOf(p.f) == "gemmfq8_t2_q8_0" && p.grid.x == 8 && p.grid.y == 64 && p.grid.z == 1 &&
+          p.block.x == 256 && p.bits == ops::BitClass::f16_gemm);
+    p = ops::chooseGemmF16(out, 2027, gs1, t2, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_t2_q8_0" && p.grid.x == 8 && p.grid.y == 16);
+    p = ops::chooseGemmF16(qkv, 2027, deq2, t2, k);  // a dequant choice and a fused choice are replaced too
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_t2_q8_0");
+    CHECK(ops::chooseGemmF16(qkv, 2027, 2, t2, k).kind == ops::GemmKind::gemmfq);
+    ops::GemmFlags c2;
+    c2.fq8 = 1;
+    p = ops::chooseGemmF16(qkv, 2027, gs3, c2, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2_q8_0" && p.grid.x == 16 && p.grid.y == 32 && p.block.x == 256);
+    // below the row threshold, f16 outputs, a non-64 K, another type, slot 0 / out of range, a missing kernel: unchanged
+    CHECK(ops::chooseGemmF16(qkv, 1024, gs3, t2, k).kind == ops::GemmKind::gemms);
+    ops::GemmFlags h = t2;
+    h.out_h16 = true;
+    CHECK(ops::chooseGemmF16(qkv, 2027, gs3, h, k).kind != ops::GemmKind::gemmfq);
+    CHECK(ops::chooseGemmF16(odd, 2027, gs3, t2, k).kind == ops::GemmKind::gemms);
+    CHECK(ops::chooseGemmF16(mxg, 2027, deq2, t2, k).kind == ops::GemmKind::gemmc);
+    for (int s : {0, 3, -1}) {
+        ops::GemmFlags f = t2;
+        f.fq8 = s;
+        CHECK(ops::chooseGemmF16(qkv, 2027, gs3, f, k).kind == ops::GemmKind::gemms);
+    }
+    const auto k2p = std::make_unique<kn::KernelTable>(k);
+    kn::KernelTable& k2 = *k2p;
+    k2.gemmfq8[1] = nullptr;
+    CHECK(ops::chooseGemmF16(qkv, 2027, gs3, t2, k2).kind == ops::GemmKind::gemms);
+    CHECK(ops::chooseGemmF16(qkv, 2027, gs3, c2, k2).kind == ops::GemmKind::gemmfq);
+}
+
 // v0252-c3port (feat026-moedec-p25 0ae5530 dispatch.cpp, gfx1201 only): ops::gemvhF32, Context::matmul's gemvhf choice -
 // the f32-input twin of the plan's gemvh kernel (gemvhf_<T> for gemvh_<T>, gemvhf2_<T> for gemvh2_<T>) when enabled,
 // the plan is gemvh with one block per 16 rows (no gemvh_cap: the gfx1151 grid-capped gemvh loops over row tiles, the
