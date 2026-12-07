@@ -612,7 +612,7 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_step_norm_sel, "gdn_step_norm_sel"},  // v0252-e1s8 round 2 (gfx1151)
         {&KernelTable::gdn_conv_l2_rep, "gdn_conv_l2_rep"},      // v0252-gdnrep (gfx1151)
         {&KernelTable::gdn_step_norm_rep, "gdn_step_norm_rep"},  // v0252-gdnrep (gfx1151)
-        {&KernelTable::gdn_gated_norm_sg, "gdn_gated_norm_sg"},        // v0252-qwen4-gdn (gfx1151): sigmoid-gate twins
+        {&KernelTable::gdn_gated_norm_sg, "gdn_gated_norm_sg"},        // v0252-qwen4-gdn / -r97up: sigmoid-gate twins (sel / rep: gfx1151 only)
         {&KernelTable::gated_norm_x16_sg, "gated_norm_x16_sg"},
         {&KernelTable::gated_norm_x16h_sg, "gated_norm_x16h_sg"},
         {&KernelTable::gdn_step_norm_sg, "gdn_step_norm_sg"},
@@ -682,7 +682,7 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::spec_accept_relax_rows, "spec_accept_relax_rows"},  // v0252-e1fast (gfx1151 only)
         {&KernelTable::argmax_rows_to_mb, "argmax_rows_to_mb"},  // v0252-f1arg (gfx1201 only)
         {&KernelTable::argmax_rank_rows_to_mb, "argmax_rank_rows_to_mb"},  // v0252-f1arg (gfx1201 only)
-        {&KernelTable::hc_comb_norm, "hc_comb_norm"},  // v0252-qwen4-hcgpu (gfx1151 only): qwen4exp hyper-connection kernels
+        {&KernelTable::hc_comb_norm, "hc_comb_norm"},  // v0252-qwen4-hcgpu / -r97up (both sets): qwen4exp hyper-connection kernels
         {&KernelTable::hc_lo, "hc_lo"},
         {&KernelTable::hc_gate_mean, "hc_gate_mean"},
     };
