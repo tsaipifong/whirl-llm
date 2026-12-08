@@ -148,6 +148,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_HC_XH",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c3: f16 norm copy, opt-in; same bits, hashed to be safe)
     "WHIRL_HC_DNK",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse: split-K HC down GEMM of a balance / fast prefill; other sum order, other bits)
     "WHIRL_HC_CNV",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse c3: float4 combine + grouped norm of a balance / fast prefill, default on gfx1151; other sum order, other bits)
+    "WHIRL_HC_UPEPI",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-r97hcup: float4 gate-mean epilogue of hc_up_gm2_q8_0 on gfx1201, balance / fast prefill; same per-element math, hashed to be safe)
     "WHIRL_HC_UPGM2",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse c4: HC up GEMM + gate mean in registers; gfx1151 same bits, gfx1201 balance / fast other bits)
     "WHIRL_Q4VPOOL",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: where a verify's QSA indexer rows are pooled, same cache bits; hashed to be safe)
     "WHIRL_PLE_DEV",  // src/model/qwen35/forward/ple.cpp (v0252-qwen4-pledev: the prefill PLE injection on the device; same bits as the host path, hashed to be safe)

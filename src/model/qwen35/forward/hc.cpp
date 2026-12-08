@@ -19,6 +19,8 @@
 
 #include "../forward_internal.h"
 
+#include <cstdio>
+
 #include "whirl/hc.h"
 #include "whirl/qsa.h"  // v0252-qwen4-qsa: qsaPath
 #include "q4prof.h"     // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
@@ -159,7 +161,24 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         const auto v = platform::env::get("WHIRL_HC_UPGM2");
         hcb.upgm2_mode = !v ? (k.hc_up_gm_q8_0 == nullptr ? 1 : 0) : *v == "b" ? 2 : *v == "1" ? 1 : 0;
     }
+    // v0252-qwen4-r97hcup: hc_up_gm2v_q8_0 (gfx1201 only) runs where hc_up_gm2_q8_0 would run: the same GEMM and per-element
+    // gate mean, the epilogue staged through LDS so xn / out move as float4. v0252-qwen4-r97hcupdef (PLAN V1-169): the default
+    // where the code object has it (speed_defaults.tsv row hc-upepi-gfx1201; R9700 Qwen4 balance pp 8k +0.68 % +- 0.42, 96k
+    // +0.69 % +- 0.16): WHIRL_HC_UPEPI unset = on, "0" = off (hc_up_gm2_q8_0), "1" = on; gfx1151 has no hc_up_gm2v_q8_0 and keeps
+    // its path. Precise is untouched: g2_ok below still needs !prec_dec where hc_up_gm_q8_0 is absent.
+    if (hcb.upepi_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_UPEPI");
+        hcb.upepi_mode = !v ? 1 : *v == "0" ? 0 : 1;
+        // asked for explicitly but absent from the loaded code object (e.g. a stale build): say so once instead of a silent
+        // fallback (12-09: a capture ran hc_up_gm2_q8_0 under WHIRL_HC_UPEPI=1 because the gfx1201 hsaco predated the kernel);
+        // unset stays quiet (the 8060S has no such kernel by design)
+        if (v && hcb.upepi_mode > 0)
+            std::fprintf(stderr, "whirl: WHIRL_HC_UPEPI=%s: %s\n", v->c_str(),
+                         k.hc_up_gm2v_q8_0 != nullptr ? "hc_up_gm2v_q8_0 on (balance / fast prefill)"
+                                                      : "hc_up_gm2v_q8_0 not in the code object: hc_up_gm2_q8_0 kept");
+    }
     const hip::Function g2 = hcb.upgm2_mode == 2 && k.hc_up_gm2b_q8_0 != nullptr ? k.hc_up_gm2b_q8_0
+                             : hcb.upgm2_mode >= 1 && hcb.upepi_mode > 0 && k.hc_up_gm2v_q8_0 != nullptr ? k.hc_up_gm2v_q8_0
                              : hcb.upgm2_mode >= 1                                ? k.hc_up_gm2_q8_0
                                                                                   : nullptr;
     const bool g2_ok = g2 != nullptr && E % 64 == 0 && (k.hc_up_gm_q8_0 != nullptr || (n > small_max && !nf().prec_dec));
@@ -174,7 +193,9 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         }
         if (g2_ok) {
             const u32 bn = g2 == k.hc_up_gm2b_q8_0 ? 128 : 64;
-            hip::launch(g2, D(E / 64, (n + bn - 1) / bn), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out, I(w.up.ncols),
+            // hc_up_gm2v_q8_0 moves xn / out as float4: a 16-byte aligned base is required (else the scalar-epilogue kernel)
+            const hip::Function gk = g2 == k.hc_up_gm2v_q8_0 && ((hcb.xn | out) & 15) != 0 ? k.hc_up_gm2_q8_0 : g2;
+            hip::launch(gk, D(E / 64, (n + bn - 1) / bn), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out, I(w.up.ncols),
                         I(E), I(n), I(HC));
         } else {
             hip::launch(k.hc_up_gm_q8_0, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,

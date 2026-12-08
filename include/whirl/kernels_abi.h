@@ -962,6 +962,7 @@ struct MiscKernels {
     // optional (v0252-qwen4-hcfuse c4, kernels/gfx1151/gemm_hcup2.hip + kernels/gemm_hcup2.hip): the HC up GEMM + gate mean in
     // registers, 64 e x 4 streams per block, 64 / 128 (gfx1151 only) tokens per block (forward/hc.cpp WHIRL_HC_UPGM2; null: off)
     F hc_up_gm2_q8_0{}, hc_up_gm2b_q8_0{};
+    F hc_up_gm2v_q8_0{};  // v0252-qwen4-r97hcup (gfx1201 only): hc_up_gm2_q8_0 with the float4 gate-mean epilogue (WHIRL_HC_UPEPI=1)
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {
