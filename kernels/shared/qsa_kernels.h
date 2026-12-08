@@ -51,9 +51,80 @@ extern "C" __global__ void __launch_bounds__(256)
 // grid (ceil(max_blocks / 256), n rows), block 256: scores[t][b] for the visible complete blocks b < (pos[t] + 1) / c of
 // row t; the query is the raw q_proj row [H][D], normed and rotated here (each block recomputes it: 2 KB of LDS).
 #define QSA_SC_MAXQ 1024
+// v0252-qwen4-qsaunion: qsa_score_rows = qsa_score for QSA_SC2_R rows per block (qsa_score with rt > 1: grid (ceil(max_blocks / 256), ceil(n / R)),
+// block 256, the indexer key width D == 128): each thread holds its block's pooled key in registers once and scores it for
+// every row of the tile (qsa_score re-read the 512-byte key from L2 for every row and head, 4 KB apart between lanes).
+// Every score is the same arithmetic in the same order as qsa_score (the q norm / RoPE expressions and the per-head dot
+// d += q[e] * k[e], e ascending; heads in order): identical scores, so the selection and every mode's bits stay the same.
+#define QSA_SC2_R 8
+#define QSA_SC2_D 128
+__device__ __forceinline__ void
+    qsa_score_rows(const float *qraw, const float *q_norm, const int *pos, const float *cache, float *scores, int max_blocks, int H, int D, int c,
+               float eps, int n_rot, float base, int n) {
+    const int r0 = blockIdx.y * QSA_SC2_R, rn = min(QSA_SC2_R, n - r0), tid = threadIdx.x;
+    const int b0 = blockIdx.x * blockDim.x, b = b0 + tid;
+    int nvmax = 0;
+    for (int r = 0; r < rn; ++r) nvmax = max(nvmax, (pos[r0 + r] + 1) / c);
+    if (b0 >= nvmax) return;
+    __shared__ float qs[QSA_SC2_R][QSA_SC_MAXQ / 2];  // H * D <= 512 (H <= 4 at D = 128)
+    __shared__ float scl[QSA_SC2_R][8];
+    const int HD = H * D;
+    for (int i = tid; i < rn * HD; i += blockDim.x) qs[i / HD][i % HD] = qraw[(size_t)(r0 + i / HD) * HD + i % HD];
+    __syncthreads();
+    if (tid < rn * H) {
+        const int r = tid / H, h = tid % H;
+        float ss = 0.f;
+        for (int i = 0; i < D; ++i) ss += qs[r][h * D + i] * qs[r][h * D + i];
+        scl[r][h] = qsr_norm_scale(ss, D, eps);
+    }
+    __syncthreads();
+    for (int i = tid; i < rn * HD; i += blockDim.x) {
+        const int r = i / HD, j = i % HD;
+        qs[r][j] = qs[r][j] * scl[r][j / D] * q_norm[j % D];
+    }
+    __syncthreads();
+    const int half = n_rot / 2;
+    for (int i = tid; i < rn * H * half; i += blockDim.x) {
+        const int r = i / (H * half), h = (i / half) % H, j = i % half;
+        const float th = qsr_theta(pos[r0 + r], j, n_rot, base), cs = cosf(th), sn = sinf(th);
+        const float a = qs[r][h * D + j], bb = qs[r][h * D + j + half];
+        qs[r][h * D + j] = a * cs - bb * sn;
+        qs[r][h * D + j + half] = a * sn + bb * cs;
+    }
+    __syncthreads();
+    if (b >= nvmax) return;
+    float kr[QSA_SC2_D];
+    const float4 *k4 = (const float4 *)(cache + (size_t)(b * c + c - 1) * 2 * D + D);
+#pragma unroll
+    for (int e = 0; e < QSA_SC2_D / 4; ++e) {
+        const float4 v = k4[e];
+        kr[4 * e + 0] = v.x;
+        kr[4 * e + 1] = v.y;
+        kr[4 * e + 2] = v.z;
+        kr[4 * e + 3] = v.w;
+    }
+    for (int r = 0; r < rn; ++r) {
+        if (b >= (pos[r0 + r] + 1) / c) continue;
+        float s = 0.f;
+        for (int h = 0; h < H; ++h) {
+            const float *q = &qs[r][h * D];
+            float d = 0.0f;
+#pragma unroll
+            for (int e = 0; e < QSA_SC2_D; ++e) d += q[e] * kr[e];
+            s += (d > 0.0f ? d : 0.0f) * (1.0f / sqrtf(static_cast<float>(D)));
+        }
+        scores[(size_t)(r0 + r) * max_blocks + b] = s;
+    }
+}
+
+// rt <= 1: one row per grid row (grid y = n); rt > 1 (rt == QSA_SC2_R, D == QSA_SC2_D, H * D <= 512): qsa_score_rows.
 extern "C" __global__ void __launch_bounds__(256)
     qsa_score(const float *qraw, const float *q_norm, const int *pos, const float *cache, float *scores, int max_blocks, int H, int D, int c,
-              float eps, int n_rot, float base) {
+              float eps, int n_rot, float base, int n, int rt) {
+    if (rt > 1) {
+        qsa_score_rows(qraw, q_norm, pos, cache, scores, max_blocks, H, D, c, eps, n_rot, base, n);
+        return;
+    }
     const int t = blockIdx.y, p = pos[t], nv = (p + 1) / c;
     const int b0 = blockIdx.x * blockDim.x;
     if (b0 >= nv) return;
@@ -93,8 +164,34 @@ extern "C" __global__ void __launch_bounds__(256)
 // are re-read from the scores (L2).
 #define QSA_TOPK_T 256
 #define QSA_TOPK_LDS 12288
+#define QSA_TOPK_NW (QSA_TOPK_T / 32)
+// v0252-qwen4-qsaunion: block-wide exclusive prefix (thread order) of x and the block total, scanned in 32-lane groups
+// (wave32, or the halves of a wave64) plus one LDS word per group; wsum >= QSA_TOPK_NW words. Ends on a barrier.
+__device__ __forceinline__ int qsa_bscan(int x, int *wsum, int *total) {
+    const int tid = threadIdx.x, lane = tid & 31, g = tid >> 5;
+    int incl = x;
+    for (int off = 1; off < 32; off <<= 1) {
+        const int y = __shfl_up(incl, off, 32);
+        if (lane >= off) incl += y;
+    }
+    if (lane == 31) wsum[g] = incl;
+    __syncthreads();
+    int before = incl - x, tot = 0;
+    for (int i = 0; i < QSA_TOPK_NW; ++i) {
+        const int s = wsum[i];
+        if (i < g) before += s;
+        tot += s;
+    }
+    __syncthreads();
+    *total = tot;
+    return before;
+}
+// alg 0: the threshold by 32 one-bit passes (each a 256-wide tree sum, 10 barriers). v0252-qwen4-qsaunion alg 1: the same
+// threshold (the budget-th largest key) by four 8-bit radix passes (an LDS histogram each, as gufo SelectMarkKernel) and
+// the same ascending compaction with scanned offsets instead of thread 0's serial loops. Both select exactly the same
+// cells in the same order (exact top-k, ties to the lower block): identical sel / nsel, every mode.
 extern "C" __global__ void __launch_bounds__(QSA_TOPK_T)
-    qsa_topk(const float *scores, const int *pos, int *sel, int *nsel, int max_blocks, int budget, int c, int sel_stride) {
+    qsa_topk(const float *scores, const int *pos, int *sel, int *nsel, int max_blocks, int budget, int c, int sel_stride, int alg) {
     const int t = blockIdx.x, p = pos[t], nv = (p + 1) / c, tid = threadIdx.x;
     int *out = sel + (size_t)t * sel_stride;
     if (nv <= budget) {
@@ -111,6 +208,59 @@ extern "C" __global__ void __launch_bounds__(QSA_TOPK_T)
         for (int j = tid; j < nv; j += QSA_TOPK_T) kk[j] = qsr_order_key(sr[j]);
     __syncthreads();
     const int chunk = (nv + QSA_TOPK_T - 1) / QSA_TOPK_T, lo = min(nv, tid * chunk), hi = min(nv, lo + chunk);
+    if (alg == 1) {
+        __shared__ int s_w[QSA_TOPK_NW];
+        __shared__ int s_bin, s_rem;
+        uint32_t pre = 0u;  // the threshold's bits above the current digit
+        int rem = budget;   // keys still wanted among those whose high bits equal pre
+        for (int sh = 24; sh >= 0; sh -= 8) {
+            s_a[tid] = 0;
+            __syncthreads();
+            const uint32_t hm = sh == 24 ? 0u : ~0u << (sh + 8);
+            for (int j = tid; j < nv; j += QSA_TOPK_T) {
+                const uint32_t k = inl ? kk[j] : qsr_order_key(sr[j]);
+                if ((k & hm) == pre) atomicAdd(&s_a[(k >> sh) & 255u], 1);
+            }
+            __syncthreads();
+            const int bin = 255 - tid, cnt = s_a[bin];  // thread order = descending digit
+            int tot;
+            const int above = qsa_bscan(cnt, s_w, &tot);
+            if (above < rem && above + cnt >= rem) {
+                s_bin = bin;
+                s_rem = rem - above;
+            }
+            __syncthreads();
+            pre |= uint32_t(s_bin) << sh;
+            rem = s_rem;
+        }
+        const uint32_t v = pre;  // the budget-th largest key; rem = how many keys equal to it are taken (lowest blocks first)
+        int gt = 0, eq = 0;
+        for (int j = lo; j < hi; ++j) {
+            const uint32_t k = inl ? kk[j] : qsr_order_key(sr[j]);
+            gt += k > v;
+            eq += k == v;
+        }
+        int tot;
+        int e = qsa_bscan(eq, s_w, &tot);  // equal keys in the chunks before this one
+        const int te = min(max(rem - e, 0), eq);
+        int w = qsa_bscan(gt + te, s_w, &tot);
+        for (int j = lo; j < hi; ++j) {
+            const uint32_t k = inl ? kk[j] : qsr_order_key(sr[j]);
+            bool take = k > v;
+            if (!take && k == v && e < rem) {
+                take = true;
+                ++e;
+            }
+            if (take) {
+                for (int q = 0; q < c; ++q) out[w * c + q] = j * c + q;
+                ++w;
+            }
+        }
+        const int full = (p + 1) / c * c, tail = p + 1 - full;
+        if (tid < tail) out[budget * c + tid] = full + tid;
+        if (tid == 0) nsel[t] = budget * c + tail;
+        return;
+    }
     uint32_t v = 0u;
     for (int bit = 31; bit >= 0; --bit) {
         const uint32_t cand = v | (1u << bit);
