@@ -951,6 +951,14 @@ struct MiscKernels {
     // optional (v0252-qwen4-pledev, both sets, kernels/shared/ple_rows_kernels.h): the qwen4exp PLE injection of a prefill on the
     // device (Context::pleBlock, default on, WHIRL_PLE_DEV=0 = host; forward/ple.cpp; null: the host path)
     F ple_gate_x{}, ple_conv_inject{};
+    // optional (v0252-qwen4-hcfuse, both sets, kernels/gfx1151/gemm_hcdn.hip + kernels/gemm_hcdn.hip): the HC down GEMM of a balance /
+    // fast prefill as split-K partials read from f32 xn and hc_lo over the partials (forward/hc.cpp; null: the tuned GEMM); and
+    // (kernels/shared/hc_rows2_kernels.h) hc_comb_norm with float4 accesses (other sum-of-squares order: balance / fast prefill only)
+    F hc_down_ps_q8_0{}, hc_lo_ps{};
+    F hc_comb_norm_v4{};
+    // optional (v0252-qwen4-hcfuse c4, kernels/gfx1151/gemm_hcup2.hip + kernels/gemm_hcup2.hip): the HC up GEMM + gate mean in
+    // registers, 64 e x 4 streams per block, 64 / 128 (gfx1151 only) tokens per block (forward/hc.cpp WHIRL_HC_UPGM2; null: off)
+    F hc_up_gm2_q8_0{}, hc_up_gm2b_q8_0{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

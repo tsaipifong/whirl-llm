@@ -703,6 +703,11 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_up_gm_q8_0, "hc_up_gm_q8_0"},  // v0252-qwen4-prefill c4 (gfx1151 only): up GEMM + gate-mean epilogue
         {&KernelTable::ple_gate_x, "ple_gate_x"},  // v0252-qwen4-pledev (both sets): qwen4exp PLE injection of a prefill
         {&KernelTable::ple_conv_inject, "ple_conv_inject"},
+        {&KernelTable::hc_down_ps_q8_0, "hc_down_ps_q8_0"},  // v0252-qwen4-hcfuse (both sets): HC down split-K GEMM + lo
+        {&KernelTable::hc_lo_ps, "hc_lo_ps"},
+        {&KernelTable::hc_comb_norm_v4, "hc_comb_norm_v4"},  // v0252-qwen4-hcfuse (both sets): float4 hc_comb_norm (balance / fast prefill)
+        {&KernelTable::hc_up_gm2_q8_0, "hc_up_gm2_q8_0"},  // v0252-qwen4-hcfuse c4 (both sets; gm2b gfx1151 only): HC up GEMM + gate mean in registers
+        {&KernelTable::hc_up_gm2b_q8_0, "hc_up_gm2b_q8_0"},
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

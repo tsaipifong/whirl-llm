@@ -94,6 +94,7 @@ u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits
         n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.lo
         n += B * cfg.n_embd * f4;                                  // hcb.zero
         n += B * (static_cast<u64>(cfg.q4.hc_rank) + cfg.q4.hc_count) * f4;  // hcb.loa, hcb.inj (v0252-qwen4-hcgpu)
+        n += 4ull * B * 272 * f4;  // hcb.dnp (v0252-qwen4-hcfuse: Context::hc_dnk_splits x max_batch x hc_dnk_rows)
         // v0252-qwen4-mtp: mtp_h holds hc E rows (the trunk residual the MTP block reads), and the MTP block's own
         // residual rows (hcb.mres, max_batch / hc rows) plus the chained-draft row (hcb.mchain), forward/hc.cpp mtpBodyHc
         n += static_cast<u64>(max_small_batch) * (W - cfg.n_embd) * f4;  // mtp_h, the hc part
