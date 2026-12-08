@@ -699,6 +699,10 @@ protected:
         // "1" on, "b" 128 tokens per block, other off): hc_up_gm2_q8_0 / hc_up_gm2b_q8_0 (gfx1151: the same bits as hc_up_gm_q8_0;
         // gfx1201: in place of the tuned up GEMM + hc_gate_mean, balance / fast prefill only)
         std::int8_t upgm2_mode = -1;
+        // v0252-qwen4-r97hcup: -1 read WHIRL_HC_UPEPI at the first prefill mixer (unset / "1" / other on, "0" off; the default since
+        // v0252-qwen4-r97hcupdef, speed_defaults.tsv hc-upepi-gfx1201): where hc_up_gm2_q8_0 runs
+        // (64 tokens per block), hc_up_gm2v_q8_0 instead (gfx1201 only; float4 xn / out epilogue through LDS, same per-element math)
+        std::int8_t upepi_mode = -1;
     };
     HcBufs hcb;
     // v0252-qwen4-prefill c5: the MoE kernel table a Q8_0-expert layer plans with (forward/ffn.cpp moeQ8View): moep_gu /
