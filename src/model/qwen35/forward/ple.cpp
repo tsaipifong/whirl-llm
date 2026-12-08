@@ -54,6 +54,9 @@ struct Context::PleState {
     std::shared_ptr<void> xpin;  // [hist + kRollbackRows][W] f32: the last conv input rows of a device block
     u32 pend_rows = 0, pend_seq = 0;
     std::int64_t pend_pos0 = 0;  // position of xpin row 0
+    // v0252-qwen4-pleov: WHIRL_PLE_EARLY (-1 = not read yet; default 0); early_n = rows pleEarly prepared for this forward
+    int early_env = -1;
+    u32 early_n = 0;
 };
 
 namespace {
@@ -69,35 +72,92 @@ void toHost(hip::Stream s, std::vector<T>& v, DevPtr src, u64 count) {
 
 }  // namespace
 
-void Context::pleBlock(u32 n) {
-    if (!whirl::ple::plePath(cfg)) return;
+void Context::pleState() {
     if (ple_src == nullptr) throw ModelError("PleUnsupported", "PLE n-gram table not opened (--ngram / --ngram-fast)");
     if (ple_w.key.ptr == 0 || ple_w.value.ptr == 0 || ple_w.norm_key == 0 || ple_w.norm_query == 0 || ple_w.norm_conv == 0 || ple_w.conv == 0)
         throw ModelError("PleUnsupported", "PLE weights not bound");
     const u32 E = cfg.n_embd;
     const u64 W = cfg.q4.hcWidth(E);
     if (static_cast<u64>(ple_src->heads()) * ple_src->dim() != E) throw ModelError("PleUnsupported", "PLE table rows do not make n_embd");
-    if (!ple_st) {
-        auto st = std::make_shared<PleState>();
-        st->d = whirl::ple::dimsOf(cfg);
-        const u64 K = cfg.q4.ple_conv;
-        toHost(stream, st->nk, ple_w.norm_key, W);
-        toHost(stream, st->nq, ple_w.norm_query, W);
-        toHost(stream, st->nc, ple_w.norm_conv, W);
-        toHost(stream, st->cw, ple_w.conv, W * K);
-        st->emb = alloc(static_cast<u64>(max_batch) * E * 4);
-        st->key = alloc(static_cast<u64>(max_batch) * W * 4);
-        st->val = alloc(static_cast<u64>(max_batch) * E * 4);
-        ple_st = std::move(st);
+    if (!ple_st || ple_st->emb == 0) {
+        q4prof::subBegin(stream);
+        pleHostState();
+        PleState& st = *ple_st;
+        st.emb = alloc(static_cast<u64>(max_batch) * E * 4);
+        st.key = alloc(static_cast<u64>(max_batch) * W * 4);
+        st.val = alloc(static_cast<u64>(max_batch) * E * 4);
+        q4prof::sub(stream, q4prof::ple_init);
     }
+}
+
+// the state's host side: norm / conv host copies (made once)
+void Context::pleHostState() {
+    if (ple_st) return;
+    const u64 W = cfg.q4.hcWidth(cfg.n_embd);
+    auto st = std::make_shared<PleState>();
+    st->d = whirl::ple::dimsOf(cfg);
+    const u64 K = cfg.q4.ple_conv;
+    toHost(stream, st->nk, ple_w.norm_key, W);
+    toHost(stream, st->nq, ple_w.norm_query, W);
+    toHost(stream, st->nc, ple_w.norm_conv, W);
+    toHost(stream, st->cw, ple_w.conv, W * K);
+    ple_st = std::move(st);
+}
+
+// v0252-qwen4-pleov: at the end of a load (WHIRL_PLE_WARM=1; default 0 = at the first block, as before), the PLE state's host
+// side: the norm / conv host copies and the device path's pinned conv-row buffer (hipHostMalloc: pinned host memory, no
+// VRAM). The device buffers stay at the first block (pleState / pleDevBlock): they are not in the load's VRAM fit, and the
+// server sizes its shared KV pool after the load. Same contents, made earlier: same bits.
+void Context::pleWarm() {
+    if (!whirl::ple::plePath(cfg) || ple_src == nullptr || ple_w.norm_key == 0 || ple_w.norm_query == 0 || ple_w.norm_conv == 0 ||
+        ple_w.conv == 0)
+        return;
+    const auto v = platform::env::get("WHIRL_PLE_WARM");
+    if (!(v && *v == "1")) return;
+    pleHostState();
     PleState& S = *ple_st;
-    qsaDeferred(true);  // v0252-qwen4-dgraph: the previous decode-graph token's indexer rows (this block syncs anyway)
-    const u32 H = ple_src->heads();
+    const u64 W = cfg.q4.hcWidth(cfg.n_embd);
+    if (!S.xpin && k.ple_gate_x != nullptr && k.ple_conv_inject != nullptr && S.d.hist() <= 32)
+        S.xpin = std::shared_ptr<void>(hip::hostMalloc(static_cast<std::size_t>(S.d.hist() + whirl::ple::kRollbackRows) * W * 4), hip::hostFree);
+}
+
+// v0252-qwen4-pleov: a prefill block's host part before the embedding is enqueued (WHIRL_PLE_EARLY=1; default off). Only
+// blocks pleBlock would read through the non-pinned path (more than max_small_batch rows, not inside a graph capture).
+void Context::pleEarly(u32 n) {
+    if (ple_st) ple_st->early_n = 0;
+    if (!whirl::ple::plePath(cfg) || n <= max_small_batch || hcg.capturing) return;
+    pleState();
+    PleState& S = *ple_st;
+    if (S.early_env < 0) {
+        const auto v = platform::env::get("WHIRL_PLE_EARLY");
+        S.early_env = (v && *v == "1") ? 1 : 0;
+    }
+    if (S.early_env != 1) return;
+    pleRead(n);
+    S.early_n = n;
+}
+
+// v0252-qwen4-pleov: the rest of pleEarly's host part, after runHc enqueued the embedding / hc init (the GPU runs them now)
+void Context::pleEarlyRows(u32 n) {
+    if (!ple_st || ple_st->early_n != n) return;
+    pleRows(n);
+}
+
+void Context::pleHost(u32 n) {
+    pleRead(n);
+    pleRows(n);
+}
+
+void Context::pleRead(u32 n) {
+    PleState& S = *ple_st;
+    const u32 E = cfg.n_embd;
+    const u64 W = cfg.q4.hcWidth(E);
     // the rows: tokens and positions as the embedding / attention read them (device-resident decode and E1 rows included)
     // v0252-qwen4-dgraph: one row (decode) through pinned memory and async copies: one sync here, one before applyRows;
     // v0252-qwen4-mtp: the same for up to max_small_batch rows (an MTP verify): the same data, two syncs instead of seven
     constexpr u32 pin_rows = max_small_batch;
     const bool one = n <= pin_rows;
+    q4prof::subBegin(stream);
     // the staging is pinned at the first small block (a decode step or a verify), not at the first block (a prefill:
     // hipHostMalloc inside the prefill cost ~1% of a 1725-token prefill, timing_final.txt)
     if (one && !S.pin)
@@ -105,10 +165,6 @@ void Context::pleBlock(u32 n) {
             hip::hostMalloc(2 * pin_rows * 4 + static_cast<std::size_t>(pin_rows) * (2 * static_cast<std::size_t>(E) + 2 * static_cast<std::size_t>(W)) * 4),
             hip::hostFree);
     auto* pin_i = static_cast<std::int32_t*>(S.pin.get());
-    float* pin_emb = reinterpret_cast<float*>(static_cast<unsigned char*>(S.pin.get()) + 2 * pin_rows * 4);
-    float* pin_key = pin_emb + static_cast<std::size_t>(pin_rows) * E;
-    float* pin_val = pin_key + static_cast<std::size_t>(pin_rows) * W;
-    float* pin_res = pin_val + static_cast<std::size_t>(pin_rows) * E;
     if (one) {
         if (S.h_ids.size() < n) S.h_ids.resize(n);
         if (S.h_pos.size() < n) S.h_pos.resize(n);
@@ -125,6 +181,7 @@ void Context::pleBlock(u32 n) {
         toHost(stream, S.h_ids, ids, n);
         toHost(stream, S.h_pos, pos_buf, n);
     }
+    q4prof::sub(stream, q4prof::ple_readback);
     S.meta.assign(n, {});
     if (bplan != nullptr) {
         u32 r = 0;
@@ -157,14 +214,43 @@ void Context::pleBlock(u32 n) {
         // a sequence that starts over (its run begins at position 0) drops what an earlier use of the slot left
         if (S.meta[r].pos == 0 && (r == 0 || S.meta[r - 1].seq != S.meta[r].seq)) h.clear();
     }
+}
+
+void Context::pleRows(u32 n) {
+    PleState& S = *ple_st;
+    const u32 E = cfg.n_embd;
+    const u32 H = ple_src->heads();
+    q4prof::subBegin(stream);
     S.rows.resize(static_cast<std::size_t>(n) * H);
     whirl::ple::tableRows(S.d, S.meta, S.hist, H,
                    [this](std::int64_t t, std::span<const std::int64_t> prev, std::span<std::uint32_t> out) { ple_src->rowsAt(t, prev, out); },
                    S.rows.data());
+    q4prof::sub(stream, q4prof::ple_hash);
     q4prof::lap(stream, q4prof::ple_rows);
     S.h_emb.resize(static_cast<std::size_t>(n) * E);
     ple_src->fetch(S.rows, S.h_emb);
     q4prof::lap(stream, q4prof::ple_fetch);
+}
+
+void Context::pleBlock(u32 n) {
+    if (!whirl::ple::plePath(cfg)) return;
+    pleState();
+    PleState& S = *ple_st;
+    const u32 E = cfg.n_embd;
+    const u64 W = cfg.q4.hcWidth(E);
+    qsaDeferred(true);  // v0252-qwen4-dgraph: the previous decode-graph token's indexer rows (this block syncs anyway)
+    constexpr u32 pin_rows = max_small_batch;
+    const bool one = n <= pin_rows;
+    if (S.early_n == n && !one) {
+        S.early_n = 0;  // pleEarly did the host part of this forward (before the embedding)
+    } else {
+        S.early_n = 0;
+        pleHost(n);
+    }
+    float* pin_emb = reinterpret_cast<float*>(static_cast<unsigned char*>(S.pin.get()) + 2 * pin_rows * 4);
+    float* pin_key = pin_emb + static_cast<std::size_t>(pin_rows) * E;
+    float* pin_val = pin_key + static_cast<std::size_t>(pin_rows) * W;
+    float* pin_res = pin_val + static_cast<std::size_t>(pin_rows) * E;
     if (one) {
         std::copy(S.h_emb.begin(), S.h_emb.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(n) * E), pin_emb);
         hip::uploadAsync(S.emb, pin_emb, static_cast<std::size_t>(n) * E * 4, stream);
@@ -226,12 +312,14 @@ bool Context::pleDevBlock(u32 n) {
         if (S.h_pos[r] != S.h_pos[0] + static_cast<std::int64_t>(r)) return false;
     const u32 E = d.E, HC = d.hc, W = d.W(), K = d.kernel;
     const u32 keep = std::min(n, hist + whirl::ple::kRollbackRows);
+    q4prof::subBegin(stream);
     if (S.gate == 0) {
         S.gate = alloc(static_cast<u64>(max_batch) * HC * 4);
         S.xh = alloc(static_cast<u64>(std::max(hist, 1u)) * W * 4);
     }
     if (!S.xpin)
         S.xpin = std::shared_ptr<void>(hip::hostMalloc(static_cast<std::size_t>(hist + whirl::ple::kRollbackRows) * W * 4), hip::hostFree);
+    q4prof::sub(stream, q4prof::ple_init);
     // the conv input rows of the hist positions before the block (the History after this block's clear, as applyRows reads them)
     const std::int64_t p0 = S.h_pos[0];
     const whirl::ple::History& h = S.hist[cur_seq];
@@ -244,6 +332,7 @@ bool Context::pleDevBlock(u32 n) {
         hmask |= 1u << j;
     }
     if (hmask != 0) hcToDev(S.xh, S.h_xh, static_cast<u64>(hist) * W);
+    q4prof::sub(stream, q4prof::ple_dev_prep);
     const float inv = 1.0f / std::sqrt(static_cast<float>(E));  // as whirl::ple::gate
     hip::launch(k.ple_gate_x, D((static_cast<u64>(n) * HC + 63) / 64), D(64), 0, stream, S.key, S.val, hcb.res, ple_w.norm_key,
                 ple_w.norm_query, ple_w.norm_conv, S.gate, I(n), I(E), I(HC), d.eps, inv);
@@ -251,6 +340,7 @@ bool Context::pleDevBlock(u32 n) {
                 I(HC), I(K), I(d.dil), I(hist), hmask);
     // the block's last conv input rows (S.key now holds x) for the History; applied at the next block's start
     hip::downloadAsync(S.xpin.get(), S.key + static_cast<u64>(n - keep) * W * 4, static_cast<std::size_t>(keep) * W * 4, stream);
+    q4prof::sub(stream, q4prof::ple_dev_kern);
     S.pend_rows = keep;
     S.pend_seq = cur_seq;
     S.pend_pos0 = p0 + static_cast<std::int64_t>(n - keep);

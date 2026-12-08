@@ -238,6 +238,10 @@ void Context::runHc(u32 n) {
         if (i + 1 < layers.size()) return pleAt(i + 1) ? nullptr : &hc_layers[i + 1].attn;
         return head_fuse ? &hc_head : nullptr;
     };
+    // v0252-qwen4-pleov: a prefill block's PLE ids / pos read back before the embedding is enqueued, its row hashes and
+    // table read right after, so the GPU runs the embedding / hc init while the host reads the table (WHIRL_PLE_EARLY=1;
+    // default off; pleBlock then skips its host part)
+    pleEarly(n);
     xq_src = 0;
     x16_src = 0;
     hip::launch(k.get_rows[ti(tok_embd.ty)], D(8, n), D(128), 0, stream, tok_embd.ptr, tok_embd.row_bytes, ids, x, I(cfg.n_embd));
@@ -246,6 +250,7 @@ void Context::runHc(u32 n) {
     // the wide residual starts as hc copies of the embedding row (on the device; with the first mixer's norm when fused)
     const HcMixW* normed = layers.empty() ? (head_fuse ? &hc_head : nullptr) : (fuse && !pleAt(0) ? &hc_layers[0].attn : nullptr);
     hcCombine(n, normed, 2);  // normed: the mixer whose grouped norm of hcb.res rows [0, n) hcb.xn holds
+    pleEarlyRows(n);
     q4prof::lap(stream, q4prof::embed_init);
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const Layer& L = layers[i];

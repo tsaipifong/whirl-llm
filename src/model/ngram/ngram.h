@@ -19,8 +19,10 @@
 #include "whirl/gguf.h"
 #include "whirl/numerics.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -124,6 +126,10 @@ public:
     void prefetch(std::span<const std::uint32_t> rows) const;
     // rows.size() * dim floats into out (row-major, in the order given).
     void fetch(std::span<const std::uint32_t> rows, std::span<float> out) const;
+    // v0252-qwen4-pleov: prefetch + fetch split over `parts` contiguous slices of rows, run on the OS thread pool
+    // (platform::sys::parallelFor), each slice prefetching then decoding its own rows; out as fetch (same values, the
+    // decode of a row does not depend on the thread). parts <= 1: prefetch(rows) then fetch(rows, out) on this thread.
+    void fetchParallel(std::span<const std::uint32_t> rows, std::span<float> out, std::uint32_t parts) const;
 
     Table(Table&&) noexcept = default;
     Table& operator=(Table&&) noexcept = default;
@@ -134,6 +140,22 @@ private:
     TableInfo info_;
     const std::uint8_t* data_ = nullptr;  // first row inside the mapping
 };
+
+// v0252-qwen4-pleov: the host threads a prefill's row fetch may use, from the value of WHIRL_PLE_THREADS (read by the
+// loader through the env snapshot): 1..64 (above 64: 64); unset, empty, 0 or not a number: kDefaultPleThreads.
+// WHIRL_PLE_THREADS=1 = one thread, the fetch before this item. Default 8 since 2026-12-08 (main session KEEP, ADR-0019
+// paired screens scratch/qwen4_pleov/verdict_*_pleov_thr_*.txt, threads 8 vs 1, prefill): R9700 balance 2k +6.66 % +-0.99,
+// 8k +9.18 % +-0.91, fast 2k +5.88 % +-3.07 (8k +7.58 % +-8.18 OPEN); 8060S balance 2k +3.49 % +-0.93, 8k +3.06 % +-0.97,
+// fast 2k +2.82 % +-0.65, 8k +2.95 % +-0.69; decode OPEN (unchanged path); same bits (fetchParallel == fetch).
+inline constexpr std::uint32_t kDefaultPleThreads = 8;
+std::uint32_t parseThreads(const std::optional<std::string>& v);
+// v0252-qwen4-pleov: slices for a fetch of `rows` table rows with `threads` threads: one slice per kMinRowsPerPart rows,
+// at most `threads` (a decode step's 16 rows stay on one thread).
+inline constexpr std::uint32_t kMinRowsPerPart = 512;
+inline std::uint32_t fetchParts(std::size_t rows, std::uint32_t threads) {
+    const std::size_t by_rows = rows / kMinRowsPerPart;
+    return static_cast<std::uint32_t>(std::max<std::size_t>(1, std::min<std::size_t>(threads, by_rows)));
+}
 
 // The table file identity for the prefix-cache fingerprint (cache::FingerprintInputs::ngram): name, size, type, rows
 // and the header hash. Two files with equal identity have the same keys, directory and size.

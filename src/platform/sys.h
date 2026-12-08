@@ -9,7 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
+#include <vector>
 
 namespace whirl::platform::sys {
 
@@ -26,5 +28,33 @@ struct MemRange {
     std::size_t size = 0;
 };
 std::size_t prefetch(std::span<const MemRange> ranges);
+
+// v0252-qwen4-pleov: run fn(ctx, i) once for every i in [0, n) on the process's OS thread pool (Windows: one TP_WORK
+// object submitted n - 1 times; the calling thread takes items too) and return when every item has finished. The pool's
+// threads are made and kept by the OS, never started per call. n <= 1 runs on the calling thread. fn must not throw
+// (parallelFor below catches for it).
+void runOnPool(std::size_t n, void (*fn)(void* ctx, std::size_t i), void* ctx);
+
+// runOnPool for a callable f(i); the first exception (by item index) is rethrown on the calling thread after all items ran
+template <class F>
+void parallelFor(std::size_t n, F&& f) {
+    struct Ctx {
+        F* f;
+        std::vector<std::exception_ptr> err;
+    } c{&f, std::vector<std::exception_ptr>(n)};
+    runOnPool(
+        n,
+        [](void* p, std::size_t i) {
+            Ctx& x = *static_cast<Ctx*>(p);
+            try {
+                (*x.f)(i);
+            } catch (...) {
+                x.err[i] = std::current_exception();
+            }
+        },
+        &c);
+    for (const std::exception_ptr& e : c.err)
+        if (e) std::rethrow_exception(e);
+}
 
 }  // namespace whirl::platform::sys

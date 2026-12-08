@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <vector>
 
 namespace whirl::platform::sys {
@@ -59,6 +60,37 @@ std::size_t prefetch(std::span<const MemRange> ranges) {
     if (e.empty()) return 0;
     if (!fn(GetCurrentProcess(), static_cast<ULONG_PTR>(e.size()), e.data(), 0)) return 0;
     return e.size();
+}
+
+namespace {
+
+struct PoolJob {
+    void (*fn)(void*, std::size_t);
+    void* ctx;
+    std::size_t n;
+    std::atomic<std::size_t> next{0};
+    void drain() {
+        for (std::size_t i = next.fetch_add(1, std::memory_order_relaxed); i < n; i = next.fetch_add(1, std::memory_order_relaxed)) fn(ctx, i);
+    }
+};
+
+void CALLBACK poolWork(PTP_CALLBACK_INSTANCE, PVOID p, PTP_WORK) { static_cast<PoolJob*>(p)->drain(); }
+
+}  // namespace
+
+void runOnPool(std::size_t n, void (*fn)(void* ctx, std::size_t i), void* ctx) {
+    PoolJob job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.n = n;
+    PTP_WORK w = n > 1 ? CreateThreadpoolWork(poolWork, &job, nullptr) : nullptr;
+    if (w != nullptr)
+        for (std::size_t i = 1; i < n; ++i) SubmitThreadpoolWork(w);
+    job.drain();  // the calling thread takes items too (all of them when the work object could not be made)
+    if (w != nullptr) {
+        WaitForThreadpoolWorkCallbacks(w, FALSE);
+        CloseThreadpoolWork(w);
+    }
 }
 
 }  // namespace whirl::platform::sys
