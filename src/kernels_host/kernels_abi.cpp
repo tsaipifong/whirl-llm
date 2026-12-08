@@ -532,6 +532,10 @@ void loadMoe(MoeKernels& k, const Loader& L) {
         k.gemmr_moegu32 = L.opt("gemmr_moegu32_mxfp4");
         k.gemmr_moedn = L.opt("gemmr_moedn_mxfp4");
         k.gemmr_moedn32 = L.opt("gemmr_moedn32_mxfp4");
+        k.gemmr_moegu_q8 = L.opt("gemmr_moegu_q8_0");  // v0252-qwen4-shared c1 (gfx1201)
+        k.gemmr_moegu32_q8 = L.opt("gemmr_moegu32_q8_0");
+        k.gemmr_moedn_q8 = L.opt("gemmr_moedn_q8_0");
+        k.gemmr_moedn32_q8 = L.opt("gemmr_moedn32_q8_0");
         k.moe_gather_fp8 = L.opt("moe_gather_fp8");
     }
     // feat026-moep (gfx1151 code object only; all optional; v0251-a7port: kMoepDefault is the gfx1151 default)

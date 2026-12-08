@@ -2,7 +2,8 @@
 // Context::runHc (forward/hc.cpp) and its PLE / QSA calls (forward/ple.cpp, forward/qsa.cpp) by host wall clock with a
 // stream sync at each stage boundary, and prints one table per row kind (decode = 1-row forwards, prefill = wider) to
 // stderr at process exit. Measurement only: with the switch off every call returns at the first test (no sync, no clock
-// read), so the default path's work and output are unchanged. A qwen35 / qwen35moe model never comes here.
+// read), so the default path's work and output are unchanged. A qwen35 / qwen35moe model comes only to the gdn / moe layer
+// timers (prefill-wide calls; v0252-qwen4-gdnpf, v0252-qwen4-shared).
 // Include only from the forward sources, after forward_internal.h.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -82,6 +83,9 @@ enum Sub : int {
     qsa_kvcopy,     // kv_dq_rows_r f16 K / V copy (WMMA form)
     qsa_main,       // qsa_sxm<NP> / qsa_kgm<NP> (WMMA form)
     qsa_oproj,      // output projection
+    // v0252-qwen4-shared: moeBlock entry (input norm unless the hc mixer did it) + router logits (+ top-k), before the
+    // prefill grouping; with moe_route .. moe_comb the whole timed moeBlock
+    moe_norm_router,
     n_sub
 };
 
@@ -92,7 +96,8 @@ inline const char* subName(int s) {
                                              "gdn.proj_in",       "gdn.gates",     "gdn.conv",   "gdn.l2",       "gdn.chunk_prep",
                                              "gdn.scan",          "gdn.gated_norm", "gdn.proj_out",
                                              "qsa.kv_proj",       "qsa.q_proj",    "qsa.score",  "qsa.topk",     "qsa.vis",
-                                             "qsa.attn_scalar",   "qsa.kv_f16copy", "qsa.attn_wmma", "qsa.o_proj"};
+                                             "qsa.attn_scalar",   "qsa.kv_f16copy", "qsa.attn_wmma", "qsa.o_proj",
+                                             "moe.norm_router"};
     return k[s];
 }
 
@@ -104,6 +109,12 @@ struct Acc {
     double total_ms = 0, xfer_ms = 0;
     long long calls = 0, rows = 0, syncs = 0;
     long long gdn_layers = 0, gdn_rows = 0;  // v0252-qwen4-gdnpf: gdnLayer calls and their rows (summed over the layers)
+    // v0252-qwen4-shared: timed prefill moeBlock calls and their rows, by routed-expert class (0 MXFP4, 1 other: Q8_0), the
+    // MoE sub-steps by class, and the prefill plans taken (packed signature, see moePlan) with their call counts
+    std::array<long long, 2> moe_layers{}, moe_rows{};
+    std::array<std::array<double, 6>, 2> moe_sub{};  // moe_route .. moe_comb, moe_norm_router
+    std::array<std::array<std::uint32_t, 2>, 8> plan_sig{};  // {signature + 1, class}
+    std::array<long long, 8> plan_n{};
 };
 
 // v0252-qwen4-qsaunion: key coverage of the sparse prefill selection (WMMA form; host copy of the qsa_vis bit rows): per
@@ -125,6 +136,8 @@ struct State {
     Clock::time_point t0, lap, sub_t;
     bool hc_fwd = false;  // v0252-qwen4-gdnpf: inside an hc forward (begin() .. end(); that forward already syncs per stage)
     bool gdn_on = false;  // v0252-qwen4-gdnpf: this gdnLayer is timed (gdnBegin)
+    bool moe_on = false;  // v0252-qwen4-shared: this moeBlock is timed (moeBegin)
+    int moe_cls = 0;
 };
 
 inline void printAtExit();
@@ -209,6 +222,49 @@ inline void gdnSub(hip::Stream s, Sub k) {
     S.sub_t = now;
 }
 
+// v0252-qwen4-shared: start of a moeBlock of n rows; q8 = a routed expert tensor that is not MXFP4; grouped = the block takes
+// the grouped prefill GEMMs (decode experts are not timed here). Timed as gdnBegin: inside an hc forward, or a
+// prefill-wide call (n > 64) outside it (no sync inside a decode graph capture)
+inline void moeBegin(hip::Stream s, std::uint32_t n, bool q8, bool grouped) {
+    State& S = st();
+    if (!S.on) return;
+    S.moe_on = grouped && (S.hc_fwd || n > 64);
+    if (!S.moe_on) return;
+    hip::streamSync(s);
+    S.kind = n > 1 ? 1 : 0;
+    S.moe_cls = q8 ? 1 : 0;
+    S.a[S.kind].moe_layers[S.moe_cls]++;
+    S.a[S.kind].moe_rows[S.moe_cls] += n;
+    S.sub_t = Clock::now();
+}
+
+// v0252-qwen4-shared: close a moeBlock sub-step (no-op when moeBegin did not time this block)
+inline void moeSub(hip::Stream s, Sub k) {
+    State& S = st();
+    if (!S.on || !S.moe_on) return;
+    hip::streamSync(s);
+    const auto now = Clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - S.sub_t).count();
+    S.a[S.kind].sub[k] += ms;
+    const int j = k == moe_norm_router ? 5 : k - moe_route;
+    if (j >= 0 && j < 6) S.a[S.kind].moe_sub[S.moe_cls][j] += ms;
+    S.sub_t = now;
+}
+
+// v0252-qwen4-shared: count the prefill plan of the timed moeBlock (sig: kind | flags << 3 | gu_bn << 12 | bn << 20)
+inline void moePlan(std::uint32_t sig) {
+    State& S = st();
+    if (!S.on || !S.moe_on) return;
+    Acc& A = S.a[S.kind];
+    for (std::size_t i = 0; i < A.plan_sig.size(); ++i) {
+        if (A.plan_sig[i][0] == 0) A.plan_sig[i] = {sig + 1, static_cast<std::uint32_t>(S.moe_cls)};
+        if (A.plan_sig[i][0] == sig + 1 && A.plan_sig[i][1] == static_cast<std::uint32_t>(S.moe_cls)) {
+            A.plan_n[i]++;
+            return;
+        }
+    }
+}
+
 inline void end(hip::Stream s) {
     State& S = st();
     if (!S.on) return;
@@ -252,22 +308,47 @@ inline void xfer(Clock::time_point t) {
     S.a[S.kind].syncs++;
 }
 
+// v0252-qwen4-shared: the shared parts (DeltaNet, MoE by expert class) per 1k LAYER rows (every model; the hc table below
+// is per 1k prompt rows)
+inline void printLayerRows(const Acc& A, const char* kn) {
+    if (A.gdn_layers > 0) {
+        double g = 0;
+        for (int i = gdn_proj_in; i <= gdn_proj_out; ++i) g += A.sub[i];
+        const double per = static_cast<double>(A.gdn_rows) / 1000.0;
+        std::fprintf(stderr, "q4prof | %s gdn layers: %lld gdnLayer calls, %lld layer rows, gdn sub sum %.1f ms, %.3f ms per 1k layer rows\n", kn,
+                     A.gdn_layers, A.gdn_rows, g, g / per);
+        for (int i = gdn_proj_in; i <= gdn_proj_out; ++i)
+            std::fprintf(stderr, "q4prof | %s   lsub %-18s %10.3f ms %6.1f %%\n", kn, subName(i), A.sub[i] / per, g > 0 ? 100.0 * A.sub[i] / g : 0.0);
+    }
+    static constexpr const char* cls[2] = {"mxfp4", "q8_0/other"};
+    static constexpr const char* kinds[5] = {"fp8", "fused_gu", "gemmr", "generic", "moep"};
+    for (int c = 0; c < 2; ++c) {
+        if (A.moe_layers[c] == 0) continue;
+        double m = 0;
+        for (double v : A.moe_sub[c]) m += v;
+        const double per = static_cast<double>(A.moe_rows[c]) / 1000.0;
+        std::fprintf(stderr, "q4prof | %s moe layers [%s]: %lld moeBlock calls, %lld layer rows, moe sum %.1f ms, %.3f ms per 1k layer rows\n", kn,
+                     cls[c], A.moe_layers[c], A.moe_rows[c], m, m / per);
+        for (int j = 0; j < 6; ++j) {
+            const int i = j == 5 ? moe_norm_router : moe_route + j;
+            std::fprintf(stderr, "q4prof | %s   lsub[%s] %-18s %10.3f ms %6.1f %%\n", kn, cls[c], subName(i), A.moe_sub[c][j] / per,
+                         m > 0 ? 100.0 * A.moe_sub[c][j] / m : 0.0);
+        }
+    }
+    for (std::size_t i = 0; i < A.plan_sig.size() && A.plan_sig[i][0] != 0; ++i) {
+        const std::uint32_t g = A.plan_sig[i][0] - 1;
+        std::fprintf(stderr,
+                     "q4prof | %s moe plan [%s] x%lld: kind=%s comb_fused=%u comb_atomic=%u comb_fix=%u ydh=%u comb4=%u rbf=%u skip=%u small=%u gu_bn=%u bn=%u\n",
+                     kn, cls[A.plan_sig[i][1]], A.plan_n[i], (g & 7) < 5 ? kinds[g & 7] : "?", (g >> 3) & 1, (g >> 4) & 1, (g >> 5) & 1, (g >> 6) & 1,
+                     (g >> 7) & 1, (g >> 8) & 1, (g >> 9) & 1, (g >> 10) & 1, (g >> 12) & 0xff, (g >> 20) & 0xfff);
+    }
+}
+
 inline void printAtExit() {
     State& S = st();
     for (int k = 0; k < 2; ++k) {
         const Acc& A = S.a[k];
-        if (A.calls == 0 && A.gdn_layers > 0) {
-            // v0252-qwen4-gdnpf: a model without the hc forward timer (qwen35 / qwen35moe): the gdn sub-steps alone
-            double g = 0;
-            for (int i = gdn_proj_in; i <= gdn_proj_out; ++i) g += A.sub[i];
-            const double per = static_cast<double>(A.gdn_rows) / 1000.0;
-            std::fprintf(stderr, "q4prof | %s gdn only: %lld gdnLayer calls, %lld layer rows, gdn sub sum %.1f ms (per 1k layer rows below)\n",
-                         k == 0 ? "decode" : "prefill", A.gdn_layers, A.gdn_rows, g);
-            for (int i = gdn_proj_in; i <= gdn_proj_out; ++i)
-                std::fprintf(stderr, "q4prof | %s   sub %-18s %10.3f ms %6.1f %%\n", k == 0 ? "decode " : "prefill", subName(i), A.sub[i] / per,
-                             g > 0 ? 100.0 * A.sub[i] / g : 0.0);
-            continue;
-        }
+        printLayerRows(A, k == 0 ? "decode " : "prefill");
         if (A.calls == 0) continue;
         double sum = 0;
         for (double v : A.ms) sum += v;

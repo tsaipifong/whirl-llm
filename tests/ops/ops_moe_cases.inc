@@ -50,6 +50,10 @@ kn::KernelTable moeTable(bool g1151) {
         k.gemmr_moegu32 = tag("gemmr_moegu32");
         k.gemmr_moedn = tag("gemmr_moedn");
         k.gemmr_moedn32 = tag("gemmr_moedn32");
+        k.gemmr_moegu_q8 = tag("gemmr_moegu_q8");  // v0252-qwen4-shared c1
+        k.gemmr_moegu32_q8 = tag("gemmr_moegu32_q8");
+        k.gemmr_moedn_q8 = tag("gemmr_moedn_q8");
+        k.gemmr_moedn32_q8 = tag("gemmr_moedn32_q8");
         k.gemm8_moe = tag("gemm8_moe");
         k.gemm8_moe32 = tag("gemm8_moe32");
         k.gemm8_moeh = tag("gemm8_moeh");
@@ -1230,6 +1234,32 @@ void testOpsMoe() {
     norbf.moe_rbf = false;
     pl = ops::chooseMoe(p, norbf, k97, k97.silu_mul_x8h);
     CHECK(pl.kind == ops::MoePrefillKind::generic && nameOf(pl.g_gate) == "gemm_moe_mxfp4" && pl.gu_pgrid.y == 4 && pl.dn_pgrid.y == 16);
+    {
+        // v0252-qwen4-shared c1: Q8_0 experts - moe_rq8 (the product sets it unless WHIRL_MOER_Q8=0, ffn.cpp; MoeFlags keeps it
+        // off like moe_fp8) -> the gemmr Q8_0 twins in every mode, never without moe_rbf; off (WHIRL_MOER_Q8=0) -> generic;
+        // MXFP4 experts never take a Q8_0 twin; the 8060S (no Q8_0 gemmr twins in its code object) never takes gemmr
+        ops::MoeProblem q8p = p;
+        q8p.gate_ty = q8p.up_ty = q8p.down_ty = GgmlType::q8_0;
+        ops::MoePlan ql = ops::chooseMoe(q8p, bal, k97, k97.silu_mul_x8h);
+        CHECK(ql.kind == ops::MoePrefillKind::generic);
+        {
+            ops::MoeFlags on8 = bal;
+            on8.moe_rq8 = true;
+            const ops::MoePrefillKind k8off = ops::chooseMoe(q8p, bal, k8, k8.silu_mul_x8h).kind;
+            CHECK(ops::chooseMoe(q8p, on8, k8, k8.silu_mul_x8h).kind == k8off && k8off != ops::MoePrefillKind::gemmr);
+        }
+        for (ops::MoeFlags ff : {pre, bal}) {
+            ff.moe_rq8 = true;
+            ql = ops::chooseMoe(q8p, ff, k97, k97.silu_mul_x8h);
+            CHECK(ql.kind == ops::MoePrefillKind::gemmr && nameOf(ql.fgu) == "gemmr_moegu_q8" && nameOf(ql.fdn) == "gemmr_moedn_q8" &&
+                  ql.bits == ops::MoeBits::moe_f16_gemm);
+            ff.moe_rbf = false;
+            CHECK(ops::chooseMoe(q8p, ff, k97, k97.silu_mul_x8h).kind == ops::MoePrefillKind::generic);
+        }
+        ops::MoeFlags rq = pre;
+        rq.moe_rq8 = true;
+        CHECK(nameOf(ops::chooseMoe(p, rq, k97, k97.silu_mul_x8h).fgu) == "gemmr_moegu");
+    }
     // the 8060S: the fused gate + up + SwiGLU over 64-token tiles, down over 32-token tiles (bn 32)
     pl = ops::chooseMoe(p, bal, k8, k8.silu_mul_x8h);
     CHECK(pl.kind == ops::MoePrefillKind::fused_gu && pl.bn == 32 && pl.max_tiles64 == 4096 * 8 / 64 + 256 && nameOf(pl.fgu) == "gemm_moegu_mxfp4");

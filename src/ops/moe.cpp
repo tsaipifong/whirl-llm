@@ -38,6 +38,12 @@ bool gemmrGu(const MoeProblem& p, const MoeFlags& f, const kernels::MoeKernels& 
            k.gemmr_moegu != nullptr && k.gemmr_moegu32 != nullptr && k.gemmr_moedn != nullptr && k.gemmr_moedn32 != nullptr &&
            kernels::gemmrMoeShapeOk(p.gate_ncols, p.down_ncols);
 }
+// v0252-qwen4-shared c1 (WHIRL_MOER_Q8): the Q8_0 twins of the gemmr grouped GEMMs (gfx1201) for Q8_0 experts
+bool gemmrQ8(const MoeProblem& p, const MoeFlags& f, const kernels::MoeKernels& k) {
+    return f.moe_rq8 && f.moe_rbf && p.gate_ty == GgmlType::q8_0 && p.up_ty == GgmlType::q8_0 && p.down_ty == GgmlType::q8_0 &&
+           p.gate_rb == p.up_rb && k.gemmr_moegu_q8 != nullptr && k.gemmr_moegu32_q8 != nullptr && k.gemmr_moedn_q8 != nullptr &&
+           k.gemmr_moedn32_q8 != nullptr && kernels::gemmrMoeShapeOk(p.gate_ncols, p.down_ncols);
+}
 // Prefill experts on the MXFP4 x fp8 grouped GEMM: all three expert tensors MXFP4 with load-time row exponents,
 // fp8 prefill on (speed mode), kernels present.
 bool fp8Gu(const MoeProblem& p, const MoeFlags& f, const kernels::MoeKernels& k, Function silu_mul_x8h) {
@@ -336,12 +342,12 @@ MoePlan chooseMoe(const MoeProblem& p, const MoeFlags& f_in, const kernels::MoeK
             pl.comb4 = true;
             pl.comb_grid = D((E + 1023) / 1024, n);
         }
-    } else if (gemmrGu(p, f, k)) {
+    } else if (const bool rq8 = gemmrQ8(p, f, k); rq8 || gemmrGu(p, f, k)) {
         // MXFP4 experts, f16 activations (precise): gate + up + SwiGLU in one grouped GEMM, then down; row block
         // fastest grid, empty 16-token fragments skipped - every value as the generic path
         pl.kind = MoePrefillKind::gemmr;
-        pl.fgu = bn == 32 ? k.gemmr_moegu32 : k.gemmr_moegu;
-        pl.fdn = bn == 32 ? k.gemmr_moedn32 : k.gemmr_moedn;
+        pl.fgu = rq8 ? (bn == 32 ? k.gemmr_moegu32_q8 : k.gemmr_moegu_q8) : bn == 32 ? k.gemmr_moegu32 : k.gemmr_moegu;
+        pl.fdn = rq8 ? (bn == 32 ? k.gemmr_moedn32_q8 : k.gemmr_moedn_q8) : bn == 32 ? k.gemmr_moedn32 : k.gemmr_moedn;
         pl.gu_pgrid = D(max_tiles * ((F + 63) / 64));
         pl.dn_pgrid = D(max_tiles * ((E + 127) / 128));
     } else {
