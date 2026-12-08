@@ -29,7 +29,10 @@
 
 #include "q4prof.h"  // v0252-qwen4-prof: WHIRL_Q4PROF stage timer (default off)
 
+#include <algorithm>  // v0252-qwen4-qsaunion
 #include <cstdio>  // v0252-qwen4-sparse: WHIRL_QSA_DUMPSEL
+#include <cstdlib>  // v0252-qwen4-qsaunion: std::strtoul, std::atexit
+#include <vector>
 
 namespace whirl::qwen35 {
 
@@ -288,6 +291,61 @@ void Context::qsaFlush() {
 namespace {
 constexpr u32 kSpRows = 64;     // rows per score / top-k / attention chunk (the scores scratch is kSpRows x max_blocks)
 constexpr u32 kSpUnits = 128;   // rows x splits of the attention partials
+// v0252-qwen4-qsaunion: rows per score / top-k / vis launch (the scalar attention keeps its kSpRows pieces, so its split
+// partition and bits stay as before). WHIRL_QSA_CHUNK=<rows> (a multiple of kSpRows, 64 .. 1024; default 512), capped
+// so that the scores scratch stays within 16 MiB at long contexts.
+u32 spChunkEnv() {
+    static const u32 v = [] {
+        const auto e = platform::env::get("WHIRL_QSA_CHUNK");
+        u32 r = 8 * kSpRows;
+        if (e && !e->empty()) r = static_cast<u32>(std::strtoul(e->c_str(), nullptr, 10));
+        r = std::clamp<u32>(r / kSpRows * kSpRows, kSpRows, 1024);
+        return r;
+    }();
+    return v;
+}
+u32 spChunk(u32 max_blocks) {
+    const u64 cap = (16ull << 20) / (static_cast<u64>(std::max<u32>(max_blocks, 1)) * 4) / kSpRows * kSpRows;
+    return static_cast<u32>(std::max<u64>(kSpRows, std::min<u64>(spChunkEnv(), cap)));
+}
+// v0252-qwen4-qsaunion: WHIRL_QSA_SCORE8 (default on, "0" off): qsa_score scores 8-row tiles (each thread keeps its pooled key in registers;
+// same arithmetic, same scores); needs idx_dim 128 and idx_heads * idx_dim <= 512, else one row per grid row as before.
+int scoreRows() {
+    static const int v = [] {
+        const auto e = platform::env::get("WHIRL_QSA_SCORE8");
+        return (e && *e == "0") ? 1 : 8;
+    }();
+    return v;
+}
+// v0252-qwen4-qsaunion: qsa_topk's algorithm, WHIRL_QSA_TOPK (default on) the radix form (same selection, every mode); "0" the bit form.
+int topkAlg() {
+    static const int v = [] {
+        const auto e = platform::env::get("WHIRL_QSA_TOPK");
+        return (e && *e == "0") ? 0 : 1;
+    }();
+    return v;
+}
+// WHIRL_QSA_TOPKCHK=1 (debug, nothing kept): after every radix top-k the bit form runs again on the same scores and the
+// two selections are compared on the host; the counts are printed at exit.
+struct TopkChk {
+    long long rows = 0, bad = 0;
+};
+TopkChk& topkChk() {
+    static TopkChk c;
+    return c;
+}
+bool topkChkOn() {
+    static const bool v = [] {
+        const auto e = platform::env::get("WHIRL_QSA_TOPKCHK");
+        const bool on = e && *e == "1";
+        if (on)
+            std::atexit([] {
+                std::fprintf(stderr, "qsa topk check: %lld rows compared, %lld differ (radix vs bit form)\n", topkChk().rows, topkChk().bad);
+            });
+        return on;
+    }();
+    return v;
+}
 int kvKernelFormat(KvFormat f) {
     switch (f) {
         case KvFormat::f16: return 0;
@@ -336,9 +394,10 @@ bool Context::qsaSparseReady() {
         qsab.max_blocks = (rows + c - 1) / c;
         qsab.sel_stride = (qsa::blockBudget(cfg) * c + c - 1 + 3) / 4 * 4;
         qsab.qidx = alloc(static_cast<u64>(max_batch) * H * dim * 4);
-        qsab.scores = alloc(static_cast<u64>(kSpRows) * qsab.max_blocks * 4);
-        qsab.sel = alloc(static_cast<u64>(kSpRows) * qsab.sel_stride * 4);
-        qsab.nsel = alloc(static_cast<u64>(kSpRows) * 4);
+        const u32 cr = spChunk(qsab.max_blocks);  // v0252-qwen4-qsaunion: rows per score / top-k launch
+        qsab.scores = alloc(static_cast<u64>(cr) * qsab.max_blocks * 4);
+        qsab.sel = alloc(static_cast<u64>(cr) * qsab.sel_stride * 4);
+        qsab.nsel = alloc(static_cast<u64>(cr) * 4);
         qsab.pml = alloc(static_cast<u64>(kSpUnits) * cfg.n_head * 2 * 4);
         qsab.pacc = alloc(static_cast<u64>(kSpUnits) * cfg.n_head * cfg.head_dim * 4);
     }
@@ -402,12 +461,12 @@ void Context::qsaDumpSel(std::size_t i, u32 r0, u32 rn) {
 // v0252-qwen4-qsagpu (PLAN V1-175, progress/v0252-qwen4-qsagpu.PRIOR_ART.md): the WMMA form of the sparse prefill attention:
 // per chunk the same scores and exact top-k as below, then qsa_vis (selection bit rows); after the chunks one f16 K / V copy
 // (KG-3 kv_dq_rows_r into ffn_g / ffn_u, as prefillAttn) and one qsa_sxm<NP> over all n rows (attn_sx<NP> masked by the bits,
-// llama.cpp's form). Not bitwise the scalar qsa_attn_* (f16 P, WMMA order): balance / fast only, WHIRL_QSA_WMMA=1 (opt-in until
-// its screen is read). Eager prefill forwards of one sequence with more than max_small_batch rows; otherwise -1 (scalar).
+// llama.cpp's form). Not bitwise the scalar qsa_attn_* (f16 P, WMMA order): balance / fast only. v0252-qwen4-qsaunion: default
+// on (paired screens progress/v0252-qwen4-qsaunion.HANDOFF.md); WHIRL_QSA_WMMA=0 turns it off (the scalar qsa_attn_* form). Eager prefill forwards of one sequence with more than max_small_batch rows; otherwise -1 (scalar).
 int Context::qsaWmmaPick(u32 n) {
     if (qsab.wmma_env < 0) {
         const auto v = platform::env::get("WHIRL_QSA_WMMA");
-        qsab.wmma_env = (v && *v == "1") ? 1 : 0;
+        qsab.wmma_env = (v && *v == "0") ? 0 : 1;
     }
     if (qsab.wmma_env != 1 || hcg.capturing || n <= max_small_batch || bplan != nullptr || mtp_batch || num_plan.mode == numerics::Mode::precise)
         return -1;
@@ -430,11 +489,14 @@ int Context::qsaWmmaPick(u32 n) {
 void Context::qsaSparseAttn(std::size_t i, u32 n) {
     const AttnW& a = layers[i].attn;
     if (qsa_layers[i].q_proj.ptr == 0 || qsa_layers[i].q_norm == 0) throw ModelError("QsaUnsupported", "indexer q weights not bound");
+    q4prof::subBegin(stream);  // v0252-qwen4-qsaunion: WHIRL_Q4PROF sub-steps (off: returns at once)
     {
         ValueScope<bool> kv_only(attn_kv_only, true);  // q / k / v projections, norm + RoPE, K / V store
         attnBlock(a, kvLayer(i), n);
     }
+    q4prof::sub(stream, q4prof::qsa_kvproj);
     matmul(qsa_layers[i].q_proj, h, qsab.qidx, n, false);
+    q4prof::sub(stream, q4prof::qsa_qproj);
     const u32 dim = cfg.q4.idx_dim, H = cfg.q4.idx_heads, c = cfg.q4.compress, hd = cfg.head_dim;
     const qsa::CacheGeom g{dim, c, qsaRows()};
     const DevPtr cache = qsaSeq(cur_seq).dev + g.floats() * static_cast<u64>(qsab.slot[i]) * 4;
@@ -443,24 +505,62 @@ void Context::qsaSparseAttn(std::size_t i, u32 n) {
     const auto fa = k.qsa_attn[kvKernelFormat(kv_fmt)];
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     const int wm = qsaWmmaPick(n);  // v0252-qwen4-qsagpu: >= 0 = the WMMA form after the chunk loop
-    for (u32 r0 = 0; r0 < n; r0 += kSpRows) {
-        const u32 rn = std::min<u32>(kSpRows, n - r0);
-        const DevPtr pos = pos_buf + static_cast<u64>(r0) * 4;
-        hip::launch(k.qsa_score, D((qsab.max_blocks + 255) / 256, rn), D(256), 0, stream, qsab.qidx + static_cast<u64>(r0) * H * dim * 4,
-                    qsa_layers[i].q_norm, pos, cache, qsab.scores, I(qsab.max_blocks), I(H), I(dim), I(c), cfg.eps, I(cfg.n_rot), cfg.rope_base);
-        hip::launch(k.qsa_topk, D(rn), D(256), 0, stream, qsab.scores, pos, qsab.sel, qsab.nsel, I(qsab.max_blocks), I(qsa::blockBudget(cfg)),
-                    I(c), I(qsab.sel_stride));
-        if (r0 + rn == n) qsaDumpSel(i, r0, rn);
+    const u32 cr = spChunk(qsab.max_blocks);  // v0252-qwen4-qsaunion: score / top-k / vis rows per launch (kSpRows: as before)
+    const int alg = topkAlg();
+    for (u32 c0 = 0; c0 < n; c0 += cr) {
+        const u32 cn = std::min<u32>(cr, n - c0);
+        const DevPtr pos = pos_buf + static_cast<u64>(c0) * 4;
+        const int rt = (scoreRows() > 1 && dim == 128 && H * dim <= 512) ? scoreRows() : 1;
+        hip::launch(k.qsa_score, D((qsab.max_blocks + 255) / 256, rt > 1 ? (cn + rt - 1) / rt : cn), D(256), 0, stream,
+                    qsab.qidx + static_cast<u64>(c0) * H * dim * 4, qsa_layers[i].q_norm, pos, cache, qsab.scores, I(qsab.max_blocks), I(H), I(dim),
+                    I(c), cfg.eps, I(cfg.n_rot), cfg.rope_base, I(cn), I(rt));
+        q4prof::sub(stream, q4prof::qsa_score);
+        hip::launch(k.qsa_topk, D(cn), D(256), 0, stream, qsab.scores, pos, qsab.sel, qsab.nsel, I(qsab.max_blocks), I(qsa::blockBudget(cfg)),
+                    I(c), I(qsab.sel_stride), I(alg));
+        if (alg == 1 && topkChkOn()) {  // debug: the bit form on the same scores, compared on the host
+            hip::streamSync(stream);
+            std::vector<std::int32_t> na(cn), nb(cn), sa(static_cast<std::size_t>(cn) * qsab.sel_stride), sb(sa.size());
+            hip::download(na.data(), qsab.nsel, static_cast<u64>(cn) * 4);
+            hip::download(sa.data(), qsab.sel, sa.size() * 4);
+            hip::launch(k.qsa_topk, D(cn), D(256), 0, stream, qsab.scores, pos, qsab.sel, qsab.nsel, I(qsab.max_blocks), I(qsa::blockBudget(cfg)),
+                        I(c), I(qsab.sel_stride), I(0));
+            hip::streamSync(stream);
+            hip::download(nb.data(), qsab.nsel, static_cast<u64>(cn) * 4);
+            hip::download(sb.data(), qsab.sel, sb.size() * 4);
+            for (u32 t = 0; t < cn; ++t) {
+                const std::size_t o = static_cast<std::size_t>(t) * qsab.sel_stride;
+                const bool same = na[t] == nb[t] && na[t] >= 0 && std::equal(sa.begin() + o, sa.begin() + o + na[t], sb.begin() + o);
+                topkChk().rows += 1;
+                topkChk().bad += same ? 0 : 1;
+            }
+        }
+        q4prof::sub(stream, q4prof::qsa_topk);
+        if (c0 + cn == n) qsaDumpSel(i, c0, cn);
         if (wm >= 0) {
-            hip::launch(k.qsa_vis, D(rn), D(256), 0, stream, qsab.sel, qsab.nsel, I(qsab.sel_stride), qsab.vis, I(qsab.vis_words), I(r0));
+            hip::launch(k.qsa_vis, D(cn), D(256), 0, stream, qsab.sel, qsab.nsel, I(qsab.sel_stride), qsab.vis, I(qsab.vis_words), I(c0));
+            q4prof::sub(stream, q4prof::qsa_vis);
             continue;
         }
-        const u32 ns = std::clamp<u32>(kSpUnits / rn, 1, 32);
-        const DevPtr qrow = qf + static_cast<u64>(r0) * cfg.n_head * 2 * hd * 4;
-        hip::launch(fa, D(cfg.n_head_kv, ns, rn), D(256), 0, stream, qrow, kva, qsab.sel, qsab.nsel, I(qsab.sel_stride), I(r0), qsab.pml, qsab.pacc,
-                    I(cfg.n_head), I(cfg.n_head_kv), I(hd), I(2 * hd), scale);
-        hip::launch(k.attn_combine, D(cfg.n_head, rn), D(256), 0, stream, qsab.pml, qsab.pacc, qrow, attn_out + static_cast<u64>(r0) * cfg.n_head * hd * 4,
-                    I(cfg.n_head), I(hd), I(2 * hd), I(ns));
+        for (u32 r0 = c0; r0 < c0 + cn; r0 += kSpRows) {  // the scalar attention in kSpRows pieces (split partition as before)
+            const u32 rn = std::min<u32>(kSpRows, c0 + cn - r0);
+            const u64 so = static_cast<u64>(r0 - c0);
+            const u32 ns = std::clamp<u32>(kSpUnits / rn, 1, 32);
+            const DevPtr qrow = qf + static_cast<u64>(r0) * cfg.n_head * 2 * hd * 4;
+            hip::launch(fa, D(cfg.n_head_kv, ns, rn), D(256), 0, stream, qrow, kva, qsab.sel + so * qsab.sel_stride * 4, qsab.nsel + so * 4,
+                        I(qsab.sel_stride), I(r0), qsab.pml, qsab.pacc, I(cfg.n_head), I(cfg.n_head_kv), I(hd), I(2 * hd), scale);
+            hip::launch(k.attn_combine, D(cfg.n_head, rn), D(256), 0, stream, qsab.pml, qsab.pacc, qrow,
+                        attn_out + static_cast<u64>(r0) * cfg.n_head * hd * 4, I(cfg.n_head), I(hd), I(2 * hd), I(ns));
+        }
+        q4prof::sub(stream, q4prof::qsa_scalar);
+    }
+    if (wm >= 0 && q4prof::on()) {  // v0252-qwen4-qsaunion: key coverage of the bit rows (measurement only, outside the sub timers)
+        hip::streamSync(stream);
+        std::int32_t p0 = 0;
+        hip::download(&p0, pos_buf, 4);
+        std::vector<std::uint32_t> vh(static_cast<std::size_t>(n) * qsab.vis_words);
+        hip::download(vh.data(), qsab.vis, vh.size() * 4);
+        q4prof::unionRows(vh.data(), n, qsab.vis_words, static_cast<std::uint32_t>(p0));
+        q4prof::subBegin(stream);
     }
     if (wm >= 0) {
         const u32 keys = fwd_pos0 + n, row_el = cfg.n_head_kv * hd;
@@ -468,6 +568,7 @@ void Context::qsaSparseAttn(std::size_t i, u32 n) {
         if (kv_fmt != KvFormat::f16) {  // keys [0, keys) as f16 rows in ffn_g / ffn_u (prefillAttn's KG-3 copy)
             hip::launch(k.kv_dq_rows_r, D(static_cast<u32>((static_cast<u64>(keys) * row_el + 2047) / 2048)), D(256), 0, stream, kva, ffn_g, ffn_u,
                         I(0), I(keys), I(row_el));
+            q4prof::sub(stream, q4prof::qsa_kvcopy);
             kv = KvArgs{};
             kv.k = ffn_g;
             kv.v = ffn_u;
@@ -485,9 +586,11 @@ void Context::qsaSparseAttn(std::size_t i, u32 n) {
             hip::launch(k.qsa_sxm[wm], kgm ? D((n + 15) / 16, hp / np) : D((n + cols - 1) / cols * (hp / np)), kgm ? D(64 * np) : D(256), 0,
                         stream, qf, kv, attn_out, I(cfg.n_head), I(cfg.n_head_kv), I(2 * hd), pos_buf, I(n), scale, I(p * hp), qsab.vis,
                         I(qsab.vis_words));
+        q4prof::sub(stream, q4prof::qsa_main);
     }
     mark(OpClass::attn);
     matmul(a.o, attn_out, x, n, true);
+    q4prof::sub(stream, q4prof::qsa_oproj);
 }
 
 }  // namespace whirl::qwen35

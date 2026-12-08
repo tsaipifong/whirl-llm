@@ -94,7 +94,9 @@ bool fingerprintEnvKept(std::string_view key) {
                                  // tests/cache/fingerprint_env_names.inc (whirl-cache-tests testFingerprintEnvClassified)
                                  "WHIRL_TEST_VIS_COPY_DELAY_MB",
                                  // v0252-qwen4-sparse: QSA selection dumps (print the chosen blocks, change nothing)
-                                 "WHIRL_QSA_DUMPSEL", "WHIRL_QSA_DUMPLAYER"};
+                                 "WHIRL_QSA_DUMPSEL", "WHIRL_QSA_DUMPLAYER",
+                                 // v0252-qwen4-qsaunion: top-k cross-check (recomputes and compares, keeps nothing)
+                                 "WHIRL_QSA_TOPKCHK"};
     for (const char* x : skip)
         if (up == x) return false;
     return true;

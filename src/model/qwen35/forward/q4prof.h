@@ -10,7 +10,9 @@
 
 #include "platform/env.h"
 
+#include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -60,13 +62,25 @@ enum Sub : int {
     moe_down,       // routed down GEMM (when not fused with the combine)
     moe_shared,     // shared expert (gate, up, SwiGLU, down)
     moe_comb,       // combine into x (or down + combine fused)
+    // v0252-qwen4-qsaunion: sub-steps of Context::qsaSparseAttn (forward/qsa.cpp), inside the attn(full) stage
+    qsa_kvproj,     // attnBlock(kv_only): q / k / v projections, norm + RoPE, K / V store
+    qsa_qproj,      // indexer q projection (matmul)
+    qsa_score,      // qsa_score, every chunk
+    qsa_topk,       // qsa_topk, every chunk
+    qsa_vis,        // qsa_vis bit rows (WMMA form), every chunk
+    qsa_scalar,     // qsa_attn_* + attn_combine (scalar form), every chunk
+    qsa_kvcopy,     // kv_dq_rows_r f16 K / V copy (WMMA form)
+    qsa_main,       // qsa_sxm<NP> / qsa_kgm<NP> (WMMA form)
+    qsa_oproj,      // output projection
     n_sub
 };
 
 inline const char* subName(int s) {
     static constexpr const char* k[n_sub] = {"mix.gpu_norm_down", "mix.gpu_lo",    "mix.gpu_up", "mix.readback", "mix.gpu_gatemean",
                                              "mix.upload",        "comb.readback", "comb.gpu",   "comb.upload",  "mix.gpu_norm",
-                                             "moe.route_gather",  "moe.gate_up",   "moe.down",   "moe.shared",   "moe.combine"};
+                                             "moe.route_gather",  "moe.gate_up",   "moe.down",   "moe.shared",   "moe.combine",
+                                             "qsa.kv_proj",       "qsa.q_proj",    "qsa.score",  "qsa.topk",     "qsa.vis",
+                                             "qsa.attn_scalar",   "qsa.kv_f16copy", "qsa.attn_wmma", "qsa.o_proj"};
     return k[s];
 }
 
@@ -79,8 +93,20 @@ struct Acc {
     long long calls = 0, rows = 0, syncs = 0;
 };
 
+// v0252-qwen4-qsaunion: key coverage of the sparse prefill selection (WMMA form; host copy of the qsa_vis bit rows): per
+// token-tile size T (tokens sharing one WMMA tile) the keys a tile walks at 32-key-step granularity (today's step skip) and
+// the keys of the union at 4-key-group granularity (the gufo / AMD VSA union list), against the causal (dense) keys; sel =
+// the rows' own selected keys.
+constexpr int kUnionT = 5;
+inline constexpr int kUnionTs[kUnionT] = {1, 4, 5, 8, 16};
+struct Union {
+    double dense = 0, sel = 0;
+    std::array<double, kUnionT> step{}, group{};
+};
+
 struct State {
     bool on = false;
+    Union un;
     std::array<Acc, 2> a;  // 0 decode (1 row), 1 prefill (> 1 row)
     int kind = 0;
     Clock::time_point t0, lap, sub_t;
@@ -149,6 +175,33 @@ inline void end(hip::Stream s) {
     S.a[S.kind].total_ms += since(S.t0);
 }
 
+// v0252-qwen4-qsaunion: add the coverage of n bit rows (row t = position pos0 + t, `words` 32-bit words a row) to S.un
+inline void unionRows(const std::uint32_t* vis, std::uint32_t n, std::uint32_t words, std::uint32_t pos0) {
+    State& S = st();
+    if (!S.on) return;
+    for (int j = 0; j < kUnionT; ++j) {
+        const std::uint32_t T = static_cast<std::uint32_t>(kUnionTs[j]);
+        for (std::uint32_t t0 = 0; t0 < n; t0 += T) {
+            // key-row pairs: every key a tile walks is computed for each of its t1 - t0 rows
+            const std::uint32_t t1 = std::min(n, t0 + T), kv_end = pos0 + t1;  // the tile's keys 0 .. its last position
+            const std::uint32_t wend = std::min(words, (kv_end + 31) / 32);
+            if (j == 0) {
+                S.un.dense += static_cast<double>(kv_end);
+                for (std::uint32_t w = 0; w < wend; ++w) S.un.sel += static_cast<double>(std::bitset<32>(vis[static_cast<std::size_t>(t0) * words + w]).count());
+            }
+            double steps = 0, groups = 0;
+            for (std::uint32_t w = 0; w < wend; ++w) {
+                std::uint32_t o = 0;
+                for (std::uint32_t t = t0; t < t1; ++t) o |= vis[static_cast<std::size_t>(t) * words + w];
+                if (o) steps += 1;
+                for (int g = 0; g < 8; ++g) groups += ((o >> (4 * g)) & 0xFu) ? 1 : 0;
+            }
+            S.un.step[j] += 32.0 * steps * static_cast<double>(t1 - t0);
+            S.un.group[j] += 4.0 * groups * static_cast<double>(t1 - t0);
+        }
+    }
+}
+
 // one host <-> device copy that follows a stream sync (counted inside the stage that makes it)
 inline void xfer(Clock::time_point t) {
     State& S = st();
@@ -177,6 +230,13 @@ inline void printAtExit() {
         for (int i = 0; i < n_sub; ++i)
             std::fprintf(stderr, "q4prof | %s   sub %-18s %10.3f ms %6.1f %%\n", k == 0 ? "decode " : "prefill", subName(i), A.sub[i] / per,
                          A.total_ms > 0 ? 100.0 * A.sub[i] / A.total_ms : 0.0);
+    }
+    if (S.un.dense > 0) {
+        const Union& U = S.un;
+        std::fprintf(stderr, "q4prof | qsa keys per tile vs its causal keys: each row's own selection (mean) %.1f %%\n", 100.0 * U.sel / U.dense);
+        for (int j = 0; j < kUnionT; ++j)
+            std::fprintf(stderr, "q4prof | qsa keys T=%-2d tokens/tile: 32-key steps walked %.1f %%, 4-key-group union %.1f %%\n", kUnionTs[j],
+                         100.0 * U.step[j] / U.dense, 100.0 * U.group[j] / U.dense);
     }
     std::fflush(stderr);
 }
