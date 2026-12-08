@@ -48,7 +48,9 @@ void Context::hcEnsure() {
     hcb.inj = alloc(B * std::max<u64>(cfg.q4.hc_count, 1) * 4);
     hcb.zero = allocZero(B * cfg.n_embd * 4);
     // v0252-qwen4-hcfuse: the split-K partials of hc_down_ps_q8_0 (only a prefill takes it: max_batch > small_max)
-    if (k.hc_down_ps_q8_0 != nullptr && k.hc_lo_ps != nullptr && B > small_max) hcb.dnp = alloc(static_cast<u64>(hc_dnk_splits) * B * hc_dnk_rows * 4);
+    // v0252-qwen4-hcmm: hc_down_sk_q8_0 (gfx1151) shares dnp, up to hc_dsk_splits_max slices of up to hc_dsk_rows rows (nrows <= 272 in use)
+    const u64 dnp_splits = k.hc_down_sk_q8_0 != nullptr ? std::max<u64>(hc_dnk_splits, hc_dsk_splits_max) : hc_dnk_splits;
+    if (k.hc_down_ps_q8_0 != nullptr && k.hc_lo_ps != nullptr && B > small_max) hcb.dnp = alloc(dnp_splits * B * hc_dnk_rows * 4);
 }
 
 // v0252-qwen4-hcfuse (PLAN V1-175): the down(/inject) GEMM of a balance / fast prefill mixer as hc_down_ps_q8_0 + hc_lo_ps
@@ -63,6 +65,25 @@ bool Context::hcDnk(const Mat& dw, u32 n) {
     }
     return hcb.dnk_mode > 0 && hcb.dnp != 0 && n > small_max && n <= max_batch && !nf().prec_dec && dw.ty == GgmlType::q8_0 &&
            dw.nrows <= hc_dnk_rows && dw.ncols % (32 * hc_dnk_splits) == 0;
+}
+
+// v0252-qwen4-hcmm (PLAN V1-175): the down(/inject) GEMM of a balance / fast prefill mixer as hc_down_sk_q8_0 + hc_lo_ps
+// (kernels/gfx1151/gemm_hcdn2.hip): RGP of a57856b8 (8060S 2k) had f32_to_f16 613 us + the tuned gemm_c2_f16 815 us per call,
+// the GEMM in two 256-row blocks for 260 rows and 32 workgroups for 40 CUs. Not precise (prec_dec), not a decode / verify / MTP
+// draft step (rows <= small_max), not with a split inject GEMM (it reads the f16 copy of xn). WHIRL_HC_DSK: unset / "0" / other = off
+// (the paired 8060S screen 2026-12-09 lost: 2k balance pp -7.41 % +- 0.64, 8k -5.80 % +- 0.56), "1" = on with hc_dsk_splits_default
+// K slices, "2".."8" = that many slices. Returns the slice count (0: the other paths).
+std::uint32_t Context::hcDsk(const Mat& dw, u32 n, bool split_inj) {
+    if (hcb.dsk_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_DSK");
+        int s = 0;  // unset: off (opt-in)
+        if (v) s = (v->size() == 1 && (*v)[0] >= '0' && (*v)[0] <= '8') ? (*v)[0] - '0' : 0;
+        hcb.dsk_mode = static_cast<std::int8_t>(s == 1 ? static_cast<int>(hc_dsk_splits_default) : s);
+    }
+    const u32 S = static_cast<u32>(hcb.dsk_mode);
+    if (S == 0 || S > hc_dsk_splits_max || k.hc_down_sk_q8_0 == nullptr || k.hc_lo_ps == nullptr || hcb.dnp == 0) return 0;
+    if (split_inj || n <= small_max || n > max_batch || nf().prec_dec || dw.ty != GgmlType::q8_0 || dw.nrows > hc_dnk_rows || dw.ncols % 64 != 0) return 0;
+    return S;
 }
 
 // v0252-qwen4-prefill (PLAN V1-175): hc_comb_norm grid (n, hc); with a norm (gamma) on a prefill forward (n > small_max: never a
@@ -120,20 +141,27 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     const bool merged = w.down_inject.ptr != 0;
     const u32 nlo = merged ? R + HC : R;
     const Mat& dw = merged ? w.down_inject : w.down;
-    const bool dnk = hcDnk(dw, n);
-    if (dnk)  // v0252-qwen4-hcfuse: split-K partials straight from f32 xn (no f32_to_f16 pass); hc_lo_ps adds them below
+    const bool split_inj = keep_inject && !merged && w.inject.ptr != 0;
+    const u32 dsk = hcDsk(dw, n, split_inj);  // v0252-qwen4-hcmm: K slices of hc_down_sk_q8_0, 0 = not this path
+    const bool dnk = dsk == 0 && hcDnk(dw, n);
+    const u32 nsplit = dsk != 0 ? dsk : hc_dnk_splits;  // the partial count hc_lo_ps adds (either split-K kernel)
+    if (dsk != 0) {  // one split-K pass over f32 xn (all rows per block); hc_lo_ps adds the partials below
+        const u32 kslice = (dw.ncols / 64 + dsk - 1) / dsk * 64;
+        hip::launch(k.hc_down_sk_q8_0, D((n + 63) / 64, dsk), D(256), 0, stream, dw.ptr, dw.row_bytes, hcb.xn, hcb.dnp, I(dw.ncols), I(dw.nrows),
+                    I(n), I(kslice), static_cast<u64>(n) * dw.nrows);
+    } else if (dnk) {  // v0252-qwen4-hcfuse: split-K partials straight from f32 xn (no f32_to_f16 pass); hc_lo_ps adds them below
         hip::launch(k.hc_down_ps_q8_0, D((n + 63) / 64, hc_dnk_splits), D(256), 0, stream, dw.ptr, dw.row_bytes, hcb.xn, hcb.dnp, I(dw.ncols),
                     I(dw.nrows), I(n), I(dw.ncols / hc_dnk_splits), static_cast<u64>(n) * dw.nrows);
-    else
+    } else {
         matmul(dw, hcb.xn, hcb.lo, n, false);
-    const bool split_inj = keep_inject && !merged && w.inject.ptr != 0;
+    }
     if (split_inj) matmul(w.inject, hcb.xn, hcb.gate, n, false);
     q4prof::sub(stream, q4prof::mix_gpu_down);
     // the inject part: the last HC values of a merged lo row, the split inject GEMV's [n][hc] in gate, or none (zeros)
     const DevPtr inj_src = merged ? hcb.lo + static_cast<u64>(R) * 4 : split_inj ? hcb.gate : DevPtr{0};
     const u32 inj_stride = merged ? nlo : HC;
-    if (dnk)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
-        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, hcb.dnp, I(hc_dnk_splits), static_cast<u64>(n) * dw.nrows, hcb.loa,
+    if (dnk || dsk != 0)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
+        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, hcb.dnp, I(nsplit), static_cast<u64>(n) * dw.nrows, hcb.loa,
                     split_inj ? hcb.gate : DevPtr{0}, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC), I(HC));
     else
         hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
@@ -163,7 +191,18 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
                              : hcb.upgm2_mode >= 1                                ? k.hc_up_gm2_q8_0
                                                                                   : nullptr;
     const bool g2_ok = g2 != nullptr && E % 64 == 0 && (k.hc_up_gm_q8_0 != nullptr || (n > small_max && !nf().prec_dec));
-    if (hcb.upgm_mode > 0 && (k.hc_up_gm_q8_0 != nullptr || g2_ok) && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 && E % 16 == 0 &&
+    // v0252-qwen4-hcmm (PLAN V1-175): hc_up_gm3_q8_0, the weight-stationary form (16 e x 4 streams, the whole K <= 256 decoded once
+    // into LDS, 256 tokens per block; the same WMMA chain and epilogue: the same bits as hc_up_gm2_q8_0 / hc_up_gm_q8_0). A balance /
+    // fast prefill only (rows > small_max, not prec_dec: precise and the decode graphs are unchanged). WHIRL_HC_UPGM3: "1" on,
+    // unset / other off (opt-in: drafted before the RGP table, which put the down GEMM furthest from its limit; not yet
+    // bit-checked or screened - progress/v0252-qwen4-hcmm.HANDOFF.md).
+    if (hcb.upgm3_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_UPGM3");
+        hcb.upgm3_mode = (v && *v == "1") ? 1 : 0;
+    }
+    const bool g3_ok = hcb.upgm3_mode > 0 && k.hc_up_gm3_q8_0 != nullptr && n > small_max && !nf().prec_dec && E % 16 == 0 &&
+                       w.up.ncols <= 256 && w.up.ncols % 16 == 0;
+    if (hcb.upgm_mode > 0 && (k.hc_up_gm_q8_0 != nullptr || g2_ok || g3_ok) && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 && E % 16 == 0 &&
         w.up.ncols % 64 == 0 && w.up.nrows == HC * E) {
         const u32 count = n * w.up.ncols;
         if (x16_src != hcb.loa || x16_count != count || x16_fp8) {
@@ -172,7 +211,10 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
             x16_count = count;
             x16_fp8 = false;
         }
-        if (g2_ok) {
+        if (g3_ok) {
+            hip::launch(k.hc_up_gm3_q8_0, D(E / 16, (n + 255) / 256), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,
+                        I(w.up.ncols), I(E), I(n), I(HC));
+        } else if (g2_ok) {
             const u32 bn = g2 == k.hc_up_gm2b_q8_0 ? 128 : 64;
             hip::launch(g2, D(E / 64, (n + bn - 1) / bn), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out, I(w.up.ncols),
                         I(E), I(n), I(HC));
