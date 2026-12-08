@@ -135,6 +135,13 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
     mf.max_small_batch = max_small_batch;
     mf.moe_mxw = nf().moe_mxw;
     mf.moe_rbf = nf().moe_rbf;
+    // v0252-qwen4-shared c1: Q8_0 expert layers take the gemmr Q8_0 twins by default (gfx1201; same values as the generic
+    // chain, so every mode; screened +2.3..+3.2 % R9700 prefill 2k / 8k); WHIRL_MOER_Q8=0 -> the generic chain. Read once.
+    static const bool moe_rq8 = [] {
+        const auto v = platform::env::get("WHIRL_MOER_Q8");
+        return !(v.has_value() && *v == "0");
+    }();
+    mf.moe_rq8 = moe_rq8;
     mf.moe_fp8 = nf().moe_fp8;
     mf.moe_bn_force = nf().moe_bn_force;
     // feat026-moep: the plan keeps variant index + 1 (0 = off); MoeFlags -1 = off (v0251-a7port: gfx1151 default)
@@ -151,6 +158,12 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
     mf.moe_skip_min = nf().moe_skip_min;
     const ops::MoePlan pl = ops::chooseMoe(mp, mf, moeQ8View(mo.gate.ty, mo.up.ty, mo.down.ty), k.silu_mul_x8h);
     const bool small = pl.small;
+    // v0252-qwen4-shared: WHIRL_Q4PROF MoE layer timer (off: returns at once); the plan taken, by expert class
+    q4prof::moeBegin(stream, n, mo.gate.ty != GgmlType::mxfp4 || mo.up.ty != GgmlType::mxfp4 || mo.down.ty != GgmlType::mxfp4, !small);
+    if (q4prof::on())
+        q4prof::moePlan(static_cast<std::uint32_t>(pl.kind) | (pl.comb_fused ? 1u << 3 : 0u) | (pl.comb_atomic ? 1u << 4 : 0u) |
+                        (pl.comb_fix ? 1u << 5 : 0u) | (pl.ydh ? 1u << 6 : 0u) | (pl.comb4 ? 1u << 7 : 0u) | (pl.rbf ? 1u << 8 : 0u) |
+                        (pl.skip ? 1u << 9 : 0u) | (pl.small_q8 ? 1u << 10 : 0u) | ((pl.gu_bn & 0xffu) << 12) | ((pl.bn & 0xfffu) << 20));
     // precise decode: f32-activation experts (moe_gu_f / moe_down_f) and the shared expert on
     // the precise matmul path (no int8 activations); a token's output is the same alone or in
     // a verify / concurrent batch
@@ -331,7 +344,7 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
         return;
     }
     // prefill: group (token, slot) pairs by expert, grouped GEMMs, combine
-    q4prof::subBegin(stream);  // v0252-qwen4-prefill: WHIRL_Q4PROF sub-steps (off: returns at once)
+    q4prof::moeSub(stream, q4prof::moe_norm_router);  // v0252-qwen4-prefill / -shared: WHIRL_Q4PROF sub-steps (off: returns at once)
     const u32 pairs = n * K;
     const u32 bn = pl.bn;
     // v0252-8sdet round 4: any prefill plan but COMB 6 may write moe_yd (expert outputs): its fixed-point region is no longer
@@ -346,14 +359,14 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
         // balance / fast COMB 3, fdn = gemm8r_moeh / _moe32h with W2 = null; moe_combine4h below reads it)
         hip::launch(k.moe_gather_fp8, D(pairs), D(256), 0, stream, h, moe_perm, moe_x16, moe_sx, I(E), I(K));
         mark(OpClass::misc);
-        q4prof::sub(stream, q4prof::moe_route);
+        q4prof::moeSub(stream, q4prof::moe_route);
         // row-block-fast variants (same outputs): 1-D grid, the blocks sharing a tile's rows together
         hip::launch(pl.fgu, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.up.ptr, mo.gate.row_bytes, mo.gate.ref, mo.up.ref, I(F), moe_x16, moe_sx,
                     moe_yg, moe_yu, I(E), moe_tiles, moe_ntiles);
         mark(OpClass::matmul);
         hip::launch(k.silu_mul_x8h, D(pairs), D(256), 0, stream, moe_yg, moe_yu, moe_x16, moe_sx, I(F));
         mark(OpClass::misc);
-        q4prof::sub(stream, q4prof::moe_gu);
+        q4prof::moeSub(stream, q4prof::moe_gu);
         hip::launch(pl.fdn, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, DevPtr{0}, mo.down.row_bytes, mo.down.ref, DevPtr{0}, I(E), moe_x16, moe_sx,
                     moe_yd, DevPtr{0}, I(F), moe_tiles, moe_ntiles);
         mark(OpClass::matmul);
@@ -366,10 +379,10 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
         hip::launch(pl.skip ? k.moe_tiles_skip : k.moe_tiles, D(1), D(1024), 0, stream, moe_ids, I(pairs), I(R), I(64), moe_tiles64, moe_ntiles64);
         hip::launch(k.moe_gather_f16, D(pairs), D(256), 0, stream, h, moe_perm, moe_x16, I(E), I(K));
         mark(OpClass::misc);
-        q4prof::sub(stream, q4prof::moe_route);
+        q4prof::moeSub(stream, q4prof::moe_route);
         hip::launch(pl.fgu, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.up.ptr, mo.gate.row_bytes, I(F), moe_x16, moe_yg, I(E), moe_tiles64,
                     moe_ntiles64);
-        q4prof::sub(stream, q4prof::moe_gu);
+        q4prof::moeSub(stream, q4prof::moe_gu);
         hip::launch(pl.fdn, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, mo.down.row_bytes, I(E), moe_yg, moe_yd, I(F), moe_tiles, moe_ntiles);
         mark(OpClass::matmul);
     } else if (pl.kind == ops::MoePrefillKind::moep) {
@@ -380,10 +393,10 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
                     moe_ntiles64);
         hip::launch(k.moe_gather_f16, D(pairs), D(256), 0, stream, h, moe_perm, moe_x16, I(E), I(K));
         mark(OpClass::misc);
-        q4prof::sub(stream, q4prof::moe_route);
+        q4prof::moeSub(stream, q4prof::moe_route);
         hip::launch(pl.fgu, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.up.ptr, mo.gate.row_bytes, I(F), moe_x16, moe_yg, I(E), moe_tiles64,
                     moe_ntiles64);
-        q4prof::sub(stream, q4prof::moe_gu);
+        q4prof::moeSub(stream, q4prof::moe_gu);
         if (!pl.downInCombine())  // v0252-8sdet round 3: the fused / atomic / fixed-point forms launch the down below
             hip::launch(pl.fdn, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, mo.down.row_bytes, I(E), moe_yg, moe_yd, I(F), moe_tiles, moe_ntiles);
         mark(OpClass::matmul);
@@ -393,32 +406,32 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
         // fastest grid, empty 16-token fragments skipped - every value as the path below
         hip::launch(k.moe_gather_f16, D(pairs), D(256), 0, stream, h, moe_perm, moe_x16, I(E), I(K));
         mark(OpClass::misc);
-        q4prof::sub(stream, q4prof::moe_route);
+        q4prof::moeSub(stream, q4prof::moe_route);
         hip::launch(pl.fgu, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.up.ptr, mo.gate.row_bytes, I(F), moe_x16, moe_yg, I(E), moe_tiles,
                     moe_ntiles);
-        q4prof::sub(stream, q4prof::moe_gu);
+        q4prof::moeSub(stream, q4prof::moe_gu);
         hip::launch(pl.fdn, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, DevPtr{0}, mo.down.row_bytes, I(E), moe_yg, moe_yd, I(F), moe_tiles,
                     moe_ntiles);
         mark(OpClass::matmul);
     } else {
         hip::launch(k.moe_gather_f16, D(pairs), D(256), 0, stream, h, moe_perm, moe_x16, I(E), I(K));
         mark(OpClass::misc);
-        q4prof::sub(stream, q4prof::moe_route);
+        q4prof::moeSub(stream, q4prof::moe_route);
         hip::launch(pl.g_gate, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.gate.row_bytes, I(F), moe_x16, moe_yg, I(E), moe_tiles, moe_ntiles);
         hip::launch(pl.g_up, pl.gu_pgrid, D(256), 0, stream, mo.up.ptr, mo.up.row_bytes, I(F), moe_x16, moe_yu, I(E), moe_tiles, moe_ntiles);
         hip::launch(k.moe_act_f16, D((pairs * F + 255) / 256), D(256), 0, stream, moe_yg, moe_yu, moe_x16, I(pairs * F));
-        q4prof::sub(stream, q4prof::moe_gu);
+        q4prof::moeSub(stream, q4prof::moe_gu);
         hip::launch(pl.g_down, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, mo.down.row_bytes, I(E), moe_x16, moe_yd, I(F), moe_tiles, moe_ntiles);
         mark(OpClass::matmul);
     }
-    q4prof::sub(stream, q4prof::moe_down);
+    q4prof::moeSub(stream, q4prof::moe_down);
     if (ysh != 0) {
         matmul(sg, h, ffn_g, n, false);
         matmul(su, h, ffn_u, n, false);
         elementwise(k.silu_mul, ffn_g, ffn_u, n * cfg.n_ff);
         matmul(sd, ffn_g, ysh, n, false);
     }
-    q4prof::sub(stream, q4prof::moe_shared);
+    q4prof::moeSub(stream, q4prof::moe_shared);
     if (pl.comb_fused) {
         // feat026-moep: down + combine in one launch (moe_combine's values, or the f16-yd balance twin; counters left zeroed)
         hip::launch(pl.fdn, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, mo.down.row_bytes, I(E), moe_yg, moe_yd, I(F), moe_tiles, moe_ntiles,
@@ -462,7 +475,7 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
     xq_src = 0;
     x16_src = 0;
     mark(OpClass::misc);
-    q4prof::sub(stream, q4prof::moe_comb);
+    q4prof::moeSub(stream, q4prof::moe_comb);
 }
 
 }  // namespace whirl::qwen35

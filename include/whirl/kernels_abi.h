@@ -848,6 +848,9 @@ struct MoeKernels {
     F gemm8_moe{}, gemm8_moe32{}, gemm8_moeh{}, gemm8_moe32h{}, moe_gather_fp8{};
     F gemm8r_moe{}, gemm8r_moe32{}, gemm8r_moeh{}, gemm8r_moe32h{};  // optional
     F gemmr_moegu{}, gemmr_moegu32{}, gemmr_moedn{}, gemmr_moedn32{};  // optional (MXFP4, f16 activations)
+    // v0252-qwen4-shared c1 (optional, gfx1201): the Q8_0 twins of the four above (same arguments, grids and values as
+    // gemm_moe[32]_q8_0 + moe_act_f16); taken for Q8_0 experts when MoeFlags::moe_rq8 (WHIRL_MOER_Q8)
+    F gemmr_moegu_q8{}, gemmr_moegu32_q8{}, gemmr_moedn_q8{}, gemmr_moedn32_q8{};
     // feat026-moep (optional, gfx1151, MXFP4): multi-fragment expert GEMMs per variant, fused-combine down twins,
     // the vectorised combine
     std::array<F, kMoepGuN> moep_gu{};

@@ -362,3 +362,16 @@ GEMMR_MOE_ENTRY(gemmr_moegu32_mxfp4, 64, 32, 64, 4, true)
 GEMMR_MOE_ENTRY(gemmr_moedn_mxfp4, 128, 64, 32, 2, false)
 GEMMR_MOE_ENTRY(gemmr_moedn32_mxfp4, 128, 32, 64, 4, false)
 #undef GEMMR_MOE_ENTRY
+// v0252-qwen4-shared c1 (WHIRL_MOER_Q8): the Q8_0 twins for the Qwen4 C5 file's Q8_0 expert layers - the same template with
+// dec_group_h<QT_Q8_0> weights, so every stored value is gemm_moe[32]_q8_0 (+ moe_act_f16)'s, as for MXFP4 above
+#define GEMMR_MOE_ENTRY_Q8(NAME, BMG, BN, BK, WM, GU)                                                                   \
+    extern "C" __global__ void __launch_bounds__(256)                                                                   \
+        NAME(const uint8_t *W1, const uint8_t *W2, uint64_t row_bytes, int rows_e, const _Float16 *X, void *Y,             \
+             int ncols, const int4 *tiles, const int *n_tiles) {                                                        \
+        gemmr_moe_impl<QT_Q8_0, BMG, BN, BK, WM, GU>(W1, W2, row_bytes, rows_e, X, Y, ncols, tiles, n_tiles);            \
+    }
+GEMMR_MOE_ENTRY_Q8(gemmr_moegu_q8_0, 64, 64, 64, 4, true)
+GEMMR_MOE_ENTRY_Q8(gemmr_moegu32_q8_0, 64, 32, 64, 4, true)
+GEMMR_MOE_ENTRY_Q8(gemmr_moedn_q8_0, 128, 64, 32, 2, false)
+GEMMR_MOE_ENTRY_Q8(gemmr_moedn32_q8_0, 128, 32, 64, 4, false)
+#undef GEMMR_MOE_ENTRY_Q8

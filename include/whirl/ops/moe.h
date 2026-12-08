@@ -44,6 +44,9 @@ struct MoeFlags {
     bool prec_dec = false;
     std::uint32_t small_max = 16, max_verify_rows = 32, max_small_batch = 16;
     bool moe_mxw = true, moe_rbf = true, moe_fp8 = false;
+    // v0252-qwen4-shared c1 (WHIRL_MOER_Q8): Q8_0 experts (all three tensors) take the gemmr Q8_0 twins (gfx1201) instead of
+    // the generic gemm_moe gate / up / moe_act_f16 / down chain - the same values, so any mode
+    bool moe_rq8 = false;
     std::uint32_t moe_bn_force = 0;
     // feat026-moep (WHIRL_MOEP_GU / WHIRL_MOEP_DN variant names, WHIRL_MOEP_COMB; v0251-a7port: the gfx1151 default is
     // kernels::kMoepDefault, numerics::plan): index into kMoepGu / kMoepDn (-1 = off); combine 0 = moe_combine,
