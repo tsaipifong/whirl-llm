@@ -35,7 +35,10 @@ void testProfiles() {
     // multi-block verify argmax twins are the default for the MoE class on gfx1201 (applied in fast only:
     // Context::argmaxMbMode), off for dense models and on gfx1151 (no twins in that object)
     CHECK(!a.argmax_mb_dense && a.argmax_mb_moe && !b.argmax_mb_dense && !b.argmax_mb_moe);
-    CHECK(!a.attn_sx_balance && b.attn_sx_balance);  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
+    CHECK(!a.attn_sx_balance && b.attn_sx_balance);
+    // v0252-qwen4-pleov: the PLE host-part overlap (WHIRL_PLE_EARLY / WHIRL_PLE_WARM unset) is on for gfx1201 (KEEP) and off
+    // for gfx1151 (OPEN)
+    CHECK(a.ple_overlap && !b.ple_overlap);  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
     // v0252-swattn (PLAN V1-148): the dense model (Swift) takes attn_sx in balance by default on the 8060S too (screen swattn-sx
     // KEEP, pp98304 +0.53 % +-0.38); the gfx1201 object has no attn_sx (WHIRL_ATTN_SX=0 = attn_prefill_wmma)
     CHECK(!a.attn_sx_dense && b.attn_sx_dense);

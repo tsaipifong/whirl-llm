@@ -104,7 +104,8 @@ void Context::pleHostState() {
     ple_st = std::move(st);
 }
 
-// v0252-qwen4-pleov: at the end of a load (WHIRL_PLE_WARM=1; default 0 = at the first block, as before), the PLE state's host
+// v0252-qwen4-pleov: at the end of a load (WHIRL_PLE_WARM: unset = device::Profile::ple_overlap, gfx1201 on, gfx1151 off;
+// =1 / =0 force it; off = at the first block, as before), the PLE state's host
 // side: the norm / conv host copies and the device path's pinned conv-row buffer (hipHostMalloc: pinned host memory, no
 // VRAM). The device buffers stay at the first block (pleState / pleDevBlock): they are not in the load's VRAM fit, and the
 // server sizes its shared KV pool after the load. Same contents, made earlier: same bits.
@@ -113,7 +114,8 @@ void Context::pleWarm() {
         ple_w.conv == 0)
         return;
     const auto v = platform::env::get("WHIRL_PLE_WARM");
-    if (!(v && *v == "1")) return;
+    const bool on = (v && *v == "1") ? true : (v && *v == "0") ? false : device::profile(arch).ple_overlap;  // unset: the profile
+    if (!on) return;
     pleHostState();
     PleState& S = *ple_st;
     const u64 W = cfg.q4.hcWidth(cfg.n_embd);
@@ -121,7 +123,8 @@ void Context::pleWarm() {
         S.xpin = std::shared_ptr<void>(hip::hostMalloc(static_cast<std::size_t>(S.d.hist() + whirl::ple::kRollbackRows) * W * 4), hip::hostFree);
 }
 
-// v0252-qwen4-pleov: a prefill block's host part before the embedding is enqueued (WHIRL_PLE_EARLY=1; default off). Only
+// v0252-qwen4-pleov: a prefill block's host part before the embedding is enqueued (WHIRL_PLE_EARLY: unset = the profile's
+// ple_overlap, gfx1201 on, gfx1151 off; =1 / =0 force it). Only
 // blocks pleBlock would read through the non-pinned path (more than max_small_batch rows, not inside a graph capture).
 void Context::pleEarly(u32 n) {
     if (ple_st) ple_st->early_n = 0;
@@ -129,8 +132,9 @@ void Context::pleEarly(u32 n) {
     pleState();
     PleState& S = *ple_st;
     if (S.early_env < 0) {
+        // unset: the device profile's default (gfx1201 on, gfx1151 off); =1 / =0 force it
         const auto v = platform::env::get("WHIRL_PLE_EARLY");
-        S.early_env = (v && *v == "1") ? 1 : 0;
+        S.early_env = (v && *v == "1") ? 1 : (v && *v == "0") ? 0 : device::profile(arch).ple_overlap ? 1 : 0;
     }
     if (S.early_env != 1) return;
     pleRead(n);

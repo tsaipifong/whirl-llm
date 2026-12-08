@@ -282,6 +282,12 @@ struct Profile {
     bool moep_fq;
     // ---- vision
     unsigned vision_attn_threads;  // kernels/vision/vision.hip vis_attn2 block size of this code object
+    // v0252-qwen4-pleov (PLAN V1-175): the default of a qwen4exp prefill's PLE host-part overlap, WHIRL_PLE_EARLY (the
+    // table read while the GPU runs the embedding / hc init) and WHIRL_PLE_WARM (the PLE host state at load); forward/ple.cpp;
+    // =1 / =0 force either switch on any card; same bits. On for gfx1201 (main session KEEP 2026-12-08, ADR-0019 paired
+    // screen ovw on top of 8 fetch threads: balance 2k +4.00 % +-0.84, fast 2k +3.59 % +-3.05, fast 8k +0.89 % +-0.70, balance
+    // 8k +0.60 % +-0.84 OPEN, no loss); off for gfx1151 (all four cells OPEN, on the re-test list)
+    bool ple_overlap;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -375,6 +381,7 @@ inline constexpr Profile k_profile_gfx1201{
     .moep_dna = 0,
     .moep_fq = false,
     .vision_attn_threads = 128,
+    .ple_overlap = true,  // v0252-qwen4-pleov: R9700 KEEP (see the field)
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -535,6 +542,7 @@ inline constexpr Profile k_profile_gfx1151{
     .moep_dna = 0,     // D: opt-in (8smoe2-D OPEN); WHIRL_MOEP_DNA=m128w8n128k64 turns it on (index 3 + 1 = 4)
     .moep_fq = true,   // E (every mode): WHIRL_MOEP_FQ=0 turns it off
     .vision_attn_threads = 256,
+    .ple_overlap = false,  // v0252-qwen4-pleov: 8060S OPEN, re-test list
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no
