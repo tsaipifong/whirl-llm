@@ -62,6 +62,9 @@
 #include "qsa.hip"                  // v0252-qwen4-r97qsa: QSA indexer pooling / scores / top-k / sparse attention / vis bits for qwen4exp (LAST)
 #include "qsa_kgm.hip"              // v0252-qwen4-r97qsa: WMMA sparse prefill attention qsa_kgm2 / 4 (attn_kgv + vis mask; balance / fast; LAST)
 #include "ple_rows.hip"             // v0252-qwen4-pledev: PLE injection kernels ple_gate_x / ple_conv_inject for qwen4exp prefill (LAST)
+#include "gemm_hcdn.hip"            // v0252-qwen4-hcfuse: HC down split-K GEMM hc_down_ps_q8_0 + hc_lo_ps for a balance / fast qwen4exp prefill (gemm family; LAST)
+#include "hc_rows2.hip"             // v0252-qwen4-hcfuse: hc_comb_norm_v4, float4 hc_comb_norm for a balance / fast prefill (norm family; LAST)
+#include "gemm_hcup2.hip"           // v0252-qwen4-hcfuse c4: hc_up_gm2_q8_0, HC up GEMM + gate mean in registers (balance / fast prefill; WHIRL_HC_UPGM2; LAST)
 #endif
 
 #if defined(__gfx1151__)

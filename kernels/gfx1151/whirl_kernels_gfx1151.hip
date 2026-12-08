@@ -57,3 +57,6 @@
 #include "ple_rows.hip"              // v0252-qwen4-pledev: PLE injection kernels ple_gate_x / ple_conv_inject for qwen4exp prefill (LAST: no existing kernel moves)
 #include "gemm_fq8.hip"              // v0252-qwen4-gdnpf: fused-dequant Q8_0 prefill GEMM gemmfq8_<v>_q8_0 (gemm family; opt-in WHIRL_GDN_FQ8; LAST: no existing kernel moves)
 #include "gdn_prep2.hip"             // v0252-qwen4-gdnpf c2: gdn_chunk_prep_s16, gdn_chunk_prep with a 2-way LDS bank map (gdn family; opt-in WHIRL_GDN_PREP16; LAST: no existing kernel moves)
+#include "gemm_hcdn.hip"             // v0252-qwen4-hcfuse: HC down GEMM hc_down_ps_q8_0 (split-K partials, f32 xn read directly) + hc_lo_ps (gemm family; balance / fast prefill, WHIRL_HC_DNK; LAST: no existing kernel moves)
+#include "hc_rows2.hip"              // v0252-qwen4-hcfuse: hc_comb_norm_v4, float4 hc_comb_norm for a balance / fast prefill (WHIRL_HC_CNV; LAST: no existing kernel moves)
+#include "gemm_hcup2.hip"             // v0252-qwen4-hcfuse c4: hc_up_gm2_q8_0 / hc_up_gm2b_q8_0, hc_up_gm_q8_0 retiled (64 e x 4 streams per block, gate mean in registers; same bits; WHIRL_HC_UPGM2; LAST: no existing kernel moves)

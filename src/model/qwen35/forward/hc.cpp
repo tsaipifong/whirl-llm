@@ -47,6 +47,22 @@ void Context::hcEnsure() {
     hcb.loa = alloc(B * std::max<u64>(cfg.q4.hc_rank, 1) * 4);
     hcb.inj = alloc(B * std::max<u64>(cfg.q4.hc_count, 1) * 4);
     hcb.zero = allocZero(B * cfg.n_embd * 4);
+    // v0252-qwen4-hcfuse: the split-K partials of hc_down_ps_q8_0 (only a prefill takes it: max_batch > small_max)
+    if (k.hc_down_ps_q8_0 != nullptr && k.hc_lo_ps != nullptr && B > small_max) hcb.dnp = alloc(static_cast<u64>(hc_dnk_splits) * B * hc_dnk_rows * 4);
+}
+
+// v0252-qwen4-hcfuse (PLAN V1-175): the down(/inject) GEMM of a balance / fast prefill mixer as hc_down_ps_q8_0 + hc_lo_ps
+// (kernels/gfx1151/gemm_hcdn.hip). Not precise (prec_dec: precise keeps the tuned GEMM's one WMMA chain over K), not a decode /
+// verify / MTP draft step (rows <= small_max: the decode graphs are unchanged). Opt-in: WHIRL_HC_DNK=1 (unset / other: the
+// tuned GEMM), because the 8060S screen (2026-12-08) had it slower at 2k on every round: per call 1.82 vs 1.24 ms (n 2027,
+// Q4PROF) - the tuned f16 GEMM after f32_to_f16 runs at about 11 TF/s, this kernel at about 6 (progress/v0252-qwen4-hcfuse.HANDOFF.md).
+bool Context::hcDnk(const Mat& dw, u32 n) {
+    if (hcb.dnk_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_DNK");
+        hcb.dnk_mode = (v && *v == "1") ? 1 : 0;
+    }
+    return hcb.dnk_mode > 0 && hcb.dnp != 0 && n > small_max && n <= max_batch && !nf().prec_dec && dw.ty == GgmlType::q8_0 &&
+           dw.nrows <= hc_dnk_rows && dw.ncols % (32 * hc_dnk_splits) == 0;
 }
 
 // v0252-qwen4-prefill (PLAN V1-175): hc_comb_norm grid (n, hc); with a norm (gamma) on a prefill forward (n > small_max: never a
@@ -70,7 +86,17 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
         x16_fp8 = false;
         return;
     }
-    hip::launch(k.hc_comb_norm, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, hcb.xn, I(E), I(HC), I(op), cfg.eps);
+    // v0252-qwen4-hcfuse c3: hc_comb_norm_v4 (float4 accesses, kernels/shared/hc_rows2_kernels.h) on a balance / fast prefill: the
+    // sum of squares in another order than hc_comb_norm (other xn bits), so never precise and never a decode / verify step (rows <=
+    // small_max: the decode graphs keep hc_comb_norm). Default on the gfx1151 set only (the code object has hc_up_gm_q8_0): the 8060S
+    // screen (2026-12-08, 6 rounds) had 2k balance +2.63 % +- 2.30 and 8k fast +0.93 % +- 0.90, the R9700 screen every cell open
+    // around 0 (progress/v0252-qwen4-hcfuse.HANDOFF.md). WHIRL_HC_CNV=0: off, =1: on (either set).
+    if (hcb.cnv_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_CNV");
+        hcb.cnv_mode = !v ? (k.hc_up_gm_q8_0 != nullptr ? 1 : 0) : *v == "1" ? 1 : 0;
+    }
+    const bool v4 = hcb.cnv_mode > 0 && k.hc_comb_norm_v4 != nullptr && n > small_max && !nf().prec_dec && E % 4 == 0 && E <= 2048;
+    hip::launch(v4 ? k.hc_comb_norm_v4 : k.hc_comb_norm, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, hcb.xn, I(E), I(HC), I(op), cfg.eps);
     if (gamma != 0 && x16_src == hcb.xn) x16_src = 0;  // xn rewritten behind the conversion cache
 }
 
@@ -93,15 +119,25 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     }
     const bool merged = w.down_inject.ptr != 0;
     const u32 nlo = merged ? R + HC : R;
-    matmul(merged ? w.down_inject : w.down, hcb.xn, hcb.lo, n, false);
+    const Mat& dw = merged ? w.down_inject : w.down;
+    const bool dnk = hcDnk(dw, n);
+    if (dnk)  // v0252-qwen4-hcfuse: split-K partials straight from f32 xn (no f32_to_f16 pass); hc_lo_ps adds them below
+        hip::launch(k.hc_down_ps_q8_0, D((n + 63) / 64, hc_dnk_splits), D(256), 0, stream, dw.ptr, dw.row_bytes, hcb.xn, hcb.dnp, I(dw.ncols),
+                    I(dw.nrows), I(n), I(dw.ncols / hc_dnk_splits), static_cast<u64>(n) * dw.nrows);
+    else
+        matmul(dw, hcb.xn, hcb.lo, n, false);
     const bool split_inj = keep_inject && !merged && w.inject.ptr != 0;
     if (split_inj) matmul(w.inject, hcb.xn, hcb.gate, n, false);
     q4prof::sub(stream, q4prof::mix_gpu_down);
     // the inject part: the last HC values of a merged lo row, the split inject GEMV's [n][hc] in gate, or none (zeros)
     const DevPtr inj_src = merged ? hcb.lo + static_cast<u64>(R) * 4 : split_inj ? hcb.gate : DevPtr{0};
     const u32 inj_stride = merged ? nlo : HC;
-    hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
-                I(inj_stride));
+    if (dnk)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
+        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, hcb.dnp, I(hc_dnk_splits), static_cast<u64>(n) * dw.nrows, hcb.loa,
+                    split_inj ? hcb.gate : DevPtr{0}, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC), I(HC));
+    else
+        hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
+                    I(inj_stride));
     xq_src = 0;
     x16_src = 0;
     q4prof::sub(stream, q4prof::mix_gpu_lo);
@@ -112,7 +148,22 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         const auto v = platform::env::get("WHIRL_HC_UPGM");
         hcb.upgm_mode = (v && *v == "0") ? 0 : 1;
     }
-    if (hcb.upgm_mode > 0 && k.hc_up_gm_q8_0 != nullptr && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 && E % 16 == 0 &&
+    // v0252-qwen4-hcfuse c4: the retiled kernel hc_up_gm2_q8_0 (64 e x 4 streams x 64 / 128 tokens per block, gate mean in
+    // registers). On gfx1151 it has hc_up_gm_q8_0's WMMA chain and epilogue (same bits: every mode); gfx1201 has no hc_up_gm_q8_0
+    // and its chain need not be the tuned up GEMM's, so there only a balance / fast prefill (rows > small_max, not prec_dec).
+    // WHIRL_HC_UPGM2: unset = on where the code object has no hc_up_gm_q8_0 (gfx1201), off on gfx1151 (the 8060S microbenchmark,
+    // 2026-12-08: 64 tokens 1.14 vs 0.97 ms, 128 tokens 0.94 vs 0.97 ms at n 2027 - not faster; the R9700 screen: fast pp 2k
+    // +2.44 % +- 0.43, 8k +1.05 % +- 0.06 against the tuned GEMM + hc_gate_mean); =1 on (64 tokens); =b on, 128
+    // tokens per block (gfx1151 only); =0 off (hc_up_gm_q8_0 / the tuned GEMM + hc_gate_mean).
+    if (hcb.upgm2_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_UPGM2");
+        hcb.upgm2_mode = !v ? (k.hc_up_gm_q8_0 == nullptr ? 1 : 0) : *v == "b" ? 2 : *v == "1" ? 1 : 0;
+    }
+    const hip::Function g2 = hcb.upgm2_mode == 2 && k.hc_up_gm2b_q8_0 != nullptr ? k.hc_up_gm2b_q8_0
+                             : hcb.upgm2_mode >= 1                                ? k.hc_up_gm2_q8_0
+                                                                                  : nullptr;
+    const bool g2_ok = g2 != nullptr && E % 64 == 0 && (k.hc_up_gm_q8_0 != nullptr || (n > small_max && !nf().prec_dec));
+    if (hcb.upgm_mode > 0 && (k.hc_up_gm_q8_0 != nullptr || g2_ok) && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 && E % 16 == 0 &&
         w.up.ncols % 64 == 0 && w.up.nrows == HC * E) {
         const u32 count = n * w.up.ncols;
         if (x16_src != hcb.loa || x16_count != count || x16_fp8) {
@@ -121,8 +172,14 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
             x16_count = count;
             x16_fp8 = false;
         }
-        hip::launch(k.hc_up_gm_q8_0, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,
-                    I(w.up.ncols), I(E), I(n), I(HC));
+        if (g2_ok) {
+            const u32 bn = g2 == k.hc_up_gm2b_q8_0 ? 128 : 64;
+            hip::launch(g2, D(E / 64, (n + bn - 1) / bn), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out, I(w.up.ncols),
+                        I(E), I(n), I(HC));
+        } else {
+            hip::launch(k.hc_up_gm_q8_0, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,
+                        I(w.up.ncols), I(E), I(n), I(HC));
+        }
         q4prof::sub(stream, q4prof::mix_gpu_up);
     } else {
         matmul(w.up, hcb.loa, hcb.gate, n, false);

@@ -685,6 +685,20 @@ protected:
         // v0252-qwen4-prefill c4: -1 read WHIRL_HC_UPGM at the first prefill mixer ("0" = off): the up GEMM and hc_gate_mean as
         // one kernel (hc_up_gm_q8_0) on a prefill (rows > 64, Q8_0 up, hc 4)
         std::int8_t upgm_mode = -1;
+        // v0252-qwen4-hcfuse (PLAN V1-175): -1 read WHIRL_HC_DNK at the first prefill mixer (opt-in, "1" = on): a balance / fast prefill
+        // (rows > small_max, not prec_dec) runs the down(/inject) GEMM as hc_down_ps_q8_0 (split-K partials into dnp, read from
+        // f32 xn: no f32_to_f16 pass) + hc_lo_ps (adds the partials in a fixed order; another sum order than the tuned GEMM:
+        // never precise). dnp: [hc_dnk_splits][max_batch][<= 272] f32, allocated by hcEnsure when the kernels exist.
+        std::int8_t dnk_mode = -1;
+        DevPtr dnp = 0;
+        // v0252-qwen4-hcfuse c3: -1 read WHIRL_HC_CNV at the first norm launch (unset: on for the gfx1151 set; "0" off, "1" on): a
+        // balance / fast prefill (rows > small_max,
+        // not prec_dec) runs hc_comb_norm_v4 (float4; other sum-of-squares order than hc_comb_norm) for the combine / norm launches
+        std::int8_t cnv_mode = -1;
+        // v0252-qwen4-hcfuse c4: -1 read WHIRL_HC_UPGM2 at the first prefill mixer (unset: on only without hc_up_gm_q8_0 = gfx1201;
+        // "1" on, "b" 128 tokens per block, other off): hc_up_gm2_q8_0 / hc_up_gm2b_q8_0 (gfx1151: the same bits as hc_up_gm_q8_0;
+        // gfx1201: in place of the tuned up GEMM + hc_gate_mean, balance / fast prefill only)
+        std::int8_t upgm2_mode = -1;
     };
     HcBufs hcb;
     // v0252-qwen4-prefill c5: the MoE kernel table a Q8_0-expert layer plans with (forward/ffn.cpp moeQ8View): moep_gu /
@@ -697,6 +711,9 @@ protected:
     void hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, std::uint32_t n, int op);
     void runHc(std::uint32_t n);
     void hcEnsure();
+    // v0252-qwen4-hcfuse: the split-K HC down GEMM (forward/hc.cpp): splits of K and the most output rows it takes, and its rule
+    static constexpr std::uint32_t hc_dnk_splits = 4, hc_dnk_rows = 272;
+    bool hcDnk(const Mat& dw, std::uint32_t n);
     // normed: hcb.xn already holds this mixer's grouped norm of rows [0, n) of res (the previous hcCombine / init did it)
     void hcMixRows(const HcMixW& w, DevPtr res, std::uint32_t n, DevPtr out, bool keep_inject, bool normed = false);
     // the combine of rows [0, n) (op 1) or the residual's start from x (op 2); next != null: also next's grouped norm into hcb.xn

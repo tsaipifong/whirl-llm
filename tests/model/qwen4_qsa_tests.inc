@@ -280,7 +280,8 @@ void testQwen4Qsa() {
         const std::uint64_t W = c4.q4.hcWidth(c4.n_embd);
         const std::uint64_t want = B * (W * 4 * 2 + std::max<std::uint64_t>(W, c4.q4.hc_count) * 4 + (c4.q4.hc_rank + c4.q4.hc_count) * 4ull * 2 /* lo, then loa + inj */ + c4.n_embd * 4ull) +
                                    B * static_cast<std::uint64_t>(c4.q4.idx_dim) * 4 +
-                                   static_cast<std::uint64_t>(q::max_small_batch) * (W - c4.n_embd) * 4 + (B / c4.q4.hc_count) * W * 4 + W * 4 /* v0252-qwen4-mtp: mtp_h hc rows, hcb.mres, hcb.mchain */;
+                                   static_cast<std::uint64_t>(q::max_small_batch) * (W - c4.n_embd) * 4 + (B / c4.q4.hc_count) * W * 4 + W * 4 /* v0252-qwen4-mtp: mtp_h hc rows, hcb.mres, hcb.mchain */ +
+                                   4ull * B * 272 * 4 /* v0252-qwen4-hcfuse: hcb.dnp (hc_dnk_splits x B x hc_dnk_rows f32) */;
         const std::uint64_t got = q::bufferBytes(c4, B, 1024, 1024) - q::bufferBytes(plain, B, 1024, 1024);
         check(got == want, "qsa: bufferBytes adds the hyper-connection buffers, the MTP hc rows and the indexer key rows of a qwen4exp config");
         const TinyModel t(true);
