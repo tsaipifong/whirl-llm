@@ -703,6 +703,14 @@ protected:
         // v0252-qwen4-r97hcupdef, speed_defaults.tsv hc-upepi-gfx1201): where hc_up_gm2_q8_0 runs
         // (64 tokens per block), hc_up_gm2v_q8_0 instead (gfx1201 only; float4 xn / out epilogue through LDS, same per-element math)
         std::int8_t upepi_mode = -1;
+        // v0252-qwen4-r97hcdn (PLAN V1-169): -1 read WHIRL_HC_DNR at hcEnsure (opt-in; unset / "0" off; "2" / "4" / "8" / "16" = that
+        // many K slices with hc_dnr_q8_0, a trailing "m" = hc_dnr64_q8_0): a balance / fast prefill (rows > small_max, not prec_dec)
+        // runs the down(/inject) GEMM as split-K partials into dnrp + hc_lo_ps (another sum order: never precise; gfx1201 only).
+        // dnrp: [dnr_s][max_batch][<= hc_dnk_rows] f32, allocated by hcEnsure when on and the kernel exists.
+        std::int8_t dnr_mode = -1;
+        std::uint8_t dnr_s = 0;
+        bool dnr_m64 = false;
+        DevPtr dnrp = 0;
     };
     HcBufs hcb;
     // v0252-qwen4-prefill c5: the MoE kernel table a Q8_0-expert layer plans with (forward/ffn.cpp moeQ8View): moep_gu /
@@ -718,6 +726,7 @@ protected:
     // v0252-qwen4-hcfuse: the split-K HC down GEMM (forward/hc.cpp): splits of K and the most output rows it takes, and its rule
     static constexpr std::uint32_t hc_dnk_splits = 4, hc_dnk_rows = 272;
     bool hcDnk(const Mat& dw, std::uint32_t n);
+    bool hcDnr(const Mat& dw, std::uint32_t n);  // v0252-qwen4-r97hcdn: WHIRL_HC_DNR rule (forward/hc.cpp)
     // normed: hcb.xn already holds this mixer's grouped norm of rows [0, n) of res (the previous hcCombine / init did it)
     void hcMixRows(const HcMixW& w, DevPtr res, std::uint32_t n, DevPtr out, bool keep_inject, bool normed = false);
     // the combine of rows [0, n) (op 1) or the residual's start from x (op 2); next != null: also next's grouped norm into hcb.xn

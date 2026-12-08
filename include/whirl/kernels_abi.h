@@ -963,6 +963,9 @@ struct MiscKernels {
     // registers, 64 e x 4 streams per block, 64 / 128 (gfx1151 only) tokens per block (forward/hc.cpp WHIRL_HC_UPGM2; null: off)
     F hc_up_gm2_q8_0{}, hc_up_gm2b_q8_0{};
     F hc_up_gm2v_q8_0{};  // v0252-qwen4-r97hcup (gfx1201 only): hc_up_gm2_q8_0 with the float4 gate-mean epilogue (WHIRL_HC_UPEPI=1)
+    // optional (v0252-qwen4-r97hcdn, gfx1201 only, kernels/gemm_hcdnr.hip): the HC down GEMM of a balance / fast prefill as a split-K
+    // twin of gemmhq_q8_0 (K slice per blockIdx.z, partial sums added by hc_lo_ps), 128 / 64 rows per block (WHIRL_HC_DNR; null: off)
+    F hc_dnr_q8_0{}, hc_dnr64_q8_0{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {
