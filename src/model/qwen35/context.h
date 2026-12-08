@@ -737,6 +737,19 @@ protected:
     struct PleState;
     std::shared_ptr<PleState> ple_st;
     void pleBlock(std::uint32_t n);
+    // v0252-qwen4-pleov: pleBlock's host part (state, ids / pos read back, row hashes, table rows into the host buffer);
+    // pleEarly + pleEarlyRows run it for a prefill block around runHc's embedding launch (WHIRL_PLE_EARLY=1), so the table
+    // read overlaps the GPU's embedding / hc init; pleBlock then skips it. Same host work on the same data, same order.
+    // pleHost = pleRead (ids / pos read back, History bookkeeping; syncs the stream) + pleRows (row hashes, table read).
+    // runHc calls pleEarly before it enqueues the embedding and pleEarlyRows right after (no-ops unless switched on).
+    void pleState();
+    void pleHostState();
+    void pleWarm();  // v0252-qwen4-pleov: the state's host side at the end of a load (WHIRL_PLE_WARM=1)
+    void pleHost(std::uint32_t n);
+    void pleRead(std::uint32_t n);
+    void pleRows(std::uint32_t n);
+    void pleEarly(std::uint32_t n);
+    void pleEarlyRows(std::uint32_t n);
     bool pleDevBlock(std::uint32_t n);  // v0252-qwen4-pledev: the prefill injection on the device (default; WHIRL_PLE_DEV=0 = host)
     // ---- v0252-qwen4-qsa (forward/qsa.cpp): Qwen Sparse Attention of a qwen4exp model, first version (whirl/qsa.h): kraw
     // [max_batch][D] f32 (the forward's raw indexer keys); per sequence slot the indexer cache [qsa layer][denseLimit][2 D]

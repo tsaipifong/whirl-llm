@@ -194,6 +194,34 @@ void Table::fetch(std::span<const std::uint32_t> rows, std::span<float> out) con
     for (std::size_t k = 0; k < rows.size(); ++k) decodeRow(info_.type, rowBytes(rows[k]).data(), info_.dim, out.data() + k * info_.dim);
 }
 
+void Table::fetchParallel(std::span<const std::uint32_t> rows, std::span<float> out, std::uint32_t parts) const {
+    if (out.size() < rows.size() * info_.dim)
+        throw std::invalid_argument(std::format("n-gram fetch: {} floats for {} rows of {}", out.size(), rows.size(), info_.dim));
+    if (parts <= 1 || rows.size() < parts) {
+        prefetch(rows);
+        fetch(rows, out);
+        return;
+    }
+    const std::size_t n = rows.size(), dim = static_cast<std::size_t>(info_.dim);
+    platform::sys::parallelFor(parts, [&](std::size_t k) {
+        const std::size_t r0 = n * k / parts, r1 = n * (k + 1) / parts;
+        const std::span<const std::uint32_t> part = rows.subspan(r0, r1 - r0);
+        prefetch(part);
+        fetch(part, out.subspan(r0 * dim, (r1 - r0) * dim));
+    });
+}
+
+std::uint32_t parseThreads(const std::optional<std::string>& v) {
+    if (!v || v->empty()) return kDefaultPleThreads;
+    std::uint32_t x = 0;
+    for (char c : *v) {
+        if (c < '0' || c > '9') return kDefaultPleThreads;
+        x = x * 10 + static_cast<std::uint32_t>(c - '0');
+        if (x > 64) return 64u;
+    }
+    return x == 0 ? kDefaultPleThreads : x;
+}
+
 std::string identity(const TableInfo& t) {
     return std::format("{} bytes {} type {} rows {} hdr {:016x}", t.base, t.file_bytes, gguf::typeName(t.type), t.rows, t.header_hash);
 }

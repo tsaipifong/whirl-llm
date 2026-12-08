@@ -449,6 +449,47 @@ void testChoose() {
     ISO_CHECK(!throwsKind([&] { ng::checkPrecision(ng::choose(P::q4, only8), q8i); }, ng::Error::Kind::wrong_precision));
 }
 
+std::string envStr(const char* k);
+
+// v0252-qwen4-pleov: the fetch split over thread-pool slices gives the plain fetch's floats bit for bit, for any slice count
+// (1, uneven, more slices than rows); fetchParts keeps small fetches on one thread; pleThreads defaults to 1
+void testFetchParallel() {
+    const ng::HashParams p = smallParams();
+    const std::string path = writeTemp("par_q8.gguf", ggufBytes(pleKeys(p), {table(40)}));
+    const ng::Table t = ng::Table::open(path, p);
+    std::mt19937 rng(7);
+    std::vector<std::uint32_t> rows(997);
+    for (auto& r : rows) r = rng() % 40;
+    std::vector<float> want(rows.size() * 32), got(rows.size() * 32);
+    t.prefetch(rows);
+    t.fetch(rows, want);
+    for (std::uint32_t parts : {0u, 1u, 2u, 3u, 7u, 16u, 2000u}) {
+        std::fill(got.begin(), got.end(), -1.0f);
+        t.fetchParallel(rows, got, parts);
+        ISO_CHECK(std::memcmp(got.data(), want.data(), want.size() * 4) == 0);
+    }
+    std::vector<float> small(10);
+    bool threw = false;
+    try {
+        t.fetchParallel(rows, small, 4);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    ISO_CHECK(threw);
+    // a bad row in one slice is reported on the calling thread
+    std::vector<std::uint32_t> bad(rows);
+    bad[900] = 40;
+    ISO_CHECK(throwsKind([&] { t.fetchParallel(bad, got, 4); }, ng::Error::Kind::bad_file));
+    ISO_CHECK(ng::fetchParts(16, 8) == 1 && ng::fetchParts(ng::kMinRowsPerPart * 3, 8) == 3 && ng::fetchParts(1u << 20, 8) == 8 &&
+              ng::fetchParts(1u << 20, 1) == 1 && ng::fetchParts(0, 8) == 1);
+    // the default (WHIRL_PLE_THREADS unset) is 8 threads since the 2026-12-08 KEEP; =1 restores the single-thread fetch
+    ISO_CHECK(ng::kDefaultPleThreads == 8);
+    ISO_CHECK(ng::parseThreads(std::nullopt) == 8 && ng::parseThreads(std::string()) == 8 && ng::parseThreads(std::string("0")) == 8 &&
+              ng::parseThreads(std::string("x4")) == 8);
+    ISO_CHECK(ng::parseThreads(std::string("1")) == 1 && ng::parseThreads(std::string("4")) == 4 && ng::parseThreads(std::string("100")) == 64);
+    ISO_CHECK(ng::fetchParts(32768, ng::parseThreads(std::nullopt)) == 8 && ng::fetchParts(32768, ng::parseThreads(std::string("1"))) == 1);
+}
+
 void testIdentity() {
     const ng::HashParams p = smallParams();
     // same name, same size, one key value different -> another identity; the same bytes -> the same identity
@@ -543,6 +584,24 @@ void testRealRows() {
             us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count());
         }
         std::sort(us.begin(), us.end());
+        // v0252-qwen4-pleov: prefill-sized fetch over N pool threads, pages in the OS file cache but first touched through
+        // this mapping (a fresh process's case: soft faults); rows read once through a second mapping first
+        {
+            const ng::Table other = ng::Table::open(t->info().path, p);
+            for (std::uint32_t parts : {1u, 2u, 4u, 8u, 16u}) {
+                const auto r = randRows(32768);
+                std::vector<float> o2(r.size() * 128);
+                other.fetchParallel(r, o2, 8);  // into the OS cache
+                const auto a = std::chrono::steady_clock::now();
+                t->fetchParallel(r, o2, parts);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+                const auto b = std::chrono::steady_clock::now();
+                t->fetchParallel(r, o2, parts);
+                const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b).count();
+                std::printf("  BENCH %s parallel parts %u: 32768 rows (a 2k prompt), cached-not-mapped %.2f ms, mapped %.2f ms\n",
+                            whirl::gguf::typeName(t->info().type).c_str(), parts, ms, ms2);
+            }
+        }
         std::printf("  BENCH %s: cold %.0f rows/s, warm %.0f rows/s; prefetch+fetch cold %.0f rows/s, warm %.0f rows/s; "
                     "one decode token (16 cold rows) median %.1f us, p90 %.1f us (n=%zu rows per arm)\n",
                     whirl::gguf::typeName(t->info().type).c_str(), cold, warm, coldp, warmp, us[32], us[57], n);
@@ -561,6 +620,7 @@ int main(int argc, char** argv) {
                      {"decode", testDecode},
                      {"choose", testChoose},
                      {"identity", testIdentity},
+                     {"fetch_parallel", testFetchParallel},
                      {"real_rows", testRealRows}},
                     argc, argv);
 }

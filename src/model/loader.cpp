@@ -40,7 +40,8 @@ inline i32 I(u64 v) { return static_cast<i32>(v); }
 struct PleTable {
     ngram::Table table;
     ngram::TableSource source;
-    PleTable(ngram::Table&& t, const ngram::HashParams& p) : table(std::move(t)), source(p, table) {}
+    // v0252-qwen4-pleov: threads = host threads of a prefill's row fetch (WHIRL_PLE_THREADS through the env snapshot; unset = 8, 1 = one)
+    PleTable(ngram::Table&& t, const ngram::HashParams& p, std::uint32_t threads) : table(std::move(t)), source(p, table, threads) {}
 };
 
 }  // namespace
@@ -188,7 +189,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
             const ngram::Choice ch = q4load::tableChoice(opt.numerics, ngram::Files{opt.ngram, opt.ngram_fast});
             const ngram::HashParams hp = ngram::hashParamsOf(cfg.q4);
             try {
-                q4_table = std::make_shared<PleTable>(ngram::Table::open(ch.path, hp), hp);
+                q4_table = std::make_shared<PleTable>(ngram::Table::open(ch.path, hp), hp, ngram::parseThreads(env.ple_threads));
             } catch (const ngram::Error& e) {
                 throw ModelError("NgramTable", e.what());
             } catch (const std::exception& e) {
@@ -394,6 +395,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.allocKvPool(max_ctx_req);
     }
     if (q4) m.load_note = q4_note + m.load_note;  // v0252-qwen4-load
+    if (q4) m.pleWarm();  // v0252-qwen4-pleov: the PLE state's host side now, not in the first prefill (WHIRL_PLE_WARM=1)
     hip::sync();
     return mp;
 }

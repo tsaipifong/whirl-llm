@@ -3,7 +3,10 @@
 #include "iso/iso_test.h"
 #include "platform/sys.h"
 
+#include <atomic>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -33,8 +36,32 @@ void testPrefetch() {
     ISO_CHECK(same);
 }
 
+// v0252-qwen4-pleov: parallelFor runs every index exactly once (on the OS pool), n = 0 / 1 on the caller, rethrows the
+// first item's exception after all items ran
+void testParallelFor() {
+    namespace sys = whirl::platform::sys;
+    for (std::size_t n : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{7}, std::size_t{64}, std::size_t{1000}}) {
+        std::vector<std::atomic<int>> hit(n);
+        sys::parallelFor(n, [&](std::size_t i) { hit[i].fetch_add(1); });
+        bool once = true;
+        for (auto& h : hit) once = once && h.load() == 1;
+        ISO_CHECK(once);
+    }
+    std::atomic<int> ran{0};
+    bool caught = false;
+    try {
+        sys::parallelFor(16, [&](std::size_t i) {
+            ran.fetch_add(1);
+            if (i == 5 || i == 9) throw std::runtime_error(i == 5 ? "five" : "nine");
+        });
+    } catch (const std::runtime_error& e) {
+        caught = std::string(e.what()) == "five";
+    }
+    ISO_CHECK(caught && ran.load() == 16);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    return iso::run("platform.sys", {{"memory_status", testMemoryStatus}, {"prefetch", testPrefetch}}, argc, argv);
+    return iso::run("platform.sys", {{"memory_status", testMemoryStatus}, {"prefetch", testPrefetch}, {"parallel_for", testParallelFor}}, argc, argv);
 }

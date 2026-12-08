@@ -104,6 +104,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"QSA_SPARSE", &S::qsa_sparse},  // v0252-qwen4-sparse (qwen4exp block-sparse QSA past 2051 tokens)
     {"MOEP_MIXED", &S::moep_mixed},  // v0252-qwen4-prefill (tune.cpp numericsTarget: moep on a mixed-expert file)
     {"HC_TUNE", &S::hc_tune},  // v0252-qwen4-prefill (loader.cpp Model::hcTuneMats: the HC mixer GEMMs tuned)
+    {"PLE_THREADS", &S::ple_threads},  // v0252-qwen4-pleov (loader.cpp Model::load: host threads of the n-gram row fetch)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

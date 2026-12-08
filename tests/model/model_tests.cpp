@@ -2628,7 +2628,8 @@ void testEnvSnapshot() {
                                      "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
                                      "QSA_SPARSE",  // v0252-qwen4-sparse: Model::load -> q4load::ctxCap (model qwen4_qsa 8d ctxCap keeps the request)
                                      "MOEP_MIXED",  // v0252-qwen4-prefill: tune.cpp numericsTarget -> Target::moe_mxfp4_some (unit testMoepDefault)
-                                     "HC_TUNE"};  // v0252-qwen4-prefill: Model::hcTuneMats (tune of the HC mixer GEMMs; GPU load only)
+                                     "HC_TUNE",  // v0252-qwen4-prefill: Model::hcTuneMats (tune of the HC mixer GEMMs; GPU load only)
+                                     "PLE_THREADS"};  // v0252-qwen4-pleov: Model::load -> ngram::TableSource threads (iso model.ngram fetch_parallel: same bits)
     for (const auto& e : names) {
         const bool in_table = std::find(covered.begin(), covered.end(), e.name) != covered.end();
         const bool in_empty = std::find(empty_names.begin(), empty_names.end(), e.name) != empty_names.end();
@@ -3407,6 +3408,7 @@ void testPlanVsLoadOrTune() {
         {"GEMM_TAIL", "loader.cpp Model::load -> config::gemmTailEnv -> Context::gemm_tail: the f16 GEMM token-tail split (ops::planGemmF16), class f16_gemm = same bits, no numerics flag (v0252-pp2k2)"},
         {"MOEP_MIXED", "tune.cpp numericsTarget -> Target::moe_mxfp4_some: the 8060S moep prefill defaults on a mixed-expert file (v0252-qwen4-prefill), a Target input, no numerics flag"},
         {"HC_TUNE", "loader.cpp Model::hcTuneMats: the HC mixer GEMMs in the prefill GEMM tune (v0252-qwen4-prefill); every tune choice computes the same bits, no numerics flag"},
+        {"PLE_THREADS", "loader.cpp Model::load -> ngram::TableSource: host threads of a qwen4exp prefill's n-gram row fetch (v0252-qwen4-pleov); same bits, no numerics flag"},
     };
     for (const auto& e : EnvSnapshot::names()) {
         nu::EnvValues v;

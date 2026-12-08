@@ -86,6 +86,12 @@ enum Sub : int {
     // v0252-qwen4-shared: moeBlock entry (input norm unless the hc mixer did it) + router logits (+ top-k), before the
     // prefill grouping; with moe_route .. moe_comb the whole timed moeBlock
     moe_norm_router,
+    // v0252-qwen4-pleov: sub-steps of the PLE host part (forward/ple.cpp), inside ple.rows(hash) / ple.host
+    ple_init,       // first-block state: norm / conv read-back, device buffers, the device path's buffers and pinned rows
+    ple_readback,   // ids / pos read back (+ the previous device block's conv rows into the History)
+    ple_hash,       // meta + History setup + row hashes (tableRows)
+    ple_dev_prep,   // device path: History rows before the block (xh) gathered and uploaded
+    ple_dev_kern,   // device path: ple_gate_x + ple_conv_inject + the conv rows download, to the sync (GPU)
     n_sub
 };
 
@@ -97,7 +103,8 @@ inline const char* subName(int s) {
                                              "gdn.scan",          "gdn.gated_norm", "gdn.proj_out",
                                              "qsa.kv_proj",       "qsa.q_proj",    "qsa.score",  "qsa.topk",     "qsa.vis",
                                              "qsa.attn_scalar",   "qsa.kv_f16copy", "qsa.attn_wmma", "qsa.o_proj",
-                                             "moe.norm_router"};
+                                             "moe.norm_router",   "ple.init",      "ple.readback", "ple.hash",     "ple.dev_prep",
+                                             "ple.dev_kern"};
     return k[s];
 }
 
