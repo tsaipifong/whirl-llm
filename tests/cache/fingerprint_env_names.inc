@@ -140,6 +140,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_PREFILL_CHUNK",  // src/cli/common.cpp
     "WHIRL_Q3K_U16",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_Q4_RELAXED",  // src/common/numerics.cpp
+    "WHIRL_G8P_PROBE",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-r97moe: R9700 fp8 MoE prefill probe arms skip decode / WMMA, other bits; measurement only)
     "WHIRL_Q4PROF",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-prof: the unfused qwen4exp combine / norm path, other bits in balance / fast)
     "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
     "WHIRL_HC_TUNE",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c2: HC mixer GEMMs in the prefill tune; same bits, hashed to be safe)
@@ -148,6 +149,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GDN_PREP16",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf c2: gdn_chunk_prep_s16 for the precise f32 chunk prep; same bits, hashed to be safe)
     "WHIRL_HC_XH",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c3: f16 norm copy, opt-in; same bits, hashed to be safe)
     "WHIRL_HC_DNK",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse: split-K HC down GEMM of a balance / fast prefill; other sum order, other bits)
+    "WHIRL_HC_DNR",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-r97hcdn / -r97hcgap: split-K gemmh twin for the HC down GEMM of a gfx1201 balance / fast prefill; other sum order, other bits)
     "WHIRL_HC_CNV",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse c3: float4 combine + grouped norm of a balance / fast prefill, default on gfx1151; other sum order, other bits)
     "WHIRL_HC_UPEPI",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-r97hcup: float4 gate-mean epilogue of hc_up_gm2_q8_0 on gfx1201, balance / fast prefill; same per-element math, hashed to be safe)
     "WHIRL_HC_XNH",  // src/common/numerics.cpp (v0252-qwen4-r97up16 / -xnhdef: plan flag hc_xnh, the HC norm keeps xn only as f16 in a balance / fast prefill; other bits, in bitsKey)

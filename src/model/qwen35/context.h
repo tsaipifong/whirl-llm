@@ -694,6 +694,15 @@ protected:
         // never precise). dnp: [hc_dnk_splits][max_batch][<= 272] f32, allocated by hcEnsure when the kernels exist.
         std::int8_t dnk_mode = -1;
         DevPtr dnp = 0;
+        // v0252-qwen4-r97hcdn / -r97hcgap (PLAN V1-169): -1 read WHIRL_HC_DNR at hcEnsure (opt-in; unset / "0" off; "2" / "4" / "8" /
+        // "16" = that many K slices with hc_dnr_q8_0, a trailing "m" = hc_dnr64_q8_0): a balance / fast prefill (rows > small_max, not
+        // prec_dec) runs the down(/inject) GEMM as split-K partials into dnrp + hc_lo_ps (another sum order: never precise; gfx1201
+        // only). It reads the registered f16 xn in x16 (WHIRL_HC_XNH's norm, or one f32_to_f16). dnrp: [dnr_s][max_batch][<= 272] f32.
+        std::int8_t dnr_mode = -1;
+        std::uint8_t dnr_s = 0;
+        bool dnr_m64 = false;
+        bool dnr_f16 = false;  // v0252-qwen4-r97hcgap: "<S>f" = dequant_f16 into w16 + hc_dnr_f16
+        DevPtr dnrp = 0;
         // v0252-qwen4-hcfuse c3: -1 read WHIRL_HC_CNV at the first norm launch (unset: on for the gfx1151 set; "0" off, "1" on): a
         // balance / fast prefill (rows > small_max,
         // not prec_dec) runs hc_comb_norm_v4 (float4; other sum-of-squares order than hc_comb_norm) for the combine / norm launches
@@ -728,6 +737,7 @@ protected:
     // v0252-qwen4-hcfuse: the split-K HC down GEMM (forward/hc.cpp): splits of K and the most output rows it takes, and its rule
     static constexpr std::uint32_t hc_dnk_splits = 4, hc_dnk_rows = 272;
     bool hcDnk(const Mat& dw, std::uint32_t n);
+    bool hcDnr(const Mat& dw, std::uint32_t n);  // v0252-qwen4-r97hcdn / -r97hcgap: WHIRL_HC_DNR split-K (forward/hc.cpp)
     // normed: hcb.xn already holds this mixer's grouped norm of rows [0, n) of res (the previous hcCombine / init did it)
     void hcMixRows(const HcMixW& w, DevPtr res, std::uint32_t n, DevPtr out, bool keep_inject, bool normed = false);
     // the combine of rows [0, n) (op 1) or the residual's start from x (op 2); next != null: also next's grouped norm into hcb.xn

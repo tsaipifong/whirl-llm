@@ -19,7 +19,9 @@
 
 #include "../forward_internal.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <string>
 
 #include "whirl/hc.h"
 #include "whirl/qsa.h"  // v0252-qwen4-qsa: qsaPath
@@ -51,6 +53,44 @@ void Context::hcEnsure() {
     hcb.zero = allocZero(B * cfg.n_embd * 4);
     // v0252-qwen4-hcfuse: the split-K partials of hc_down_ps_q8_0 (only a prefill takes it: max_batch > small_max)
     if (k.hc_down_ps_q8_0 != nullptr && k.hc_lo_ps != nullptr && B > small_max) hcb.dnp = alloc(static_cast<u64>(hc_dnk_splits) * B * hc_dnk_rows * 4);
+    // v0252-qwen4-r97hcdn / -r97hcgap: WHIRL_HC_DNR (opt-in): "<S>" = S K slices (2 / 4 / 8 / 16) with hc_dnr_q8_0, "<S>m" = hc_dnr64_q8_0
+    if (hcb.dnr_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_DNR");
+        hcb.dnr_mode = 0;
+        if (v && !v->empty() && *v != "0") {
+            std::string s = *v;
+            const bool m64 = s.back() == 'm';
+            const bool f16w = s.back() == 'f';  // v0252-qwen4-r97hcgap: dequant_f16 + hc_dnr_f16
+            if (m64 || f16w) s.pop_back();
+            const int S = (s == "2" || s == "4" || s == "8" || s == "16") ? std::stoi(s) : 0;
+            const hip::Function f = m64 ? k.hc_dnr64_q8_0 : f16w ? k.hc_dnr_f16 : k.hc_dnr_q8_0;
+            const bool dq_ok = !f16w || k.dequant_f16[ti(GgmlType::q8_0)] != nullptr;
+            if (S > 0 && f != nullptr && dq_ok && k.hc_lo_ps != nullptr) {
+                hcb.dnr_mode = 1;
+                hcb.dnr_s = static_cast<std::uint8_t>(S);
+                hcb.dnr_m64 = m64;
+                hcb.dnr_f16 = f16w;
+            }
+            // one line, so a stale code object (12-09 lesson) or a bad value is never silent
+            const char* what = hcb.dnr_mode > 0 ? (m64    ? "hc_dnr64_q8_0 split-K on (balance / fast prefill)"
+                                                   : f16w ? "dequant_f16 + hc_dnr_f16 split-K on (balance / fast prefill)"
+                                                          : "hc_dnr_q8_0 split-K on (balance / fast prefill)")
+                               : S == 0         ? "not 2 / 4 / 8 / 16 [m|f]: off"
+                                                : "kernel not in the code object: off";
+            std::fprintf(stderr, "whirl: WHIRL_HC_DNR=%s: %s\n", v->c_str(), what);
+        }
+    }
+    if (hcb.dnr_mode > 0 && B > small_max) hcb.dnrp = alloc(static_cast<u64>(hcb.dnr_s) * B * hc_dnk_rows * 4);
+}
+
+// v0252-qwen4-r97hcdn / -r97hcgap (PLAN V1-169): the down(/inject) GEMM of a balance / fast prefill mixer as hc_dnr_q8_0 /
+// hc_dnr64_q8_0 (gfx1201, kernels/gemm_hcdnr.hip: gemmh's main loop over one of S K slices, partials into dnrp) + hc_lo_ps. Why
+// (r97hcgap, RGP at peak clock, scratch/qwen4_r97hcgap): the tuned plan's gemmh_f16 (24 workgroups at n 2027) takes 213 us with
+// x16 in cache but 342 us after the norm that writes x16 (the norm moves ~165 MB, so x16 comes from DRAM) - 24 workgroups cannot
+// hide the DRAM latency; S x more workgroups can. Not precise (prec_dec), not a decode / verify / MTP draft step (rows <= small_max).
+bool Context::hcDnr(const Mat& dw, u32 n) {
+    return hcb.dnr_mode > 0 && hcb.dnrp != 0 && n > small_max && n <= max_batch && !nf().prec_dec && dw.ty == GgmlType::q8_0 &&
+           dw.nrows <= hc_dnk_rows && dw.ncols % (32 * hcb.dnr_s) == 0 && static_cast<u64>(n) * dw.ncols * 2 <= x16_bytes;
 }
 
 // v0252-qwen4-hcfuse (PLAN V1-175): the down(/inject) GEMM of a balance / fast prefill mixer as hc_down_ps_q8_0 + hc_lo_ps
@@ -154,6 +194,7 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     const u32 nlo = merged ? R + HC : R;
     const Mat& dw = merged ? w.down_inject : w.down;
     const bool dnk = hcDnk(dw, n);
+    const bool dnr = !dnk && hcDnr(dw, n);  // v0252-qwen4-r97hcgap: reads the f16 xn in x16 like the tuned f16 path (XNH stays valid)
     const bool split_inj = keep_inject && !merged && w.inject.ptr != 0;
     // (the up GEMM's kernel choice is read here, before the down GEMM: WHIRL_HC_XNH below needs it; host reads only)
     // v0252-qwen4-prefill c4 (PLAN V1-175): on a prefill the up GEMM and hc_gate_mean run as one kernel (hc_up_gm_q8_0: the
@@ -217,15 +258,35 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     if (dnk)  // v0252-qwen4-hcfuse: split-K partials straight from f32 xn (no f32_to_f16 pass); hc_lo_ps adds them below
         hip::launch(k.hc_down_ps_q8_0, D((n + 63) / 64, hc_dnk_splits), D(256), 0, stream, dw.ptr, dw.row_bytes, hcb.xn, hcb.dnp, I(dw.ncols),
                     I(dw.nrows), I(n), I(dw.ncols / hc_dnk_splits), static_cast<u64>(n) * dw.nrows);
-    else
+    else if (dnr) {  // v0252-qwen4-r97hcdn / -r97hcgap: x16 = the f16 xn (registered by the XNH norm, else the matmul's f32_to_f16)
+        const u32 count = n * dw.ncols;
+        if (x16_src != hcb.xn || x16_count != count || x16_fp8) {
+            hip::launch(k.f32_to_f16, D((count / 4 + 255) / 256), D(256), 0, stream, hcb.xn, x16, I(count));
+            x16_src = hcb.xn;
+            x16_count = count;
+            x16_fp8 = false;
+        }
+        const u32 S = hcb.dnr_s;
+        const u32 bm = hcb.dnr_m64 ? 64 : 128;
+        if (hcb.dnr_f16) {  // v0252-qwen4-r97hcgap: the tuned plan's dequant_f16 into w16 (layerMats sizes w16 for this matrix)
+            const u64 groups = static_cast<u64>(dw.ncols / 8) * dw.nrows;
+            hip::launch(k.dequant_f16[ti(GgmlType::q8_0)], D(static_cast<u32>(std::min<u64>((groups + 255) / 256, 65535))), D(256), 0, stream, dw.ptr,
+                        dw.row_bytes, w16, I(dw.ncols), I(dw.nrows));
+            hip::launch(k.hc_dnr_f16, D((n + 255) / 256, (dw.nrows + 127) / 128, S), D(256), 0, stream, w16, static_cast<u64>(dw.ncols) * 2, x16,
+                        hcb.dnrp, I(dw.ncols), I(dw.nrows), I(n), I(dw.ncols / S), static_cast<u64>(n) * dw.nrows);
+        } else {
+            hip::launch(hcb.dnr_m64 ? k.hc_dnr64_q8_0 : k.hc_dnr_q8_0, D((n + 255) / 256, (dw.nrows + bm - 1) / bm, S), D(256), 0, stream, dw.ptr,
+                        dw.row_bytes, x16, hcb.dnrp, I(dw.ncols), I(dw.nrows), I(n), I(dw.ncols / S), static_cast<u64>(n) * dw.nrows);
+        }
+    } else
         matmul(dw, hcb.xn, hcb.lo, n, false);
     if (split_inj) matmul(w.inject, hcb.xn, hcb.gate, n, false);
     q4prof::sub(stream, q4prof::mix_gpu_down);
     // the inject part: the last HC values of a merged lo row, the split inject GEMV's [n][hc] in gate, or none (zeros)
     const DevPtr inj_src = merged ? hcb.lo + static_cast<u64>(R) * 4 : split_inj ? hcb.gate : DevPtr{0};
     const u32 inj_stride = merged ? nlo : HC;
-    if (dnk)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
-        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, hcb.dnp, I(hc_dnk_splits), static_cast<u64>(n) * dw.nrows, hcb.loa,
+    if (dnk || dnr)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
+        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, dnr ? hcb.dnrp : hcb.dnp, I(dnr ? hcb.dnr_s : hc_dnk_splits), static_cast<u64>(n) * dw.nrows, hcb.loa,
                     split_inj ? hcb.gate : DevPtr{0}, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC), I(HC));
     else
         hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
