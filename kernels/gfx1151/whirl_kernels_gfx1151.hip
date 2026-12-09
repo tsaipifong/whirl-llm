@@ -62,3 +62,4 @@
 #include "gemm_hcup2.hip"             // v0252-qwen4-hcfuse c4: hc_up_gm2_q8_0 / hc_up_gm2b_q8_0, hc_up_gm_q8_0 retiled (64 e x 4 streams per block, gate mean in registers; same bits; WHIRL_HC_UPGM2; LAST: no existing kernel moves)
 #include "hc_rows2h.hip"             // v0252-qwen4-xnh8s: hc_comb_norm_v4xh, the norm writes res + the f16 xn only (norm family; WHIRL_HC_XNH; LAST: no existing kernel moves)
 #include "gemm_hcuph.hip"            // v0252-qwen4-xnh8s: hc_up_gm_q8_0h, hc_up_gm_q8_0 reading the f16 xn (gemm family; WHIRL_HC_XNH; LAST: no existing kernel moves)
+#include "gemm_hcupv.hip"            // v0252-qwen4-8shcup: hc_up_gmv_q8_0 / hc_up_gmv_q8_0h, hc_up_gm_q8_0 / _h with a float4 epilogue + early xn (same bits; WHIRL_HC_UPEPI; LAST: no existing kernel moves)

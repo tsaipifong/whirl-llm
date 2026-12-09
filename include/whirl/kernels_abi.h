@@ -981,6 +981,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-xnh8s, gfx1151 only, kernels/gfx1151/gemm_hcuph.hip; WHIRL_HC_XNH=1): hc_up_gm_q8_0 reading the f16 xn
     // (the gfx1151 hc_comb_norm_v4xh is kernels/gfx1151/hc_rows2h.hip; null: off)
     F hc_up_gm_q8_0h{};
+    // optional (v0252-qwen4-8shcup, gfx1151 only, kernels/gfx1151/gemm_hcupv.hip; WHIRL_HC_UPEPI): hc_up_gm_q8_0 / hc_up_gm_q8_0h
+    // as the gfx1201 hc_up_gm2v_q8_0 epilogue on 64 e x 128 tokens per block (float4 xn / out via LDS); same bits (null: hc_up_gm_q8_0 / _h)
+    F hc_up_gmv_q8_0{}, hc_up_gmv_q8_0h{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

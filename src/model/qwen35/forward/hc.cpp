@@ -179,6 +179,9 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     // where the code object has it (speed_defaults.tsv row hc-upepi-gfx1201; R9700 Qwen4 balance pp 8k +0.68 % +- 0.42, 96k
     // +0.69 % +- 0.16): WHIRL_HC_UPEPI unset = on, "0" = off (hc_up_gm2_q8_0), "1" = on; gfx1151 has no hc_up_gm2v_q8_0 and keeps
     // its path. Precise is untouched: g2_ok below still needs !prec_dec where hc_up_gm_q8_0 is absent.
+    // v0252-qwen4-8shcup (PLAN V1-169): the same switch on gfx1151 takes hc_up_gmv_q8_0 / hc_up_gmv_q8_0h where hc_up_gm_q8_0 /
+    // hc_up_gm_q8_0h would run (64 e x 128 tokens per block, gates staged in LDS, float4 xn / out; the same bits, so every mode incl. precise);
+    // "0" keeps the scalar-epilogue kernels.
     if (hcb.upepi_mode < 0) {
         const auto v = platform::env::get("WHIRL_HC_UPEPI");
         hcb.upepi_mode = !v ? 1 : *v == "0" ? 0 : 1;
@@ -187,14 +190,19 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         // unset stays quiet (the 8060S has no such kernel by design)
         if (v && hcb.upepi_mode > 0)
             std::fprintf(stderr, "whirl: WHIRL_HC_UPEPI=%s: %s\n", v->c_str(),
-                         k.hc_up_gm2v_q8_0 != nullptr ? "hc_up_gm2v_q8_0 on (balance / fast prefill)"
-                                                      : "hc_up_gm2v_q8_0 not in the code object: hc_up_gm2_q8_0 kept");
+                         k.hc_up_gm2v_q8_0 != nullptr  ? "hc_up_gm2v_q8_0 on (balance / fast prefill)"
+                         : k.hc_up_gmv_q8_0 != nullptr ? "hc_up_gmv_q8_0 / hc_up_gmv_q8_0h on (prefill, same bits)"
+                                                       : "hc_up_gm2v_q8_0 / hc_up_gmv_q8_0 not in the code object: scalar epilogue kept");
     }
     const hip::Function g2 = hcb.upgm2_mode == 2 && k.hc_up_gm2b_q8_0 != nullptr ? k.hc_up_gm2b_q8_0
                              : hcb.upgm2_mode >= 1 && hcb.upepi_mode > 0 && k.hc_up_gm2v_q8_0 != nullptr ? k.hc_up_gm2v_q8_0
                              : hcb.upgm2_mode >= 1                                ? k.hc_up_gm2_q8_0
                                                                                   : nullptr;
     const bool g2_ok = g2 != nullptr && E % 64 == 0 && (k.hc_up_gm_q8_0 != nullptr || (n > small_max && !nf().prec_dec));
+    // v0252-qwen4-8shcup: where hc_up_gm_q8_0 / hc_up_gm_q8_0h run (no UPGM2 kernel chosen), hc_up_gmv_q8_0 / _h instead
+    // (WHIRL_HC_UPEPI unset / "1"; "0" = the scalar-epilogue kernels): same bits, needs E % 64 and a 16-byte aligned out (the
+    // launches below also check the xn base: f32 16 bytes, f16 8 bytes)
+    const bool upv = hcb.upepi_mode > 0 && k.hc_up_gmv_q8_0 != nullptr && k.hc_up_gmv_q8_0h != nullptr && E % 64 == 0 && (out & 15) == 0;
     const bool up_fused = hcb.upgm_mode > 0 && (k.hc_up_gm_q8_0 != nullptr || g2_ok) && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 &&
                           E % 16 == 0 && w.up.ncols % 64 == 0 && w.up.nrows == HC * E;
     // v0252-qwen4-r97up16: the norm left xn only as f16 in x16 (hcNormLaunch, WHIRL_HC_XNH=1). Its consumers here: the down(/inject)
@@ -241,6 +249,9 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         if (g2_ok)
             hip::launch(k.hc_up_gm2vh_q8_0, D(E / 64, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
                         I(w.up.ncols), I(E), I(n), I(HC));
+        else if (upv && (x16 & 7) == 0)  // v0252-qwen4-8shcup (gfx1151): hc_up_gm_q8_0h's bits, 64 e x 128 tokens per block
+            hip::launch(k.hc_up_gmv_q8_0h, D(E / 64, (n + 127) / 128), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
+                        I(w.up.ncols), I(E), I(n), I(HC));
         else  // v0252-qwen4-xnh8s (gfx1151): hc_up_gm_q8_0's grid
             hip::launch(k.hc_up_gm_q8_0h, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
                         I(w.up.ncols), I(E), I(n), I(HC));
@@ -259,6 +270,9 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
             const hip::Function gk = g2 == k.hc_up_gm2v_q8_0 && ((hcb.xn | out) & 15) != 0 ? k.hc_up_gm2_q8_0 : g2;
             hip::launch(gk, D(E / 64, (n + bn - 1) / bn), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out, I(w.up.ncols),
                         I(E), I(n), I(HC));
+        } else if (upv && (hcb.xn & 15) == 0) {  // v0252-qwen4-8shcup (gfx1151): hc_up_gm_q8_0's bits, 64 e x 128 tokens per block
+            hip::launch(k.hc_up_gmv_q8_0, D(E / 64, (n + 127) / 128), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,
+                        I(w.up.ncols), I(E), I(n), I(HC));
         } else {
             hip::launch(k.hc_up_gm_q8_0, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, x16, hcb.xn, out,
                         I(w.up.ncols), I(E), I(n), I(HC));
