@@ -60,3 +60,5 @@
 #include "gemm_hcdn.hip"             // v0252-qwen4-hcfuse: HC down GEMM hc_down_ps_q8_0 (split-K partials, f32 xn read directly) + hc_lo_ps (gemm family; balance / fast prefill, WHIRL_HC_DNK; LAST: no existing kernel moves)
 #include "hc_rows2.hip"              // v0252-qwen4-hcfuse: hc_comb_norm_v4, float4 hc_comb_norm for a balance / fast prefill (WHIRL_HC_CNV; LAST: no existing kernel moves)
 #include "gemm_hcup2.hip"             // v0252-qwen4-hcfuse c4: hc_up_gm2_q8_0 / hc_up_gm2b_q8_0, hc_up_gm_q8_0 retiled (64 e x 4 streams per block, gate mean in registers; same bits; WHIRL_HC_UPGM2; LAST: no existing kernel moves)
+#include "hc_rows2h.hip"             // v0252-qwen4-xnh8s: hc_comb_norm_v4xh, the norm writes res + the f16 xn only (norm family; WHIRL_HC_XNH; LAST: no existing kernel moves)
+#include "gemm_hcuph.hip"            // v0252-qwen4-xnh8s: hc_up_gm_q8_0h, hc_up_gm_q8_0 reading the f16 xn (gemm family; WHIRL_HC_XNH; LAST: no existing kernel moves)

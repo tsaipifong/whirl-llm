@@ -966,6 +966,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-r97up16, gfx1201 only, kernels/hc_rows2.hip + kernels/gemm_hcup2.hip; WHIRL_HC_XNH=1): the norm writes
     // res + the f16 xn only (no f32 xn), and the up GEMM's gate-mean epilogue reads that f16 xn (null: off)
     F hc_comb_norm_v4xh{}, hc_up_gm2vh_q8_0{};
+    // optional (v0252-qwen4-xnh8s, gfx1151 only, kernels/gfx1151/gemm_hcuph.hip; WHIRL_HC_XNH=1): hc_up_gm_q8_0 reading the f16 xn
+    // (the gfx1151 hc_comb_norm_v4xh is kernels/gfx1151/hc_rows2h.hip; null: off)
+    F hc_up_gm_q8_0h{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {
