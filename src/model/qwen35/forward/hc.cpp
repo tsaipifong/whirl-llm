@@ -73,14 +73,41 @@ bool Context::hcDnk(const Mat& dw, u32 n) {
 // down / inject GEMM's f32_to_f16 pass over [n][hc E] goes away; res / xn bits as hc_comb_norm (same arithmetic). Opt-in:
 // WHIRL_HC_XH=1 (any other value or unset: the previous launches), because the paired screen (2026-12-07, 3 rounds) was open:
 // precise pp +0.57 % +- 0.72, balance +0.47 % +- 1.66 (progress/v0252-qwen4-prefill.HANDOFF.md).
-void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32 n, int op) {
+void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32 n, int op, bool allow_h) {
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
+    // v0252-qwen4-r97up16 (PLAN V1-169): WHIRL_HC_XNH=1 (opt-in; unset / other = the launches below): a gfx1201 balance / fast
+    // prefill norm (rows > small_max, not prec_dec: precise and every decode / verify step keep their kernels) writes res and the
+    // grouped norm ONLY as f16 into x16 (hc_comb_norm_v4xh: hc_comb_norm_v4's arithmetic, then (_Float16)), registered as hcb.xn's
+    // x16 conversion; hcMixRows then feeds the down(/inject) GEMM from x16 and runs hc_up_gm2vh_q8_0, whose epilogue reads that
+    // f16 xn (a mixer whose consumers need the f32 xn recomputes it: hcMixRows). Why: the f32 xn (67 MB at n 2027) plus a separate
+    // f32_to_f16 (205 us per mixer on the R9700); writing an f16 copy beside the f32 xn (WHIRL_HC_XN16) pushed the down GEMM's
+    // input out of the 64 MB Infinity Cache (KB v0252-qwen4-hcxn16:r9700-loss-rootcause-rgp). xn as an f16 intermediate: balance /
+    // fast only (other output bits). The gfx1151 code object has neither kernel (null: this branch never runs on the 8060S).
+    if (hcb.xnh_mode < 0) {
+        const auto v = platform::env::get("WHIRL_HC_XNH");
+        hcb.xnh_mode = (v && *v == "1") ? 1 : 0;
+        if (hcb.xnh_mode > 0)
+            std::fprintf(stderr, "whirl: WHIRL_HC_XNH=1: %s\n",
+                         k.hc_comb_norm_v4xh != nullptr && k.hc_up_gm2vh_q8_0 != nullptr
+                             ? "HC norm keeps xn only as f16 (hc_comb_norm_v4xh + hc_up_gm2vh_q8_0, balance / fast prefill)"
+                             : "hc_comb_norm_v4xh / hc_up_gm2vh_q8_0 not in the code object: f32 xn kept");
+    }
+    const u64 count = static_cast<u64>(n) * cfg.q4.hcWidth(E);
+    if (gamma != 0) hcb.xn_h = false;
+    if (allow_h && gamma != 0 && hcb.xnh_mode > 0 && k.hc_comb_norm_v4xh != nullptr && k.hc_up_gm2vh_q8_0 != nullptr && n > small_max &&
+        !nf().prec_dec && E % 4 == 0 && E <= 2048 && count * 2 <= x16_bytes && (x16 & 7) == 0) {
+        hip::launch(k.hc_comb_norm_v4xh, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, x16, I(E), I(HC), I(op), cfg.eps);
+        x16_src = hcb.xn;
+        x16_count = static_cast<u32>(count);
+        x16_fp8 = false;
+        hcb.xn_h = true;
+        return;
+    }
     if (hcb.xh_mode < 0) {
         const auto v = platform::env::get("WHIRL_HC_XH");
         hcb.xh_mode = (v && *v == "1") ? 1 : 0;
     }
-    const u64 count = static_cast<u64>(n) * cfg.q4.hcWidth(E);
     if (gamma != 0 && hcb.xh_mode > 0 && k.hc_comb_norm_h != nullptr && n > small_max && count * 2 <= x16_bytes) {
         hip::launch(k.hc_comb_norm_h, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, hcb.xn, x16, I(E), I(HC), I(op), cfg.eps);
         x16_src = hcb.xn;
@@ -123,26 +150,8 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     const u32 nlo = merged ? R + HC : R;
     const Mat& dw = merged ? w.down_inject : w.down;
     const bool dnk = hcDnk(dw, n);
-    if (dnk)  // v0252-qwen4-hcfuse: split-K partials straight from f32 xn (no f32_to_f16 pass); hc_lo_ps adds them below
-        hip::launch(k.hc_down_ps_q8_0, D((n + 63) / 64, hc_dnk_splits), D(256), 0, stream, dw.ptr, dw.row_bytes, hcb.xn, hcb.dnp, I(dw.ncols),
-                    I(dw.nrows), I(n), I(dw.ncols / hc_dnk_splits), static_cast<u64>(n) * dw.nrows);
-    else
-        matmul(dw, hcb.xn, hcb.lo, n, false);
     const bool split_inj = keep_inject && !merged && w.inject.ptr != 0;
-    if (split_inj) matmul(w.inject, hcb.xn, hcb.gate, n, false);
-    q4prof::sub(stream, q4prof::mix_gpu_down);
-    // the inject part: the last HC values of a merged lo row, the split inject GEMV's [n][hc] in gate, or none (zeros)
-    const DevPtr inj_src = merged ? hcb.lo + static_cast<u64>(R) * 4 : split_inj ? hcb.gate : DevPtr{0};
-    const u32 inj_stride = merged ? nlo : HC;
-    if (dnk)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
-        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, hcb.dnp, I(hc_dnk_splits), static_cast<u64>(n) * dw.nrows, hcb.loa,
-                    split_inj ? hcb.gate : DevPtr{0}, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC), I(HC));
-    else
-        hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
-                    I(inj_stride));
-    xq_src = 0;
-    x16_src = 0;
-    q4prof::sub(stream, q4prof::mix_gpu_lo);
+    // (the up GEMM's kernel choice is read here, before the down GEMM: WHIRL_HC_XNH below needs it; host reads only)
     // v0252-qwen4-prefill c4 (PLAN V1-175): on a prefill the up GEMM and hc_gate_mean run as one kernel (hc_up_gm_q8_0: the
     // [n][hc E] f32 gate never goes through memory; gate bits = gemm_wmma_impl's = every tuned choice's, then hcr_gate_mean
     // in the same order). WHIRL_HC_UPGM=0: off (the tuned up GEMM + hc_gate_mean).
@@ -182,8 +191,49 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
                              : hcb.upgm2_mode >= 1                                ? k.hc_up_gm2_q8_0
                                                                                   : nullptr;
     const bool g2_ok = g2 != nullptr && E % 64 == 0 && (k.hc_up_gm_q8_0 != nullptr || (n > small_max && !nf().prec_dec));
-    if (hcb.upgm_mode > 0 && (k.hc_up_gm_q8_0 != nullptr || g2_ok) && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 && E % 16 == 0 &&
-        w.up.ncols % 64 == 0 && w.up.nrows == HC * E) {
+    const bool up_fused = hcb.upgm_mode > 0 && (k.hc_up_gm_q8_0 != nullptr || g2_ok) && n > 64 && HC == 4 && w.up.ty == GgmlType::q8_0 &&
+                          E % 16 == 0 && w.up.ncols % 64 == 0 && w.up.nrows == HC * E;
+    // v0252-qwen4-r97up16: the norm left xn only as f16 in x16 (hcNormLaunch, WHIRL_HC_XNH=1). Its consumers here: the down(/inject)
+    // GEMM (matmul's f16 path takes the registered x16, no f32_to_f16) and hc_up_gm2vh_q8_0's epilogue. Any other consumer of the
+    // f32 xn (hc_down_ps_q8_0 of WHIRL_HC_DNK, a GEMV / fp8 matmul path, hc_up_gm2 / gm2b / gm / hc_gate_mean, an unaligned out)
+    // gets the f32 norm recomputed from res first (hc_comb_norm(_v4) op 0: the same rows the combine just wrote).
+    bool xnh = hcb.xn_h && x16_src == hcb.xn && x16_count == static_cast<u64>(n) * cfg.q4.hcWidth(E) && !x16_fp8;
+    if (xnh) {
+        const auto f16In = [&](const Mat& m) { return ops::chooseMatmulPath(matShape(m), n, matmulFlags(), k) == ops::MatmulPath::gemm_f16; };
+        xnh = !dnk && f16In(dw) && (!split_inj || f16In(w.inject)) && up_fused && g2_ok && g2 == k.hc_up_gm2v_q8_0 && (out & 15) == 0;
+    }
+    if (hcb.xn_h && !xnh) {
+        hcNormLaunch(res, DevPtr{0}, DevPtr{0}, w.norm, n, 0, false);
+        x16_src = 0;
+    }
+    if (dnk)  // v0252-qwen4-hcfuse: split-K partials straight from f32 xn (no f32_to_f16 pass); hc_lo_ps adds them below
+        hip::launch(k.hc_down_ps_q8_0, D((n + 63) / 64, hc_dnk_splits), D(256), 0, stream, dw.ptr, dw.row_bytes, hcb.xn, hcb.dnp, I(dw.ncols),
+                    I(dw.nrows), I(n), I(dw.ncols / hc_dnk_splits), static_cast<u64>(n) * dw.nrows);
+    else
+        matmul(dw, hcb.xn, hcb.lo, n, false);
+    if (split_inj) matmul(w.inject, hcb.xn, hcb.gate, n, false);
+    q4prof::sub(stream, q4prof::mix_gpu_down);
+    // the inject part: the last HC values of a merged lo row, the split inject GEMV's [n][hc] in gate, or none (zeros)
+    const DevPtr inj_src = merged ? hcb.lo + static_cast<u64>(R) * 4 : split_inj ? hcb.gate : DevPtr{0};
+    const u32 inj_stride = merged ? nlo : HC;
+    if (dnk)  // merged: the inject part is the summed partials' last HC values (inj_src null); split: the inject GEMM's rows
+        hip::launch(k.hc_lo_ps, D(n), D(256), 0, stream, hcb.dnp, I(hc_dnk_splits), static_cast<u64>(n) * dw.nrows, hcb.loa,
+                    split_inj ? hcb.gate : DevPtr{0}, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC), I(HC));
+    else
+        hip::launch(k.hc_lo, D(n), D(256), 0, stream, hcb.lo, hcb.loa, inj_src, keep_inject ? hcb.inj : DevPtr{0}, I(nlo), I(R), I(HC),
+                    I(inj_stride));
+    xq_src = 0;
+    x16_src = 0;
+    q4prof::sub(stream, q4prof::mix_gpu_lo);
+    if (xnh) {
+        // v0252-qwen4-r97up16: x16 still holds the f16 xn (nothing since the norm wrote x16), so loa's f16 goes into the f32 xn
+        // buffer (stale under XNH; [n][R] f16 fits easily) and is not registered in the x16 cache
+        const u32 count = n * w.up.ncols;
+        hip::launch(k.f32_to_f16, D((count / 4 + 255) / 256), D(256), 0, stream, hcb.loa, hcb.xn, I(count));
+        hip::launch(k.hc_up_gm2vh_q8_0, D(E / 64, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
+                    I(w.up.ncols), I(E), I(n), I(HC));
+        q4prof::sub(stream, q4prof::mix_gpu_up);
+    } else if (up_fused) {
         const u32 count = n * w.up.ncols;
         if (x16_src != hcb.loa || x16_count != count || x16_fp8) {
             hip::launch(k.f32_to_f16, D((count / 4 + 255) / 256), D(256), 0, stream, hcb.loa, x16, I(count));
@@ -209,6 +259,8 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     }
     if (out == xq_src) xq_src = 0;
     if (out == x16_src) x16_src = 0;
+    if (xnh) x16_src = 0;  // x16 / hcb.xn now hold the f16 xn / loa, neither a registered conversion
+    hcb.xn_h = false;
     q4prof::sub(stream, q4prof::mix_gpu_gate);
     mark(OpClass::misc);
 }

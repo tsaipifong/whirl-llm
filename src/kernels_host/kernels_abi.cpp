@@ -713,6 +713,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_up_gm2_q8_0, "hc_up_gm2_q8_0"},  // v0252-qwen4-hcfuse c4 (both sets; gm2b gfx1151 only): HC up GEMM + gate mean in registers
         {&KernelTable::hc_up_gm2b_q8_0, "hc_up_gm2b_q8_0"},
         {&KernelTable::hc_up_gm2v_q8_0, "hc_up_gm2v_q8_0"},  // v0252-qwen4-r97hcup (gfx1201 only): float4 gate-mean epilogue
+        {&KernelTable::hc_comb_norm_v4xh, "hc_comb_norm_v4xh"},  // v0252-qwen4-r97up16 (gfx1201 only): norm -> res + f16 xn only
+        {&KernelTable::hc_up_gm2vh_q8_0, "hc_up_gm2vh_q8_0"},  // v0252-qwen4-r97up16 (gfx1201 only): up epilogue reads the f16 xn
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

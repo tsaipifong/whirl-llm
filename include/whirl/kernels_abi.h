@@ -963,6 +963,9 @@ struct MiscKernels {
     // registers, 64 e x 4 streams per block, 64 / 128 (gfx1151 only) tokens per block (forward/hc.cpp WHIRL_HC_UPGM2; null: off)
     F hc_up_gm2_q8_0{}, hc_up_gm2b_q8_0{};
     F hc_up_gm2v_q8_0{};  // v0252-qwen4-r97hcup (gfx1201 only): hc_up_gm2_q8_0 with the float4 gate-mean epilogue (WHIRL_HC_UPEPI=1)
+    // optional (v0252-qwen4-r97up16, gfx1201 only, kernels/hc_rows2.hip + kernels/gemm_hcup2.hip; WHIRL_HC_XNH=1): the norm writes
+    // res + the f16 xn only (no f32 xn), and the up GEMM's gate-mean epilogue reads that f16 xn (null: off)
+    F hc_comb_norm_v4xh{}, hc_up_gm2vh_q8_0{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {
