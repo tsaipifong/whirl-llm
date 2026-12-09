@@ -624,20 +624,27 @@ void testGemm(Ctx& c) {
     // accumulate. gfx1151 must export both slots and load them (kernels_abi.cpp); any other object none.
     {
         const bool g1151 = c.mod.arch() == hip::Arch::gfx1151;
-        std::vector<hip::Function> fq8(wk::kGemmFqCfgs.size(), nullptr);
+        // v0252-qwen4-gdnproj: entries kGemmFqCfgs.size() .. 2x-1 are the grouped-raster twins gemmfq8_<v>g8_q8_0
+        // (MatmulKernels::gemmfq8_grp), same geometry and the same bits as their slot
+        const std::size_t nfq = wk::kGemmFqCfgs.size();
+        std::vector<hip::Function> fq8(2 * nfq, nullptr);
+        auto fq8Name = [&](std::size_t fi) {
+            return std::string("gemmfq8_") + wk::kGemmFqNames[fi % nfq] + (fi >= nfq ? "g" + std::to_string(wk::kGemmFqGrpG) : std::string()) + "_q8_0";
+        };
         for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
-            const std::string kn = std::string("gemmfq8_") + wk::kGemmFqNames[fi] + "_q8_0";
+            const std::string kn = fq8Name(fi);
+            const hip::Function host = fi < nfq ? c.k.gemmfq8[fi] : c.k.gemmfq8_grp[fi - nfq];
             fq8[fi] = c.fnOpt(kn);
             Result r;
             r.kind = Kind::invariant;
             r.n = 1;
             if (g1151) {
                 r.name = kn + " in the gfx1151 code object and loaded into the host table";
-                r.pass = fq8[fi] != nullptr && c.k.gemmfq8[fi] == fq8[fi];
-                if (!r.pass) r.note = fq8[fi] == nullptr ? "missing from the code object" : "not in MatmulKernels::gemmfq8 (loadMatmul)";
+                r.pass = fq8[fi] != nullptr && host == fq8[fi];
+                if (!r.pass) r.note = fq8[fi] == nullptr ? "missing from the code object" : "not in MatmulKernels::gemmfq8 / gemmfq8_grp (loadMatmul)";
             } else {
                 r.name = kn + " absent from this non-gfx1151 code object and from the host table";
-                r.pass = fq8[fi] == nullptr && c.k.gemmfq8[fi] == nullptr;
+                r.pass = fq8[fi] == nullptr && host == nullptr;
             }
             r.mismatches = r.pass ? 0 : 1;
             c.rep.add(r);
@@ -698,14 +705,14 @@ void testGemm(Ctx& c) {
                     for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
                         const hip::Function f = fq8[fi];
                         if (!f) continue;
-                        const auto& g = wk::kGemmFqCfgs[fi];
+                        const auto& g = wk::kGemmFqCfgs[fi % nfq];
                         for (int accumulate = 0; accumulate < 2; ++accumulate) {
                             Buf y(static_cast<std::size_t>(nt) * nr * 4);
                             if (accumulate) y.up(y0); else y.fill(0xff);
                             hip::launch(f, {cdiv(nt, g.bn), cdiv(nr, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, w.p(), hm.row_bytes,
                                         x16.p(), y.p(), nc, nr, nt, accumulate);
                             c.sync();
-                            const std::string name = std::string("gemmfq8_") + wk::kGemmFqNames[fi] + "_q8_0 == dequant + gemm_c2_f16 (" +
+                            const std::string name = fq8Name(fi) + " == dequant + gemm_c2_f16 (" +
                                                      (variant ? "tiny d" : "random") + ", 1000 rows, n=" + std::to_string(nt) +
                                                      (accumulate ? ", accumulate)" : ")");
                             c.rep.add(cmpExact(name, y.down<float>(static_cast<std::size_t>(nt) * nr), accumulate ? ref1 : ref0, Kind::invariant));

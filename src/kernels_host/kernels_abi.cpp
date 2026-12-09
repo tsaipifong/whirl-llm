@@ -342,6 +342,9 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
         for (std::size_t fi = 0; fi < kGemmFqCfgs.size(); ++fi) k.gemmfq[fi] = L.opt(std::string("gemmfq_") + kGemmFqNames[fi] + "_mxfp4");
         // v0252-qwen4-gdnpf: the fused-dequant Q8_0 twins (gfx1151 object only; ops::chooseGemmF16 with GemmFlags::fq8)
         for (std::size_t fi = 0; fi < kGemmFqCfgs.size(); ++fi) k.gemmfq8[fi] = L.opt(std::string("gemmfq8_") + kGemmFqNames[fi] + "_q8_0");
+        // v0252-qwen4-gdnproj: their grouped-raster twins (GemmFlags::fq8_grp; same tile, grid and bits)
+        for (std::size_t fi = 0; fi < kGemmFqCfgs.size(); ++fi)
+            k.gemmfq8_grp[fi] = L.opt(std::string("gemmfq8_") + kGemmFqNames[fi] + "g" + std::to_string(kGemmFqGrpG) + "_q8_0");
         // v0252-8sbal / v0252-8sbadopt (PLAN V1-53): WHIRL_FQ_RASTER=<slot>g<G>[,...] (development A/B, e.g. "c2g8") loads
         // that grouped-raster prototype into its slot and no twin; unset, the slots keep the product kernels and
         // gemmfq_grp gets their g8 twins, which ops::chooseGemmF16 runs where GemmFlags::fq_grp has the slot's bit (the

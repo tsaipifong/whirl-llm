@@ -239,11 +239,12 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
     // the fused-dequant Q8_0 GEMM gemmfq8 (ops::chooseGemmF16, GemmFlags::fq8; the same bits as every tuned Q8_0 choice)
     if (gdn_fq8_mode < 0) {
         const auto v = platform::env::get("WHIRL_GDN_FQ8");
-        // 12-08 screen KEEP (pp GAIN in all three modes, bitwise): default on (t2); "0" turns it off, "c2" / "1" the c2 tile
-        gdn_fq8_mode = (v && *v == "0") ? 0 : (v && (*v == "c2" || *v == "1")) ? 1 : 2;
+        // 12-08 screen KEEP (pp GAIN in all three modes, bitwise): default on; "0" turns it off, "c2" / "1" the c2 tile, "t2"
+        // the 12-08 t2 default; v0252-qwen4-gdnproj: unset / other = c2g8 (grouped raster, same bits), "t2g8" its t2 twin
+        gdn_fq8_mode = (v && *v == "0") ? 0 : (v && (*v == "c2" || *v == "1")) ? 1 : (v && *v == "t2") ? 2 : (v && *v == "t2g8") ? 4 : 3;
     }
     out_h16 = gdn_h16;
-    fq8_slot = gdn_fq8_mode;
+    fq8_slot = fq8Slot(gdn_fq8_mode);
     {
         const Mat ws[2] = {g.qkv, g.gate};
         const DevPtr ys[2] = {qkv, z};
@@ -399,7 +400,7 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
         mark(OpClass::gdn_norm);
         q4prof::gdnSub(stream, q4prof::gdn_norm);
     }
-    fq8_slot = gdn_fq8_mode;
+    fq8_slot = fq8Slot(gdn_fq8_mode);
     matmul(g.out, gdn_out, x, n, true);
     fq8_slot = 0;
     q4prof::gdnSub(stream, q4prof::gdn_proj_out);

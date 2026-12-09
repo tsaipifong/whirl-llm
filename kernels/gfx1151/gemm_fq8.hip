@@ -17,7 +17,9 @@
 // Selection (ops::chooseGemmF16, GemmFlags::fq8): only inside the DeltaNet projections and only with WHIRL_GDN_FQ8 set;
 // the same bits in every mode, so the gate is the bitwise kernel test (tests/kernels test_gemm.cpp).
 
-template <int BM, int BN, int WAVES_M>
+#include "fq_raster.h"  // v0252-qwen4-gdnproj: fq_group_tile (the g8 twins below; #pragma once, gemm_fq.hip has it too)
+
+template <int BM, int BN, int WAVES_M, int GRP = 0>
 __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, const _Float16 *__restrict__ X,
                              float *__restrict__ Y, int ncols, int nrows, int n_tok, int accumulate) {
     constexpr int NTH = 256, BK = 64;
@@ -33,7 +35,16 @@ __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, 
 
     const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
     const int wm = wid % WAVES_M, wn = wid / WAVES_M;
-    const int m0 = blockIdx.y * BM, t0 = blockIdx.x * BN;
+    int m0, t0;
+    if constexpr (GRP == 0) {
+        m0 = blockIdx.y * BM;
+        t0 = blockIdx.x * BN;
+    } else {  // v0252-qwen4-gdnproj: block -> (row tile, token tile) in groups of GRP row tiles (fq_raster.h, gemmfq's g8)
+        unsigned rt, tt;
+        fq_group_tile(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, GRP, &rt, &tt);
+        m0 = static_cast<int>(rt) * BM;
+        t0 = static_cast<int>(tt) * BN;
+    }
 
     float8 acc[TM][TN];
 #pragma unroll
@@ -135,3 +146,11 @@ __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, 
 //   gemmfq8_t2_q8_0   128 x 256 WAVES_M 2   (slot 2)
 extern "C" __global__ void __launch_bounds__(256) gemmfq8_c2_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<256, 128, 4>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }
 extern "C" __global__ void __launch_bounds__(256) gemmfq8_t2_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<128, 256, 2>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }
+
+// v0252-qwen4-gdnproj (PLAN V1-169): the grouped-raster twins gemmfq8_<v>g8_q8_0 (kernels::kGemmFqGrpG row tiles per
+// group; MatmulKernels::gemmfq8_grp, GemmFlags::fq8_grp). Same tile, ABI, grid and WMMA chain per output as their slot:
+// bitwise equal. The plain token-fastest order re-reads the whole activation matrix every ~40 / (n / BN) row tiles,
+// so its cost per row grows with n (8060S probe: qkv t2 381 -> 444 us per 256 tokens from 2027 to 4096 rows; c2g8
+// 320 -> 319). Appended LAST: no existing kernel moves.
+extern "C" __global__ void __launch_bounds__(256) gemmfq8_c2g8_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<256, 128, 4, 8>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }
+extern "C" __global__ void __launch_bounds__(256) gemmfq8_t2g8_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<128, 256, 2, 8>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }

@@ -748,6 +748,7 @@ struct MatmulKernels {
     std::array<F, kGemmFqCfgs.size()> gemmfq{};  // gemmfq_<kGemmFqNames[i]>_mxfp4 (gfx1151 code object; null elsewhere)
     std::array<F, kGemmFqCfgs.size()> gemmfq_grp{};  // v0252-8sbadopt: the slot's g8 twin (gemmFqNames; null: none / WHIRL_FQ_RASTER set)
     std::array<F, kGemmFqCfgs.size()> gemmfq8{};  // v0252-qwen4-gdnpf: gemmfq8_<kGemmFqNames[i]>_q8_0, the Q8_0 twin (gfx1151 code object; null elsewhere)
+    std::array<F, kGemmFqCfgs.size()> gemmfq8_grp{};  // v0252-qwen4-gdnproj: gemmfq8_<kGemmFqNames[i]>g<kGemmFqGrpG>_q8_0, the grouped-raster twin (same bits; gfx1151 only)
     F gemmh_f16{}, gemmhh_f16{};
     // v0252-w4a4k2 (PLAN V1-144 K2; gfx1151 code object only, kernels/gfx1151/gemm_w4a4s.hip): the W4A4 fake-quant research
     // arm (numerics flag w4a4_sim, fast only): w4s_dequant_f16_mxfp4 (dequant_f16 ABI, re-quantized int4 grid per 32) and

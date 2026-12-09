@@ -258,9 +258,12 @@ public:
     static constexpr std::uint32_t kDqMaxKeys = ops::kDqMaxKeys;  // dq_ptab covers keys [0, kDqMaxKeys)
     bool out_h16 = false;
     // v0252-qwen4-gdnpf (PLAN V1-175): GemmFlags::fq8 while gdnLayer runs its qkv / z / out projections (forward/gdn.cpp), from
-    // WHIRL_GDN_FQ8 read at the first DeltaNet layer (-1 = not read yet; "0" = 0 off, "c2" / "1" = 1, unset / other = 2 t2: default on since the 12-08 screen)
+    // WHIRL_GDN_FQ8 read at the first DeltaNet layer (-1 = not read yet; "0" = 0 off, "c2" / "1" = 1 c2, "t2" = 2 t2 (the
+    // 12-08 default), "t2g8" = 4, unset / other = 3 c2g8: v0252-qwen4-gdnproj grouped raster). fq8_slot = the gemmfq8 slot
+    // (1 c2, 2 t2) while the projections run; modes 3 / 4 also set GemmFlags::fq8_grp (Context::gemmFlags)
     int fq8_slot = 0;
     int gdn_fq8_mode = -1;
+    static int fq8Slot(int mode) { return mode == 1 || mode == 3 ? 1 : mode == 2 || mode == 4 ? 2 : 0; }
     // v0252-qwen4-gdnpf c2: WHIRL_GDN_PREP16 (gdnChunked f32 path launches gdn_chunk_prep_s16, bitwise equal) read at the first
     // f32 chunked prep (-1 = not read yet, 0 off, 1 on; 2 = c6 gdn_chunk_prep_t, q staged in LDS)
     int gdn_prep16_mode = -1;

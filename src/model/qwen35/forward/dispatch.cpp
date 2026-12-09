@@ -534,6 +534,7 @@ ops::GemmFlags Context::gemmFlags() const {
     // v0252-pp2k2: the GEMM token-tail split, WHIRL_GEMM_TAIL when set (Model::load -> gemm_tail >= 0), else the device default
     f.gemm_tail = gemm_tail >= 0 ? gemm_tail != 0 : device::profile(arch).gemm_tail;
     f.fq8 = fq8_slot;  // v0252-qwen4-gdnpf: set only around gdnLayer's projections
+    f.fq8_grp = fq8_slot != 0 && gdn_fq8_mode >= 3;  // v0252-qwen4-gdnproj: modes 3 / 4 = the g8 twins
     return f;
 }
 
