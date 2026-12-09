@@ -186,3 +186,121 @@ extern "C" __global__ void __launch_bounds__(256)
         }
     }
 }
+
+// v0252-qwen4-r97up16 (PLAN V1-169): hc_up_gm2vh_q8_0 = hc_up_gm2v_q8_0 reading xn as f16 (xh, written by hc_comb_norm_v4xh in
+// place of the f32 xn; WHIRL_HC_XNH=1, forward/hc.cpp, balance / fast prefill only). Every line below is hc_up_gm2v_q8_0's
+// except the xn loads: 8-byte half4 per (token, stream, 4 e), widened to float. Requires xh 8-byte and out 16-byte aligned.
+#ifndef HCX_HALF4_DEFINED
+#define HCX_HALF4_DEFINED
+typedef _Float16 hcx_half4 __attribute__((ext_vector_type(4)));
+#endif
+static __device__ __forceinline__ float4 hcx_ld4h(const _Float16 *p) {
+    const hcx_half4 h = *(const hcx_half4 *)p;
+    return make_float4((float)h.x, (float)h.y, (float)h.z, (float)h.w);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    hc_up_gm2vh_q8_0(const uint8_t *__restrict__ W, uint64_t row_bytes, const _Float16 *__restrict__ X, const _Float16 *__restrict__ xn,
+                    float *__restrict__ out, int ncols, int E, int n_tok, int hc) {
+    constexpr int HCN = 4, EB = 64, BM = HCN * EB, TT = 2, BN = 2 * 16 * TT, BK = 64, LD = BK + 8, GPR = BK / 8;
+    constexpr int GR = 32, GLD = EB + 4;  // staged gate rows per p (2 wave halves x 16 tokens), padded row length (f32)
+    static_assert(HCN * GR * GLD * 4 <= BM * LD * 2, "gate stage must fit in As");
+    __shared__ _Float16 As[BM][LD];
+    __shared__ _Float16 Bs[BN][LD];
+    const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
+    const int e0 = blockIdx.x * EB, t0 = blockIdx.y * BN;
+    const int eg = wid % 4, tg = (wid / 4) * TT;
+    // epilogue mapping: thread -> (row er of a 16-row pass, 4 e at ec); pass q holds wave half q's tokens
+    const int er = threadIdx.x / 16, ec = (threadIdx.x % 16) * 4;
+    float8 acc[HCN][TT];
+#pragma unroll
+    for (int s = 0; s < HCN; ++s)
+#pragma unroll
+        for (int p = 0; p < TT; ++p) acc[s][p] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
+    float4 xa[2][HCN], xb[2][HCN];
+    const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k0 = 0; k0 < ncols; k0 += BK) {
+        if (k0 + BK >= ncols) {  // last k step: issue p = 0's xn now (no dependence on the GEMM)
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int t = t0 + (2 * q) * 16 + er;
+#pragma unroll
+                for (int s = 0; s < HCN; ++s)
+                    xa[q][s] = t < n_tok ? hcx_ld4h(xn + (size_t)t * HCN * E + (size_t)s * E + e0 + ec) : z4;
+            }
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < BM * GPR; i += 256) {
+            const int r = i / GPR, gg = i % GPR;
+            const size_t wrow = (size_t)(r / EB) * E + e0 + (r % EB);
+            *(half8 *)&As[r][gg * 8] = dec_group_h<QT_Q8_0>(W + wrow * row_bytes, k0 / 8 + gg);
+        }
+        for (int i = threadIdx.x; i < BN * GPR; i += 256) {
+            const int t = i / GPR, gg = i % GPR;
+            half8 h;
+            if (t0 + t < n_tok) {
+                h = *(const half8 *)(X + (size_t)(t0 + t) * ncols + k0 + gg * 8);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) h[e] = (_Float16)0.f;
+            }
+            *(half8 *)&Bs[t][gg * 8] = h;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const int ko = kk + 8 * (lane / 16);
+            half8 b[TT];
+#pragma unroll
+            for (int p = 0; p < TT; ++p) b[p] = *(const half8 *)&Bs[(tg + p) * 16 + lane % 16][ko];
+#pragma unroll
+            for (int s = 0; s < HCN; ++s) {
+                const half8 a = *(const half8 *)&As[s * EB + eg * 16 + lane % 16][ko];
+#pragma unroll
+                for (int p = 0; p < TT; ++p) acc[s][p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b[p], acc[s][p]);
+            }
+        }
+    }
+    float *G = (float *)&As[0][0];  // [HCN][GR][GLD]
+    const int gr = (wid / 4) * 16 + lane % 16, gc = eg * 16 + 8 * (lane / 16);
+#pragma unroll
+    for (int p = 0; p < TT; ++p) {
+        __syncthreads();  // p = 0: the last k step's As / Bs reads are done; p = 1: p = 0's gate reads are done
+#pragma unroll
+        for (int s = 0; s < HCN; ++s) {
+            float *g = G + (s * GR + gr) * GLD + gc;
+            *(float4 *)g = make_float4(acc[s][p][0], acc[s][p][1], acc[s][p][2], acc[s][p][3]);
+            *(float4 *)(g + 4) = make_float4(acc[s][p][4], acc[s][p][5], acc[s][p][6], acc[s][p][7]);
+        }
+        __syncthreads();
+        if (p == 0) {  // issue p = 1's xn before p = 0's epilogue math
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int t = t0 + (2 * q + 1) * 16 + er;
+#pragma unroll
+                for (int s = 0; s < HCN; ++s)
+                    xb[q][s] = t < n_tok ? hcx_ld4h(xn + (size_t)t * HCN * E + (size_t)s * E + e0 + ec) : z4;
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int t = t0 + (2 * q + p) * 16 + er;
+            if (t >= n_tok) continue;
+            float4 gs[HCN];
+#pragma unroll
+            for (int s = 0; s < HCN; ++s) gs[s] = *(const float4 *)(G + (s * GR + q * 16 + er) * GLD + ec);
+            float r4[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float xv[HCN], gv[HCN];
+#pragma unroll
+                for (int s = 0; s < HCN; ++s) {
+                    const float4 xs = p == 0 ? xa[q][s] : xb[q][s];
+                    xv[s] = c == 0 ? xs.x : c == 1 ? xs.y : c == 2 ? xs.z : xs.w;
+                    gv[s] = c == 0 ? gs[s].x : c == 1 ? gs[s].y : c == 2 ? gs[s].z : gs[s].w;
+                }
+                r4[c] = hcr_gate_mean(xv, gv, hc, 1, 0);
+            }
+            *(float4 *)(out + (size_t)t * E + e0 + ec) = make_float4(r4[0], r4[1], r4[2], r4[3]);
+        }
+    }
+}

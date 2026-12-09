@@ -703,6 +703,12 @@ protected:
         // v0252-qwen4-r97hcupdef, speed_defaults.tsv hc-upepi-gfx1201): where hc_up_gm2_q8_0 runs
         // (64 tokens per block), hc_up_gm2v_q8_0 instead (gfx1201 only; float4 xn / out epilogue through LDS, same per-element math)
         std::int8_t upepi_mode = -1;
+        // v0252-qwen4-r97up16 (PLAN V1-169): -1 read WHIRL_HC_XNH at the first norm launch (opt-in: "1" = on, else off): a gfx1201
+        // balance / fast prefill norm (rows > small_max, not prec_dec) writes res + the f16 xn into x16 only (hc_comb_norm_v4xh, no
+        // f32 xn), the down(/inject) GEMM reads it as its registered x16 input and hc_up_gm2vh_q8_0's epilogue reads it in place
+        // of xn. xn_h: the last grouped norm went to x16 only (hcb.xn's f32 rows are stale until a norm writes them again)
+        std::int8_t xnh_mode = -1;
+        bool xn_h = false;
     };
     HcBufs hcb;
     // v0252-qwen4-prefill c5: the MoE kernel table a Q8_0-expert layer plans with (forward/ffn.cpp moeQ8View): moep_gu /
@@ -712,7 +718,8 @@ protected:
     std::int8_t moe_q8v_on = -1;
     const kernels::MoeKernels& moeQ8View(GgmlType gate, GgmlType up, GgmlType down);
     // v0252-qwen4-prefill: the grouped norm launch of hcCombine / hcMixRows (hc_comb_norm, or hc_comb_norm_h on a prefill)
-    void hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, std::uint32_t n, int op);
+    // allow_h false: never the f16-only norm of WHIRL_HC_XNH (a mixer whose consumers need the f32 xn recomputes it)
+    void hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, std::uint32_t n, int op, bool allow_h = true);
     void runHc(std::uint32_t n);
     void hcEnsure();
     // v0252-qwen4-hcfuse: the split-K HC down GEMM (forward/hc.cpp): splits of K and the most output rows it takes, and its rule
