@@ -570,6 +570,26 @@ void testOpsGemmFq8() {
     k2.gemmfq8[1] = nullptr;
     CHECK(ops::chooseGemmF16(qkv, 2027, gs3, t2, k2).kind == ops::GemmKind::gemms);
     CHECK(ops::chooseGemmF16(qkv, 2027, gs3, c2, k2).kind == ops::GemmKind::gemmfq);
+    // v0252-qwen4-gdnproj (PLAN V1-169): GemmFlags::fq8_grp runs the slot's grouped-raster twin gemmfq8_<slot>g8_q8_0
+    // (MatmulKernels::gemmfq8_grp) on the same grid; without the twin (or without fq8) nothing changes
+    CHECK(!off.fq8_grp);
+    CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2, k).f) == "gemmfq8_c2_q8_0");  // twin requested but none in the table
+    k.gemmfq8_grp[0] = tag("gemmfq8_c2g8_q8_0");
+    k.gemmfq8_grp[1] = tag("gemmfq8_t2g8_q8_0");
+    ops::GemmFlags c2g = c2;
+    c2g.fq8_grp = true;
+    p = ops::chooseGemmF16(qkv, 2027, gs3, c2g, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8_q8_0" && p.grid.x == 16 && p.grid.y == 32 && p.block.x == 256);
+    ops::GemmFlags t2g = t2;
+    t2g.fq8_grp = true;
+    p = ops::chooseGemmF16(out, 4096, gs1, t2g, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_t2g8_q8_0" && p.grid.x == 16 && p.grid.y == 16);
+    CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2, k).f) == "gemmfq8_c2_q8_0");  // fq8_grp off: the plain slot
+    ops::GemmFlags g_only;
+    g_only.fq8_grp = true;  // fq8 slot 0: the twin flag alone selects nothing
+    CHECK(ops::chooseGemmF16(qkv, 2027, gs3, g_only, k).kind == ops::GemmKind::gemms);
+    k.gemmfq8_grp[0] = nullptr;
+    CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2g, k).f) == "gemmfq8_c2_q8_0");
 }
 
 // v0252-c3port (feat026-moedec-p25 0ae5530 dispatch.cpp, gfx1201 only): ops::gemvhF32, Context::matmul's gemvhf choice -

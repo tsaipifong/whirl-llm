@@ -177,6 +177,9 @@ struct GemmFlags {
     // rows runs the fused-dequant Q8_0 GEMM gemmfq8_<kGemmFqNames[s - 1]>_q8_0 whatever its tuned choice (every Q8_0 choice
     // computes the same bits). Context::gemmFlags: only inside gdnLayer's projections, with WHIRL_GDN_FQ8 set
     int fq8 = 0;
+    // v0252-qwen4-gdnproj (PLAN V1-169): with fq8 set, run the slot's grouped-raster twin MatmulKernels::gemmfq8_grp when the
+    // object has it (same tile, grid and bits; the plain order's cost per row grows with n). Context::gemmFlags from WHIRL_GDN_FQ8
+    bool fq8_grp = false;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {

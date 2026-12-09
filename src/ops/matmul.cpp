@@ -227,7 +227,9 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
         const std::size_t si = static_cast<std::size_t>(f.fq8 - 1);
         const kernels::GemmCfg fc = kernels::kGemmFqCfgs[si];
         p.kind = GemmKind::gemmfq;
-        p.f = k.gemmfq8[si];
+        // v0252-qwen4-gdnproj: the grouped-raster twin where GemmFlags::fq8_grp asks for it (same grid and bits)
+        const Function g8 = f.fq8_grp ? k.gemmfq8_grp[si] : nullptr;
+        p.f = g8 != nullptr ? g8 : k.gemmfq8[si];
         p.grid = Dim3{static_cast<unsigned>((n + fc.bn - 1) / fc.bn), static_cast<unsigned>((w.nrows + fc.bm - 1) / fc.bm), 1};
         p.block = D(fc.nth);
         return p;
