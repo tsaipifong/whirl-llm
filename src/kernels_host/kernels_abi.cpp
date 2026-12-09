@@ -803,6 +803,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_dnr_q8_0, "hc_dnr_q8_0"},  // v0252-qwen4-r97hcdn / -r97hcgap (gfx1201 only): split-K HC down GEMM (WHIRL_HC_DNR)
         {&KernelTable::hc_dnr64_q8_0, "hc_dnr64_q8_0"},
         {&KernelTable::hc_dnr_f16, "hc_dnr_f16"},  // v0252-qwen4-r97hcgap: f16-weight twin (WHIRL_HC_DNR "<S>f", after dequant_f16)
+        {&KernelTable::hc_up_gmv_q8_0, "hc_up_gmv_q8_0"},  // v0252-qwen4-8shcup (gfx1151 only): hc_up_gm_q8_0, float4 epilogue
+        {&KernelTable::hc_up_gmv_q8_0h, "hc_up_gmv_q8_0h"},  // v0252-qwen4-8shcup (gfx1151 only): hc_up_gm_q8_0h, float4 epilogue
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

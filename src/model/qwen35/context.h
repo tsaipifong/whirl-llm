@@ -715,7 +715,8 @@ protected:
         std::int8_t upgm2_mode = -1;
         // v0252-qwen4-r97hcup: -1 read WHIRL_HC_UPEPI at the first prefill mixer (unset / "1" / other on, "0" off; the default since
         // v0252-qwen4-r97hcupdef, speed_defaults.tsv hc-upepi-gfx1201): where hc_up_gm2_q8_0 runs
-        // (64 tokens per block), hc_up_gm2v_q8_0 instead (gfx1201 only; float4 xn / out epilogue through LDS, same per-element math)
+        // (64 tokens per block), hc_up_gm2v_q8_0 instead (gfx1201 only; float4 xn / out epilogue through LDS, same per-element math);
+        // v0252-qwen4-8shcup: on gfx1151 hc_up_gmv_q8_0 / hc_up_gmv_q8_0h where hc_up_gm_q8_0 / hc_up_gm_q8_0h run (same bits)
         std::int8_t upepi_mode = -1;
         // v0252-qwen4-r97up16 (PLAN V1-169): -1 read the numerics flag hc_xnh at the first norm launch (v0252-qwen4-xnhdef: the
         // plan's per-card per-mode default, WHIRL_HC_XNH=1 / =0 force it): a balance / fast prefill norm (rows > small_max, not prec_dec) writes res + the f16 xn into x16 only (hc_comb_norm_v4xh, no

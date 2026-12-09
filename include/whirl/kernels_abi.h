@@ -986,6 +986,9 @@ struct MiscKernels {
     // null: off). r97hcgap: in the forward the down GEMM reads x16 from DRAM (cold after the norm), and S x more workgroups hide it;
     // hc_dnr_f16 = the same main loop on f16 weights (after dequant_f16, as the tuned plan; WHIRL_HC_DNR "<S>f").
     F hc_dnr_q8_0{}, hc_dnr64_q8_0{}, hc_dnr_f16{};
+    // optional (v0252-qwen4-8shcup, gfx1151 only, kernels/gfx1151/gemm_hcupv.hip; WHIRL_HC_UPEPI): hc_up_gm_q8_0 / hc_up_gm_q8_0h
+    // as the gfx1201 hc_up_gm2v_q8_0 epilogue on 64 e x 128 tokens per block (float4 xn / out via LDS); same bits (null: hc_up_gm_q8_0 / _h)
+    F hc_up_gmv_q8_0{}, hc_up_gmv_q8_0h{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {
