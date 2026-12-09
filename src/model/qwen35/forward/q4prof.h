@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace whirl::qwen35::q4prof {
 
@@ -380,6 +381,80 @@ inline void printAtExit() {
             std::fprintf(stderr, "q4prof | qsa keys T=%-2d tokens/tile: 32-key steps walked %.1f %%, 4-key-group union %.1f %%\n", kUnionTs[j],
                          100.0 * U.step[j] / U.dense, 100.0 * U.group[j] / U.dense);
     }
+    std::fflush(stderr);
+}
+
+// v0252-qwen4-r97moe (measurement only): WHIRL_G8P_PROBE=1 under WHIRL_Q4PROF on the R9700 fp8 MoE prefill path: the product
+// gate+up / down launches each timed alone (sync before and after), the probe twins g8prb_<P> run next to them, and the
+// tile list's fill. Printed at exit. Off: probeOn() is false and nothing else runs.
+struct G8Probe {
+    bool on = false;
+    long long layers = 0, rows = 0;
+    double real[2] = {0, 0};          // [0] gate+up, [1] down (product kernels)
+    double prb[2][7] = {};             // probe arms, same order as MoeKernels::kG8Prb
+    long long tiles = 0, pairs = 0, frags = 0;
+    std::array<long long, 9> hist{};   // per-expert routed rows: 0, 1-16, 17-32, 33-48, 49-64, 65-128, 129-192, 193-256, >256
+    std::array<long long, 5> tfill{};  // tiles by rows: 1-16, 17-32, 33-48, 49-63, 64
+};
+inline void g8Print();
+inline G8Probe& g8() {
+    static G8Probe g = [] {
+        G8Probe x;
+        const auto pv = platform::env::get("WHIRL_G8P_PROBE");
+        x.on = st().on && pv.has_value() && *pv == "1";
+        if (x.on) std::atexit(g8Print);
+        return x;
+    }();
+    return g;
+}
+inline bool probeOn() { return g8().on; }
+// time one launch (fn issues it): sync, clock, launch, sync
+template <class Fn> inline double g8Time(hip::Stream s, Fn&& fn) {
+    hip::streamSync(s);
+    const auto t = Clock::now();
+    fn();
+    hip::streamSync(s);
+    return since(t);
+}
+// tile list of one layer (int4 {expert, first pos, count, -}), E experts
+inline void g8Tiles(const int* t4, int nt, int E) {
+    G8Probe& G = g8();
+    std::vector<long long> per(static_cast<std::size_t>(E), 0);
+    G.tiles += nt;
+    for (int i = 0; i < nt; ++i) {
+        const int e = t4[4 * i], c = t4[4 * i + 2];
+        if (e >= 0 && e < E) per[static_cast<std::size_t>(e)] += c;
+        G.pairs += c;
+        G.frags += (c + 15) / 16;
+        G.tfill[c >= 64 ? 4 : c > 48 ? 3 : c > 32 ? 2 : c > 16 ? 1 : 0]++;
+    }
+    for (long long c : per) {
+        const int b = c == 0 ? 0 : c <= 16 ? 1 : c <= 32 ? 2 : c <= 48 ? 3 : c <= 64 ? 4 : c <= 128 ? 5 : c <= 192 ? 6 : c <= 256 ? 7 : 8;
+        G.hist[static_cast<std::size_t>(b)]++;
+    }
+}
+inline void g8Print() {
+    const G8Probe& G = g8();
+    if (G.layers == 0) return;
+    const double per = static_cast<double>(G.rows) / 1000.0;
+    std::fprintf(stderr, "g8probe | %lld fp8 MoE layers, %lld layer rows; ms per 1k layer rows (each launch alone, sync before / after)\n", G.layers, G.rows);
+    static const char* nm[2] = {"gate_up", "down"};
+    static const char* an[7] = {"prb0 (product body twin)", "prb1 no decode", "prb2 no WMMA", "prb3 skeleton (loads+LDS+barriers)",
+                                "prb35 skeleton, no barriers", "prb192 FULL, L2-hot A+W", "prb195 skeleton, L2-hot A+W"};
+    for (int g = 0; g < 2; ++g) {
+        std::fprintf(stderr, "g8probe | %-7s product            %9.3f ms\n", nm[g], G.real[g] / per);
+        for (int i = 0; i < 7; ++i)
+            if (G.prb[g][i] > 0)
+                std::fprintf(stderr, "g8probe | %-7s %-34s %9.3f ms  (%.3f of product)\n", nm[g], an[i], G.prb[g][i] / per,
+                             G.real[g] > 0 ? G.prb[g][i] / G.real[g] : 0.0);
+    }
+    std::fprintf(stderr, "g8probe | tiles %lld, pairs %lld, slot fill (pairs / tiles*64) %.3f, 16-row fragment fill %.3f\n", G.tiles, G.pairs,
+                 G.tiles > 0 ? static_cast<double>(G.pairs) / (64.0 * static_cast<double>(G.tiles)) : 0.0,
+                 G.frags > 0 ? static_cast<double>(G.pairs) / (16.0 * static_cast<double>(G.frags)) : 0.0);
+    std::fprintf(stderr, "g8probe | tiles by rows 1-16 / 17-32 / 33-48 / 49-63 / 64: %lld %lld %lld %lld %lld\n", G.tfill[0], G.tfill[1], G.tfill[2],
+                 G.tfill[3], G.tfill[4]);
+    std::fprintf(stderr, "g8probe | experts (summed over layers) by routed rows 0 / 1-16 / 17-32 / 33-48 / 49-64 / 65-128 / 129-192 / 193-256 / >256: "
+                 "%lld %lld %lld %lld %lld %lld %lld %lld %lld\n", G.hist[0], G.hist[1], G.hist[2], G.hist[3], G.hist[4], G.hist[5], G.hist[6], G.hist[7], G.hist[8]);
     std::fflush(stderr);
 }
 

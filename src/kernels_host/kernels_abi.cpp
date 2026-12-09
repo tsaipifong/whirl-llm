@@ -14,6 +14,7 @@
 #include <cstring>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -604,6 +605,10 @@ void loadMoe(MoeKernels& k, const Loader& L) {
         k.gemm8r_moe32 = L.opt("gemm8r_moe32");
         k.gemm8r_moeh = L.opt("gemm8r_moeh");
         k.gemm8r_moe32h = L.opt("gemm8r_moe32h");
+        for (int i = 0; i < 7; ++i) {
+            k.g8prb[i] = L.opt("g8prb_" + std::to_string(MoeKernels::kG8Prb[i]));
+            k.g8prbf[i] = L.opt("g8prbf_" + std::to_string(MoeKernels::kG8Prb[i]));
+        }
         k.gemmr_moegu = L.opt("gemmr_moegu_mxfp4");
         k.gemmr_moegu32 = L.opt("gemmr_moegu32_mxfp4");
         k.gemmr_moedn = L.opt("gemmr_moedn_mxfp4");

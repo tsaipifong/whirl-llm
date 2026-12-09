@@ -92,6 +92,7 @@ extern "C" __global__ void __launch_bounds__(256)
 // scattered 4-byte values (the down projection's 7 ms at Ornith 2k shapes). Values are
 // the same expressions, so both epilogues give the same bits.
 // ---------------------------------------------------------------------------
+typedef int fp8x16 __attribute__((ext_vector_type(4)));  // v0252-qwen4-r97moe: 16 fp8 bytes = two WMMA fragments (double K)
 template <int BM, int BN, int BK, int WAVES_M, bool OH, bool RBF = false, bool SKIP = false>
 __device__ void gemm8_moe_impl(const uint8_t *__restrict__ W1, const uint8_t *__restrict__ W2, uint64_t row_bytes,
                                const uint8_t *__restrict__ ref1, const uint8_t *__restrict__ ref2, int rows_e,
@@ -124,7 +125,9 @@ __device__ void gemm8_moe_impl(const uint8_t *__restrict__ W1, const uint8_t *__
 #define G8_TROW(t) t
 #define G8_TOFF(t) (size_t)t
 #define G8_WMMA_IF(j) if (!SKIP || (wn * TN + j) * 16 < n_tok)
+#define G8_DK 1  // v0252-qwen4-r97moe: double-K fragments (MoE expert GEMMs only; the dense gemm8_impl keeps the 16-k loop)
 #include "shared/gemm8_mainloop.h"
+#undef G8_DK
     float *__restrict__ Yb = second ? Y2 : Y1;  // [pos][rows_e], f32 or (OH) f16 elements
     const bool vec = (nrows & 7) == 0;
 #pragma unroll

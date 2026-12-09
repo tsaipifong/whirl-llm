@@ -65,6 +65,9 @@
 #include "gemm_hcdn.hip"            // v0252-qwen4-hcfuse: HC down split-K GEMM hc_down_ps_q8_0 + hc_lo_ps for a balance / fast qwen4exp prefill (gemm family; LAST)
 #include "hc_rows2.hip"             // v0252-qwen4-hcfuse: hc_comb_norm_v4, float4 hc_comb_norm for a balance / fast prefill (norm family; LAST)
 #include "gemm_hcup2.hip"           // v0252-qwen4-hcfuse c4: hc_up_gm2_q8_0, HC up GEMM + gate mean in registers (balance / fast prefill; WHIRL_HC_UPGM2; LAST)
+#if defined(WHIRL_G8_PROBES)
+#include "moe_g8probe.hip"          // v0252-qwen4-r97moe: timing-only gemm8r_moeh probe twins (scratch code object only; never in the product object)
+#endif
 #endif
 
 #if defined(__gfx1151__)
