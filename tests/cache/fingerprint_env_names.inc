@@ -109,6 +109,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_MOEP_FQ",    // src/common/numerics.cpp (v0252-8smoe2 E: fused-dequant moep twins; same bits, hashed like MOEP_GU)
     "WHIRL_MOER_Q8",  // src/model/qwen35/forward/ffn.cpp (v0252-qwen4-shared c1: gfx1201 gemmr Q8_0 twins for Q8_0 expert layers; same values)
     "WHIRL_MOEP_Q8",  // src/model/qwen35/forward/ffn.cpp (v0252-qwen4-prefill c5: moep for Q8_0 expert layers, opt-in; balance COMB changes bits)
+    "WHIRL_FAST_EXPMX",  // src/config/env_snapshot.cpp (v0252-qwen4-fastmx: fast Q8_0 routed experts requantized to MXFP4 at load, other bits; fast only)
     "WHIRL_MOEP_MIXED",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c1: moep plan for mixed Q8_0 / MXFP4 expert files; balance COMB changes bits)
     "WHIRL_MOE_RFUSE",  // src/common/numerics.cpp (feat026-router, v0251-a11port)
     "WHIRL_MOE_FUSE",   // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits; hashed as MOE_RFUSE)

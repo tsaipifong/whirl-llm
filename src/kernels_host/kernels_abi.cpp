@@ -9,6 +9,8 @@
 #include "platform/env.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
@@ -96,6 +98,80 @@ std::uint8_t repackMxfp4Row(const std::uint8_t* src, std::uint8_t* dst, int ncol
     if (ncols < 0 || ncols % 256 != 0) throw std::invalid_argument("repackMxfp4Row: ncols must be a multiple of 256");
     std::vector<std::uint8_t> scratch(static_cast<std::size_t>(ncols) / 256 * 136);
     return repackMxfp4Row(src, dst, ncols, lossy, scratch.data());
+}
+
+namespace {
+// IEEE half -> float, exact for every half value (ggml GGML_FP16_TO_FP32)
+float halfBitsToFloat(std::uint16_t h) {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1Fu;
+    std::uint32_t man = h & 0x3FFu;
+    std::uint32_t bits;
+    if (exp == 0x1Fu) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else if (exp != 0) {
+        bits = sign | ((exp + 112u) << 23) | (man << 13);
+    } else if (man == 0) {
+        bits = sign;
+    } else {  // subnormal half: normalise
+        exp = 113u;
+        while ((man & 0x400u) == 0) {
+            man <<= 1;
+            --exp;
+        }
+        bits = sign | (exp << 23) | ((man & 0x3FFu) << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+// ggml_e8m0_to_fp32_half (ggml-impl.h): 2^(e - 128)
+float e8m0Half(std::uint8_t x) {
+    const std::uint32_t bits = x < 2 ? (0x00200000u << x) : (static_cast<std::uint32_t>(x - 1) << 23);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+// best_index_mxfp4 (ggml-quants.c) over kvalues_mxfp4 {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}: the first index with the
+// smallest |kv * d - x|. The errors of index 8 + k (k > 0) equal those of k with x negated (negation is exact), index 8's
+// equals index 0's (so index 0 wins), and the other sign's entries are never smaller (|v d + |x|| > |x| >= the minimum,
+// v d >= |x| / 16 here): the search over the 8 magnitudes of |x| with the sign added afterwards picks the same index.
+std::uint8_t bestIndexMxfp4(float x, float d) {
+    static constexpr float mag[8] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f};
+    const float ax = std::fabs(x);
+    int best = 0;
+    float best_err = std::fabs(mag[0] * d - ax);
+    for (int i = 1; i < 8; ++i) {
+        const float err = std::fabs(mag[i] * d - ax);
+        if (err < best_err) {
+            best = i;
+            best_err = err;
+        }
+    }
+    if (best == 0) return 0;
+    return static_cast<std::uint8_t>(x < 0.f ? best + 8 : best);
+}
+}  // namespace
+
+void quantizeQ80RowMxfp4(const std::uint8_t* src, std::uint8_t* dst, int ncols) {
+    if (ncols < 0 || ncols % 32 != 0) throw std::invalid_argument("quantizeQ80RowMxfp4: ncols must be a multiple of 32");
+    float x[32];
+    for (int b = 0; b < ncols / 32; ++b) {
+        const std::uint8_t* blk = src + static_cast<std::size_t>(b) * 34;
+        std::uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const float dq = halfBitsToFloat(dh);
+        float amax = 0.f;
+        for (int j = 0; j < 32; ++j) {
+            x[j] = static_cast<float>(static_cast<std::int8_t>(blk[2 + j])) * dq;
+            if (amax < std::fabs(x[j])) amax = std::fabs(x[j]);
+        }
+        const std::uint8_t e = amax > 0.f ? static_cast<std::uint8_t>(std::floor(std::log2(amax)) - 2 + 127) : 0;
+        const float d = e8m0Half(e);
+        std::uint8_t* out = dst + static_cast<std::size_t>(b) * 17;
+        out[0] = e;
+        for (int j = 0; j < 16; ++j) out[1 + j] = static_cast<std::uint8_t>(bestIndexMxfp4(x[j], d) | (bestIndexMxfp4(x[16 + j], d) << 4));
+    }
 }
 
 static std::string sfx(QType t) {

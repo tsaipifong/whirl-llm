@@ -11,8 +11,10 @@
 #include "whirl/common.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -133,6 +135,56 @@ DevPtr WeightLoader::uploadMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
     return dst;
 }
 
+// v0252-qwen4-fastmx (PLAN V1-169): staging-sized chunks of Q8_0 rows, each row requantized to GGUF MXFP4 blocks and
+// repacked into the WHIRL layout on hardware_concurrency() / 2 host threads (as ik_llama.cpp's llm_requantize_output_tensor),
+// then uploaded. The device side is exactly what uploadMx gives for an MXFP4 file tensor with these blocks.
+DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const u64 ncols = t.ne[0];
+    if (ncols % 256 != 0 || ncols > 0x7FFFFFFF) throw ModelError("UnsupportedTensorType", std::string(t.name) + ": requant to MXFP4 needs rows of 256k values");
+    const u64 src_rb = t.rowBytes();
+    const u64 rb = ncols / 32 * 17;  // MXFP4 row bytes (file and WHIRL layout alike)
+    const u64 nrows = t.rows();
+    const u64 nbytes = rb * nrows;
+    const DevPtr dst = dev_.alloc(nbytes);
+    std::vector<std::uint8_t> refs(static_cast<std::size_t>(nrows));
+    const u64 rows_per = std::max<u64>(1, staging_len_ / src_rb);
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(rows_per * rb));
+    const u64 base = f_.absOffset(t);
+    const unsigned nth = std::max(1u, std::thread::hardware_concurrency() / 2);
+    std::vector<u64> lossy_th(nth, 0);
+    for (u64 r0 = 0; r0 < nrows;) {
+        const u64 nr = std::min(rows_per, nrows - r0);
+        file_.read(staging_, static_cast<std::size_t>(nr * src_rb), base + r0 * src_rb);
+        auto work = [&](unsigned ith) {
+            std::vector<std::uint8_t> gg(static_cast<std::size_t>(rb)), scratch(static_cast<std::size_t>(rb));
+            for (u64 ri = ith; ri < nr; ri += nth) {
+                kernels::quantizeQ80RowMxfp4(staging_ + ri * src_rb, gg.data(), static_cast<int>(ncols));
+                refs[static_cast<std::size_t>(r0 + ri)] =
+                    kernels::repackMxfp4Row(gg.data(), out.data() + ri * rb, static_cast<int>(ncols), &lossy_th[ith], scratch.data());
+            }
+        };
+        std::vector<std::thread> th;
+        for (unsigned i = 1; i < nth; ++i) th.emplace_back(work, i);
+        work(0);
+        for (std::thread& x : th) x.join();
+        dev_.upload(dst + r0 * rb, out.data(), static_cast<std::size_t>(nr * rb));
+        r0 += nr;
+    }
+    const DevPtr rdev = dev_.alloc(nrows);
+    dev_.upload(rdev, refs.data(), refs.size());
+    *ref_out = rdev;
+    for (const u64 l : lossy_th) w_.mx_fold_lossy += l;
+    stats_.bytes += t.nbytes();
+    stats_.tensors += 1;
+    w_.type_bytes[ti(GgmlType::mxfp4) % n_types] += nbytes;
+    expmx_stats_.tensors += 1;
+    expmx_stats_.src_bytes += t.nbytes();
+    expmx_stats_.mx_bytes += nbytes;
+    expmx_stats_.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return dst;
+}
+
 // v0252-qwen4-qsa (PLAN V1-159): a BF16 tensor goes to the device as F32 (whirl/bf16.h: the 16 bits shifted up, exact for
 // every value), read and widened in staging-sized chunks. type_bytes[bf16] counts the F32 bytes uploaded, bf16_src_bytes
 // the file's bytes.
@@ -237,9 +289,25 @@ MoeW WeightLoader::moe(u32 il) {
     for (const char* e : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
         if (const gguf::TensorInfo* te = f_.tensor(bn(il, e)); te != nullptr && te->type == GgmlType::bf16)
             throw ModelError("UnsupportedTensorType", bn(il, e) + ": no MoE kernel for type bf16");
-    w.gate = mat(bn(il, "ffn_gate_exps.weight"));
-    w.up = mat(bn(il, "ffn_up_exps.weight"));
-    w.down = mat(bn(il, "ffn_down_exps.weight"));
+    // v0252-qwen4-fastmx: in fast mode (setExpertMx) a Q8_0 expert tensor is loaded as MXFP4 (the Qwen4 C5 file's layers 0-4 /
+    // 35-39), so every MoE layer runs the MXFP4 plans (Target::moe_mxfp4: moefp8, moep, the fast default moeskip)
+    auto expert = [&](const char* e) {
+        const std::string name = bn(il, e);
+        const gguf::TensorInfo* te = f_.tensor(name);
+        if (!expmx_ || te == nullptr || te->type != GgmlType::q8_0 || te->ne[0] % 256 != 0 ||
+            k_.moe_gu[ti(GgmlType::mxfp4) % n_types] == nullptr || k_.gemv1[ti(GgmlType::mxfp4) % n_types] == nullptr)
+            return mat(name);
+        Mat r;
+        r.ty = GgmlType::mxfp4;
+        r.ncols = static_cast<u32>(te->ne[0]);
+        r.nrows = static_cast<u32>(te->rows());
+        r.row_bytes = static_cast<u64>(te->ne[0]) / 32 * 17;
+        r.ptr = uploadQ80AsMx(*te, &r.ref);
+        return r;
+    };
+    w.gate = expert("ffn_gate_exps.weight");
+    w.up = expert("ffn_up_exps.weight");
+    w.down = expert("ffn_down_exps.weight");
     const std::pair<const char*, const Mat*> parts[] = {{"gate", &w.gate}, {"up", &w.up}, {"down", &w.down}};
     for (const auto& [fld, e] : parts) {
         if (k_.moe_gu[ti(e->ty) % n_types] == nullptr)

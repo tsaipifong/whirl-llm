@@ -89,12 +89,15 @@ public:
     // Model::load (v0252-qwen4-pleov, PLAN V1-175): WHIRL_PLE_THREADS=<n>, host threads of a qwen4exp prefill's n-gram row fetch
     // (ngram::parseThreads; unset = 8, =1 the single-thread fetch); same bits
     Value ple_threads;
+    // Model::load (v0252-qwen4-fastmx, PLAN V1-169): WHIRL_FAST_EXPMX=0 keeps a fast load's Q8_0 routed experts as Q8_0 (the
+    // previous fast plan); unset / other = requantized to MXFP4 at load (numerics::fastExpertMx; precise / balance never)
+    Value fast_expmx;
 
     struct Entry {
         const char* name;  // without the WHIRL_ prefix
         Value EnvSnapshot::* field;
     };
-    static constexpr std::size_t n_names = 91;  // v0252-qwen4-pleov: + ple_threads (90 -> 91)  // merge v0252-qwen4-sparse + v0252-qwen4-prefill: + qsa_sparse, moep_mixed, hc_tune (87 -> 90)  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
+    static constexpr std::size_t n_names = 92;  // v0252-qwen4-fastmx: + fast_expmx (91 -> 92)  // v0252-qwen4-pleov: + ple_threads (90 -> 91)  // merge v0252-qwen4-sparse + v0252-qwen4-prefill: + qsa_sparse, moep_mixed, hc_tune (87 -> 90)  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
     // every field, once; the reflection test checks the count against sizeof(EnvSnapshot)
     static const std::array<Entry, n_names>& names();
 
