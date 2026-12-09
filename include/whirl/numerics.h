@@ -671,6 +671,10 @@ std::optional<std::uint32_t> parseDq4Splits(std::string_view s);
 // row; a whole decimal: 0 off, N the same meaning; anything else = the row), ctx = the load's per-request context (0 =
 // unknown: true for any threshold > 0, the larger format - a pre-load estimate never undersizes the pool)
 bool fastKvQ8hMoe(std::uint32_t row, const std::optional<std::string>& env, std::uint32_t ctx);
+// v0252-qwen4-fastmx (PLAN V1-169): does this load requantize Q8_0 routed-expert tensors to MXFP4 (WeightLoader::setExpertMx)?
+// Fast mode only, on unless WHIRL_FAST_EXPMX is "0" (any other value or unset = on); precise / balance never (their weights
+// and plans stay exactly as in the file).
+bool fastExpertMx(Mode mode, const std::optional<std::string>& env);
 // arch025-N2b-r2: the five flags every load decides (Model::load, before loadOrTune; before N2b loader.cpp:537-540 and
 // :730): fp8_prefill = the item fp8; moe_fp8 = WHIRL_MOE_FP8 (r.env) else the item moefp8; moe_mxw / moe_wide / moe_rbf =
 // WHIRL_MOE_MXW / _WIDE / _RBF else true / false / true. WHIRL_FP8 is not applied here (plan() applies it in loadOrTune, as

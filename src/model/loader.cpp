@@ -334,6 +334,8 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         }
     }
 
+    // v0252-qwen4-fastmx (PLAN V1-169): fast mode loads Q8_0 routed experts as MXFP4 (WHIRL_FAST_EXPMX=0: as in the file)
+    ld.setExpertMx(numerics::fastExpertMx(opt.numerics.mode, env.fast_expmx));
     const auto t0 = std::chrono::steady_clock::now();
     ld.embeddings(opt.embd_on_host);
 
@@ -362,6 +364,11 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
     if (q4) q4_note += q4load::mtpNote(m.mtp.has_value());
     const auto t1 = std::chrono::steady_clock::now();
     stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::string expmx_note;
+    if (const WeightLoader::ExpertMxStats& xs = ld.expertMxStats(); xs.tensors > 0)
+        expmx_note = std::format("routed experts: {} Q8_0 tensors requantized to MXFP4 at load ({:.1f} -> {:.1f} MB, {:.0f} ms; fast item, "
+                                 "WHIRL_FAST_EXPMX=0 keeps them Q8_0)\n",
+                                 xs.tensors, static_cast<double>(xs.src_bytes) / 1e6, static_cast<double>(xs.mx_bytes) / 1e6, xs.ms);
 
     // the prefill / decode buffers (qwen35::Scratch) and the sizing self-check: Model::allocScratch
     // (src/model/qwen35/scratch.cpp, arch025-M3; the block moved verbatim, same allocation order)
@@ -395,6 +402,7 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.allocKvPool(max_ctx_req);
     }
     if (q4) m.load_note = q4_note + m.load_note;  // v0252-qwen4-load
+    m.load_note = expmx_note + m.load_note;  // v0252-qwen4-fastmx
     if (q4) m.pleWarm();  // v0252-qwen4-pleov: the PLE state's host side now, not in the first prefill (WHIRL_PLE_WARM=1)
     hip::sync();
     return mp;

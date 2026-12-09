@@ -389,6 +389,13 @@ std::uint8_t repackMxfp4Row(const std::uint8_t* src, std::uint8_t* dst, int ncol
                             std::uint8_t* scratch);
 std::uint8_t repackMxfp4Row(const std::uint8_t* src, std::uint8_t* dst, int ncols, std::uint64_t* lossy);
 
+// v0252-qwen4-fastmx (PLAN V1-169): one Q8_0 row (ncols / 32 blocks {f16 d, int8 q[32]}) requantized to GGUF MXFP4 blocks
+// (ncols / 32 blocks {u8 e, u8 qs[16]}, the file layout repackMxfp4Row takes), exactly as ggml does it: each value
+// dequantized as dequantize_row_q8_0 (f32(d) * q), then quantize_row_mxfp4_ref (ggml-quants.c: e = floor(log2(amax)) - 2
+// + 127, half scale 2^(e - 128), nearest kvalues_mxfp4 entry, lower index on a tie). ncols must be a multiple of 32;
+// src and dst must not overlap. The fast mode's load-time requant of Q8_0 routed experts (WHIRL_FAST_EXPMX).
+void quantizeQ80RowMxfp4(const std::uint8_t* src, std::uint8_t* dst, int ncols);
+
 // ---------------------------------------------------------------------------
 // Kernel argument structs (passed by value; layouts match kernels/*.hip)
 

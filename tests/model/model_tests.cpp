@@ -41,6 +41,7 @@
 #include <thread>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -1477,6 +1478,160 @@ void testMxfp4Repack() {
     check(threw, "mxfp4 repack: ncols not a multiple of 256 rejected");
 }
 
+// ---------------------------------------------------------------------------
+// v0252-qwen4-fastmx (PLAN V1-169): kernels::quantizeQ80RowMxfp4 against ggml's reference rounding. The functions below are
+// verbatim copies (types renamed) of ggml dequantize_row_q8_0, ggml_e8m0_to_fp32_half, best_index_mxfp4 and
+// quantize_row_mxfp4_ref (refsrc/llama.cpp ggml/src/ggml-quants.c:337-382, 553-567; ggml-impl.h:489-510; ggml, MIT License,
+// Copyright (c) 2023-2024 The ggml authors). The half -> float here is a separate form (ldexp) from the product's bit form.
+float ggmlRefHalf(std::uint16_t h) {
+    const int e = (h >> 10) & 0x1F, m = h & 0x3FF;
+    const float sgn = (h & 0x8000) ? -1.f : 1.f;
+    if (e == 0) return sgn * std::ldexp(static_cast<float>(m), -24);
+    if (e == 31) return m ? std::numeric_limits<float>::quiet_NaN() : sgn * std::numeric_limits<float>::infinity();
+    return sgn * std::ldexp(static_cast<float>(1024 + m), e - 25);
+}
+float ggmlRefE8m0Half(std::uint8_t x) {
+    std::uint32_t bits;
+    if (x < 2) {
+        bits = 0x00200000 << x;
+    } else {
+        bits = (std::uint32_t)(x - 1) << 23;
+    }
+    float result;
+    std::memcpy(&result, &bits, sizeof(float));
+    return result;
+}
+const std::int8_t ggml_kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+int ggmlRefBestIndex(float x, float e) {
+    int best_index = 0;
+    float best_err = std::fabs(ggml_kvalues_mxfp4[0] * e - x);
+    for (int i = 1; i < 16; i++) {
+        float err = std::fabs(ggml_kvalues_mxfp4[i] * e - x);
+        if (err < best_err) {
+            best_index = i;
+            best_err = err;
+        }
+    }
+    return best_index;
+}
+// one Q8_0 row -> GGUF MXFP4 blocks {e, qs[16]} through f32, as llama-quantize / ik_llama.cpp iqk_quantize_any would
+void ggmlRefQ80ToMxfp4(const std::uint8_t* src, std::uint8_t* dst, int k) {
+    std::vector<float> x(static_cast<std::size_t>(k));
+    for (int i = 0; i < k / 32; i++) {  // dequantize_row_q8_0
+        std::uint16_t dh;
+        std::memcpy(&dh, src + i * 34, 2);
+        const float d = ggmlRefHalf(dh);
+        for (int j = 0; j < 32; ++j) x[i * 32 + j] = static_cast<std::int8_t>(src[i * 34 + 2 + j]) * d;
+    }
+    for (int i = 0; i < k / 32; i++) {  // quantize_row_mxfp4_ref
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            const float v = x[i * 32 + j];
+            if (amax < std::fabs(v)) amax = std::fabs(v);
+        }
+        const std::uint8_t e = amax > 0.0f ? (std::uint8_t)(std::floor(std::log2(amax)) - 2 + 127) : 0;
+        const float d = ggmlRefE8m0Half(e);
+        dst[i * 17] = e;
+        for (int j = 0; j < 16; ++j) {
+            const std::uint8_t x0 = static_cast<std::uint8_t>(ggmlRefBestIndex(x[i * 32 + 0 + j], d));
+            const std::uint8_t x1 = static_cast<std::uint8_t>(ggmlRefBestIndex(x[i * 32 + 16 + j], d));
+            dst[i * 17 + 1 + j] = x0;
+            dst[i * 17 + 1 + j] = static_cast<std::uint8_t>(dst[i * 17 + 1 + j] | (x1 << 4));
+        }
+    }
+}
+
+void testQ80ToMxfp4() {
+    namespace wk = whirl::kernels;
+    std::uint64_t seed = 0xD1B54A32D192ED03ull;
+    auto rnd = [&] {
+        seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+        return seed;
+    };
+    // exact ties: d = 2^-k (f16) with max |q| = 127 gives the MXFP4 half scale 2^(3 - k), so x / scale = q / 8; q = 4, 12, 20,
+    // 28, 40, 56, 80 sit exactly between two E2M1 values (0.5, 1.5, 2.5, 3.5, 5, 7, 10)
+    const int tie_q[] = {0, 4, 12, 20, 28, 40, 56, 80, 127, 1, 3, 5, 100};
+    std::uint64_t blocks = 0, diff_blocks = 0, ties = 0;
+    bool same = true;
+    for (int ncols : {32, 256, 512, 2048}) {
+        const std::size_t src_rb = static_cast<std::size_t>(ncols) / 32 * 34, rb = static_cast<std::size_t>(ncols) / 32 * 17;
+        for (int r = 0; r < 400; ++r) {
+            std::vector<std::uint8_t> src(src_rb), a(rb), b(rb);
+            for (int bi = 0; bi < ncols / 32; ++bi) {
+                std::uint8_t* blk = src.data() + bi * 34;
+                const int kind = static_cast<int>(rnd() % 6);
+                std::uint16_t dh;
+                if (kind == 0) dh = static_cast<std::uint16_t>(rnd());  // any half (subnormals, negatives, inf / nan excluded below)
+                else if (kind == 1) dh = static_cast<std::uint16_t>((15 - static_cast<int>(rnd() % 14)) << 10);  // 2^-k: the tie form
+                else if (kind == 2) dh = 0;  // zero scale
+                else dh = static_cast<std::uint16_t>(0x1000 + rnd() % 0x1400);  // typical expert scales (about 2^-11 .. 2^-6)
+                if (((dh >> 10) & 0x1F) == 0x1F) dh = 0x2000;
+                std::memcpy(blk, &dh, 2);
+                for (int j = 0; j < 32; ++j) {
+                    int q;
+                    if (kind == 1) {
+                        q = tie_q[rnd() % (sizeof(tie_q) / sizeof(tie_q[0]))];
+                        if (rnd() & 1) q = -q;
+                        ties += 1;
+                    } else if (kind == 5) {
+                        q = static_cast<int>(rnd() % 7) - 3;  // small codes: many zeros, values near 0
+                    } else {
+                        q = static_cast<int>(rnd() % 255) - 127;
+                    }
+                    blk[2 + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                }
+                if (kind == 1) blk[2 + rnd() % 32] = (rnd() & 1) ? 127 : static_cast<std::uint8_t>(static_cast<std::int8_t>(-127));
+                if (kind == 4) blk[2 + rnd() % 32] = static_cast<std::uint8_t>(static_cast<std::int8_t>(-128));
+            }
+            ggmlRefQ80ToMxfp4(src.data(), a.data(), ncols);
+            wk::quantizeQ80RowMxfp4(src.data(), b.data(), ncols);
+            for (int bi = 0; bi < ncols / 32; ++bi) {
+                blocks += 1;
+                if (std::memcmp(a.data() + bi * 17, b.data() + bi * 17, 17) != 0) diff_blocks += 1;
+            }
+            same = same && a == b;
+        }
+    }
+    check(same, "q8_0 -> mxfp4: bytes identical to ggml's reference rounding (" + std::to_string(diff_blocks) + " of " +
+                    std::to_string(blocks) + " blocks differ)");
+    check(ties > 1000, "q8_0 -> mxfp4: exact ties exercised");
+    // the loader's full path: requant then repack == repack of the reference blocks (layout, reference exponent)
+    {
+        const int ncols = 512;
+        std::vector<std::uint8_t> src(ncols / 32 * 34), a(ncols / 32 * 17), b(ncols / 32 * 17), pa(a.size()), pb(b.size());
+        for (auto& x : src) x = static_cast<std::uint8_t>(rnd());
+        for (int bi = 0; bi < ncols / 32; ++bi) {
+            const std::uint16_t dh = static_cast<std::uint16_t>(0x1000 + rnd() % 0x1400);
+            std::memcpy(src.data() + bi * 34, &dh, 2);
+        }
+        ggmlRefQ80ToMxfp4(src.data(), a.data(), ncols);
+        wk::quantizeQ80RowMxfp4(src.data(), b.data(), ncols);
+        std::uint64_t la = 0, lb = 0;
+        const std::uint8_t ea = wk::repackMxfp4Row(a.data(), pa.data(), ncols, &la);
+        const std::uint8_t eb = wk::repackMxfp4Row(b.data(), pb.data(), ncols, &lb);
+        check(pa == pb && ea == eb && la == lb, "q8_0 -> mxfp4: repacked rows, reference exponent and fold count identical");
+    }
+    bool threw = false;
+    try {
+        std::vector<std::uint8_t> s2(34), d2(17);
+        wk::quantizeQ80RowMxfp4(s2.data(), d2.data(), 16);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "q8_0 -> mxfp4: ncols not a multiple of 32 rejected");
+}
+
+// v0252-qwen4-fastmx: the load decision - fast only, WHIRL_FAST_EXPMX=0 off; precise / balance never (their weights as in the file)
+void testFastExpertMx() {
+    namespace nu = whirl::numerics;
+    using V = std::optional<std::string>;
+    check(nu::fastExpertMx(nu::Mode::fast, std::nullopt), "fast expmx: fast default on");
+    check(nu::fastExpertMx(nu::Mode::fast, V("1")) && nu::fastExpertMx(nu::Mode::fast, V("")), "fast expmx: fast, any value but 0 = on");
+    check(!nu::fastExpertMx(nu::Mode::fast, V("0")), "fast expmx: WHIRL_FAST_EXPMX=0 = off (the previous fast load)");
+    for (const nu::Mode m : {nu::Mode::precise, nu::Mode::balance})
+        for (const V& v : {V(), V("1"), V("0")}) check(!nu::fastExpertMx(m, v), "fast expmx: precise / balance never requantize");
+}
+
 }  // namespace
 
 // pre-load VRAM estimate (fit check / server auto-shrink)
@@ -2629,7 +2784,8 @@ void testEnvSnapshot() {
                                      "QSA_SPARSE",  // v0252-qwen4-sparse: Model::load -> q4load::ctxCap (model qwen4_qsa 8d ctxCap keeps the request)
                                      "MOEP_MIXED",  // v0252-qwen4-prefill: tune.cpp numericsTarget -> Target::moe_mxfp4_some (unit testMoepDefault)
                                      "HC_TUNE",  // v0252-qwen4-prefill: Model::hcTuneMats (tune of the HC mixer GEMMs; GPU load only)
-                                     "PLE_THREADS"};  // v0252-qwen4-pleov: Model::load -> ngram::TableSource threads (iso model.ngram fetch_parallel: same bits)
+                                     "PLE_THREADS",  // v0252-qwen4-pleov: Model::load -> ngram::TableSource threads (iso model.ngram fetch_parallel: same bits)
+                                     "FAST_EXPMX"};  // v0252-qwen4-fastmx: Model::load -> numerics::fastExpertMx -> WeightLoader::setExpertMx (unit testFastExpertMx)
     for (const auto& e : names) {
         const bool in_table = std::find(covered.begin(), covered.end(), e.name) != covered.end();
         const bool in_empty = std::find(empty_names.begin(), empty_names.end(), e.name) != empty_names.end();
@@ -3409,6 +3565,7 @@ void testPlanVsLoadOrTune() {
         {"MOEP_MIXED", "tune.cpp numericsTarget -> Target::moe_mxfp4_some: the 8060S moep prefill defaults on a mixed-expert file (v0252-qwen4-prefill), a Target input, no numerics flag"},
         {"HC_TUNE", "loader.cpp Model::hcTuneMats: the HC mixer GEMMs in the prefill GEMM tune (v0252-qwen4-prefill); every tune choice computes the same bits, no numerics flag"},
         {"PLE_THREADS", "loader.cpp Model::load -> ngram::TableSource: host threads of a qwen4exp prefill's n-gram row fetch (v0252-qwen4-pleov); same bits, no numerics flag"},
+        {"FAST_EXPMX", "loader.cpp Model::load -> numerics::fastExpertMx -> WeightLoader::setExpertMx: fast-mode Q8_0 routed experts loaded as MXFP4 (v0252-qwen4-fastmx); the plan sees MXFP4 experts through Target, no numerics flag"},
     };
     for (const auto& e : EnvSnapshot::names()) {
         nu::EnvValues v;
@@ -5305,6 +5462,8 @@ int main(int argc, char** argv) {
     testAllocDrafts();
     testMtpDefaults();
     testMxfp4Repack();
+    testQ80ToMxfp4();  // v0252-qwen4-fastmx
+    testFastExpertMx();  // v0252-qwen4-fastmx
     testLockGpuAbandoned();  // arch025-surv
     // PATH-256 P2 (v0.2.5.1 PLAN V1-22): tune5 cache + copy-only import
     testTuneCacheFileText();

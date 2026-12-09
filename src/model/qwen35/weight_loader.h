@@ -83,6 +83,19 @@ public:
     DevPtr vec(const std::string& name);
     // Routed experts of block il (qwen35moe).
     MoeW moe(std::uint32_t il);
+    // v0252-qwen4-fastmx (PLAN V1-169): when on, moe() loads a Q8_0 routed-expert tensor as MXFP4 (uploadQ80AsMx); set by
+    // Model::load from numerics::fastExpertMx (fast mode, WHIRL_FAST_EXPMX not "0"). Off: every tensor as in the file.
+    void setExpertMx(bool on) { expmx_ = on; }
+    // what the requant did: tensors converted, their file (Q8_0) bytes, the MXFP4 bytes uploaded, host time in ms
+    struct ExpertMxStats {
+        std::uint32_t tensors = 0;
+        std::uint64_t src_bytes = 0, mx_bytes = 0;
+        double ms = 0;
+    };
+    const ExpertMxStats& expertMxStats() const { return expmx_stats_; }
+    // A Q8_0 tensor requantized on the host to GGUF MXFP4 (kernels::quantizeQ80RowMxfp4, ggml's rounding), then repacked
+    // exactly as uploadMx does (kernels::repackMxfp4Row: layout, per-row reference exponent, fold count).
+    DevPtr uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out);
 
     // ---- the bindings of Model::load, in its upload order
     // token_embd (pinned host memory when embd_on_host and allowed), output (else tied to token_embd), output_norm
@@ -117,6 +130,8 @@ private:
     Reader file_;
     std::uint8_t* staging_;
     std::size_t staging_len_;
+    bool expmx_ = false;
+    ExpertMxStats expmx_stats_;
 };
 
 }  // namespace whirl::qwen35

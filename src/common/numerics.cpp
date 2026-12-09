@@ -1036,6 +1036,9 @@ std::uint32_t parseDq4MinKeys(std::string_view s) {
     return v <= 1048576u ? v : 0u;
 }
 
+// v0252-qwen4-fastmx: the load-time Q8_0 -> MXFP4 expert requant (numerics.h)
+bool fastExpertMx(Mode mode, const std::optional<std::string>& env) { return mode == Mode::fast && !(env && *env == "0"); }
+
 // v0252-8sq4: the fallback's load-time decision (numerics.h)
 bool fastKvQ8hMoe(std::uint32_t row, const std::optional<std::string>& env, std::uint32_t ctx) {
     std::uint32_t thr = row;
