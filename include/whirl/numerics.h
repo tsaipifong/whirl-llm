@@ -191,6 +191,10 @@ struct EnvValues {
     // v0252-qwen4-xnhdef (PLAN V1-169): hc_xnh (WHIRL_HC_XNH: "1" forces the HC f16-xn prefill norm on, "0" off, unset / other
     // = the card's per-mode default; balance / fast only, under item h16 - precise never, Plan::ignored notes a value there)
     Raw hc_xnh;
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): hc_dnr (WHIRL_HC_DNR, parseHcDnr: "0" forces the HC down split-K off, "<S>[m|f]"
+    // forces that form, unset / invalid = the card's per-mode default; balance / fast only, under item h16 - precise never,
+    // Plan::ignored notes a value there and an invalid value)
+    Raw hc_dnr;
     // numerics::noteSwitches (k_numerics_switches, same order): recorded as overrides only
     std::array<Raw, 13> switches{};
 
@@ -198,7 +202,7 @@ struct EnvValues {
         const char* name;  // without the WHIRL_ prefix
         Raw EnvValues::* field;
     };
-    static constexpr std::size_t n_fields = 56;  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 57;  // v0252-qwen4-hcdnrdef: + hc_dnr (56 -> 57)  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -352,6 +356,12 @@ struct Target {
     bool k_hc_xnh = false;
     bool hc_xnh_balance = false;
     bool hc_xnh_fast = false;
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): k_hc_dnr = the model has the HC mixer and the code object has hc_lo_ps plus a split-K
+    // HC down kernel (hc_dnr_q8_0 / hc_dnr64_q8_0 / hc_dnr_f16: gfx1201 only); hc_dnr_balance / hc_dnr_fast = parseHcDnr of
+    // device::Profile::hc_dnr_balance / _fast (the card's per-mode default of flag hc_dnr; 0 = off)
+    bool k_hc_dnr = false;
+    std::uint32_t hc_dnr_balance = 0;
+    std::uint32_t hc_dnr_fast = 0;
 };
 
 // ---- v0252-f2: the fast MoE relaxacc arms (the G3a / G4a screen arms) and the shipped default per GPU.
@@ -524,7 +534,8 @@ struct ItemState {
     X(B, attn_sxn, false, "")                                    \
     X(U, moep_guw, 0, "")                                            X(B, moep_dhs, false, "")                                        X(U, moep_dna, 0, "")                                            X(B, moep_fq, false, "")                                         X(B, dq4_order, false, "")                                       X(U, dq4_min_keys, 0, "")                                    \
     X(U, dq4_splits, 0, "")                                          X(U, w4a4_sim, 0, "")         \
-    X(B, hc_xnh, false, "")
+    X(B, hc_xnh, false, "")                                      \
+    X(U, hc_dnr, 0, "")
 
 // v0252-w4a4k2 (PLAN V1-144 K2): Flags::w4a4_sim bits (WHIRL_W4A4_SIM): w = the weights re-quantized per 32 to the int4 grid
 // (MatmulKernels::w4s_dq), a = the activations round-tripped per 32 through int4 with step amax / 7, am = the same with the
@@ -676,6 +687,13 @@ inline constexpr std::uint32_t kDq4SplitsAuto = 65535;
 // 1..256 = that split count; anything else ("x", "257", "-1", " 8", "AUTO") = std::nullopt (fast keeps auto, Plan::ignored
 // notes it)
 std::optional<std::uint32_t> parseDq4Splits(std::string_view s);
+// v0252-qwen4-hcdnrdef (PLAN V1-169): flag hc_dnr = the HC down(/inject) GEMM of a balance / fast prefill mixer as split-K
+// partials + hc_lo_ps (Context::hcDnr, forward/hc.cpp). Code: bits 0..7 = S, the K slices (2 / 4 / 8 / 16; 0 = off),
+// hc_dnr_m64 = hc_dnr64_q8_0 (64 rows per block), hc_dnr_f16 = dequant_f16 into w16 + hc_dnr_f16 (else hc_dnr_q8_0).
+inline constexpr std::uint32_t hc_dnr_m64 = 0x100, hc_dnr_f16 = 0x200;
+// WHIRL_HC_DNR / device::Profile::hc_dnr_* -> "0" or "" = 0 (off), "2" / "4" / "8" / "16" with an optional trailing "m" or
+// "f" = that code (e.g. "2f" = 2 | hc_dnr_f16); anything else ("3", "2x", "f", "32") = std::nullopt (invalid)
+std::optional<std::uint32_t> parseHcDnr(std::string_view s);
 // v0252-8sq4 (fallback): does fast mode on a MoE model take q8h KV at this load (KvCaps::fast_q8h_moe)? row =
 // device::Profile::fast_kv_q8h_moe_ctx (0 off, N = from N tokens of per-request context), env = WHIRL_FAST_KVQ8H (unset = the
 // row; a whole decimal: 0 off, N the same meaning; anything else = the row), ctx = the load's per-request context (0 =

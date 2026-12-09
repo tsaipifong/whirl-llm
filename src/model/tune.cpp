@@ -926,6 +926,12 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.k_hc_xnh = m.cfg.q4.hc_count > 0 && m.k.hc_comb_norm_v4xh != nullptr && (m.k.hc_up_gm2vh_q8_0 != nullptr || m.k.hc_up_gm_q8_0h != nullptr);
     t.hc_xnh_balance = prof.hc_xnh_balance;
     t.hc_xnh_fast = prof.hc_xnh_fast;
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K of a prefill mixer (flag hc_dnr): the model has the HC mixer and
+    // the code object hc_lo_ps plus a split-K kernel (gfx1201); the card's per-mode default (gfx1201 balance "2f")
+    t.k_hc_dnr = m.cfg.q4.hc_count > 0 && m.k.hc_lo_ps != nullptr &&
+                 (m.k.hc_dnr_q8_0 != nullptr || m.k.hc_dnr64_q8_0 != nullptr || m.k.hc_dnr_f16 != nullptr);
+    t.hc_dnr_balance = nu::parseHcDnr(prof.hc_dnr_balance).value_or(0);
+    t.hc_dnr_fast = nu::parseHcDnr(prof.hc_dnr_fast).value_or(0);
     t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
     // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
     // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)

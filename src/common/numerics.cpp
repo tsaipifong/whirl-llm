@@ -250,6 +250,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"W4A4", &S::w4a4},          // v0252-w4a4p (product W4A4 iu4 GEMM, fast opt-in)
         {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
         {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (HC f16-xn prefill norm, per-card per-mode default)
+        {"HC_DNR", &S::hc_dnr},  // v0252-qwen4-hcdnrdef (HC down split-K of a prefill mixer, per-card per-mode default)
     }};
     return t;
 }
@@ -700,6 +701,17 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         const bool def = r.mode == Mode::balance ? t.hc_xnh_balance : t.hc_xnh_fast;
         F.hc_xnh = e.hc_xnh && *e.hc_xnh == "1" ? true : e.hc_xnh && *e.hc_xnh == "0" ? false : def;
     }
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down(/inject) GEMM of a prefill mixer as split-K partials + hc_lo_ps
+    // (Context::hcDnr). Another sum order over K and the f16 xn / f16 weights (item h16, f16 intermediates), so balance / fast
+    // only and only with h16; precise never. Default = the card's per-mode row (device::Profile::hc_dnr_balance / _fast: gfx1201
+    // balance "2f", fast off; gfx1151 off - the screens are in device_profile.h); WHIRL_HC_DNR (parseHcDnr) overrides it:
+    // "0" / "" off, "<S>[m|f]" that form; an invalid value keeps the default (loadOverrides notes it). Needs the HC mixer and a
+    // split-K kernel (Target::k_hc_dnr); Context::hcEnsure still checks the form's own kernels.
+    if (r.mode != Mode::precise && t.k_hc_dnr && r.has(Item::h16)) {
+        const std::uint32_t def = r.mode == Mode::balance ? t.hc_dnr_balance : t.hc_dnr_fast;
+        const std::optional<std::uint32_t> v = e.hc_dnr ? parseHcDnr(*e.hc_dnr) : std::nullopt;
+        F.hc_dnr = v ? *v : def;
+    }
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags
@@ -907,6 +919,15 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
     if (items)
         if (const Raw& v = e.hc_xnh; v && p.mode == Mode::precise)
             p.ignored.push_back(std::format("WHIRL_HC_XNH={} ignored: the HC f16-xn prefill norm is balance / fast only (precise never takes it)", *v));
+    // v0252-qwen4-hcdnrdef: WHIRL_HC_DNR in precise is noted once (the flag stays off: split-K changes the bits); an invalid
+    // value in balance / fast is noted once (the card's default is kept)
+    if (items)
+        if (const Raw& v = e.hc_dnr) {
+            if (p.mode == Mode::precise)
+                p.ignored.push_back(std::format("WHIRL_HC_DNR={} ignored: the HC down split-K is balance / fast only (precise never takes it)", *v));
+            else if (!parseHcDnr(*v))
+                p.ignored.push_back(std::format("WHIRL_HC_DNR={} ignored: not 0 or 2 / 4 / 8 / 16 with an optional m or f (the card's default is kept)", *v));
+        }
     // v0252-attnsx: WHIRL_ATTN_SXN other than "0" outside balance is noted once (it rides on the balance-only attn_sx)
     if (items)
         if (const Raw& v = e.attn_sxn; v && *v != "0" && p.mode != Mode::balance)
@@ -1022,6 +1043,20 @@ std::optional<std::uint32_t> parseLsplit(std::string_view s) {
         v = v * 10 + static_cast<std::uint32_t>(ch - '0');
     }
     if (v <= 4096) return v;
+    return std::nullopt;
+}
+
+// v0252-qwen4-hcdnrdef: WHIRL_HC_DNR / device::Profile::hc_dnr_* values (numerics.h)
+std::optional<std::uint32_t> parseHcDnr(std::string_view s) {
+    if (s.empty() || s == "0") return 0u;
+    std::uint32_t form = 0;
+    if (s.back() == 'm') form = hc_dnr_m64;
+    else if (s.back() == 'f') form = hc_dnr_f16;
+    if (form != 0) s.remove_suffix(1);
+    if (s == "2") return 2u | form;
+    if (s == "4") return 4u | form;
+    if (s == "8") return 8u | form;
+    if (s == "16") return 16u | form;
     return std::nullopt;
 }
 
