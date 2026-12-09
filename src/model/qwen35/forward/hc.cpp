@@ -76,8 +76,9 @@ bool Context::hcDnk(const Mat& dw, u32 n) {
 void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32 n, int op, bool allow_h) {
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
-    // v0252-qwen4-r97up16 (PLAN V1-169): WHIRL_HC_XNH=1 (opt-in; unset / other = the launches below): a gfx1201 balance / fast
-    // prefill norm (rows > small_max, not prec_dec: precise and every decode / verify step keep their kernels) writes res and the
+    // v0252-qwen4-r97up16 (PLAN V1-169): the numerics flag hc_xnh (v0252-qwen4-xnhdef: the card's per-mode default in the plan,
+    // device::Profile::hc_xnh_balance / _fast - gfx1201 balance, gfx1151 fast; WHIRL_HC_XNH=1 / =0 force it on / off; precise
+    // never): a balance / fast prefill norm (rows > small_max, not prec_dec: precise and every decode / verify step keep their kernels) writes res and the
     // grouped norm ONLY as f16 into x16 (hc_comb_norm_v4xh: hc_comb_norm_v4's arithmetic, then (_Float16)), registered as hcb.xn's
     // x16 conversion; hcMixRows then feeds the down(/inject) GEMM from x16 and runs hc_up_gm2vh_q8_0, whose epilogue reads that
     // f16 xn (a mixer whose consumers need the f32 xn recomputes it: hcMixRows). Why: the f32 xn (67 MB at n 2027) plus a separate
@@ -87,11 +88,10 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
     // (kernels/gfx1151/hc_rows2h.hip) and the up kernel hc_up_gm_q8_0h (hc_up_gm_q8_0 reading the f16 xn); gfx1201 keeps
     // hc_up_gm2vh_q8_0. Either up kernel enables the branch (hcMixRows picks the one its up path uses).
     const bool xnh_up = k.hc_up_gm2vh_q8_0 != nullptr || k.hc_up_gm_q8_0h != nullptr;
-    if (hcb.xnh_mode < 0) {
-        const auto v = platform::env::get("WHIRL_HC_XNH");
-        hcb.xnh_mode = (v && *v == "1") ? 1 : 0;
+    if (hcb.xnh_mode < 0) {  // the one log line (the launch below reads the flag itself: a mode change re-plans nf())
+        hcb.xnh_mode = nf().hc_xnh ? 1 : 0;
         if (hcb.xnh_mode > 0)
-            std::fprintf(stderr, "whirl: WHIRL_HC_XNH=1: %s\n",
+            std::fprintf(stderr, "whirl: hc_xnh on: %s\n",
                          k.hc_comb_norm_v4xh == nullptr || !xnh_up ? "hc_comb_norm_v4xh / hc_up_gm2vh_q8_0 not in the code object: f32 xn kept"
                          : k.hc_up_gm2vh_q8_0 != nullptr
                              ? "HC norm keeps xn only as f16 (hc_comb_norm_v4xh + hc_up_gm2vh_q8_0, balance / fast prefill)"
@@ -99,7 +99,7 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
     }
     const u64 count = static_cast<u64>(n) * cfg.q4.hcWidth(E);
     if (gamma != 0) hcb.xn_h = false;
-    if (allow_h && gamma != 0 && hcb.xnh_mode > 0 && k.hc_comb_norm_v4xh != nullptr && xnh_up && n > small_max &&
+    if (allow_h && gamma != 0 && nf().hc_xnh && k.hc_comb_norm_v4xh != nullptr && xnh_up && n > small_max &&
         !nf().prec_dec && E % 4 == 0 && E <= 2048 && count * 2 <= x16_bytes && (x16 & 7) == 0) {
         hip::launch(k.hc_comb_norm_v4xh, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, x16, I(E), I(HC), I(op), cfg.eps);
         x16_src = hcb.xn;

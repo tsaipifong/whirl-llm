@@ -539,6 +539,11 @@ static void testFingerprintCoversBitsKey() {
         t.k_relax_rank = true;  // v0252-f1flip: the one-pass check on both GPUs (device::Profile::relax_rank_check)
         t.k_moe_skip = true;  // v0252-f5: both code objects have the moeskip entry points (WHIRL_MOESKIP changes bitsKey in fast)
         t.k_head_q4k = true;  // v0252-headq: Q6_K head + requant_q6k_q4k (WHIRL_HEADQ changes bitsKey in fast, 8060S dense)
+        // v0252-qwen4-xnhdef: a Qwen4 (HC mixer) target with the f16-xn kernels and the shipped rows (WHIRL_HC_XNH changes
+        // bitsKey in balance / fast; never in precise)
+        t.k_hc_xnh = true;
+        t.hc_xnh_balance = !s8060;
+        t.hc_xnh_fast = s8060;
         return t;
     };
     std::vector<std::string> names;

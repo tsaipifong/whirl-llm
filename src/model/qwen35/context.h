@@ -703,8 +703,8 @@ protected:
         // v0252-qwen4-r97hcupdef, speed_defaults.tsv hc-upepi-gfx1201): where hc_up_gm2_q8_0 runs
         // (64 tokens per block), hc_up_gm2v_q8_0 instead (gfx1201 only; float4 xn / out epilogue through LDS, same per-element math)
         std::int8_t upepi_mode = -1;
-        // v0252-qwen4-r97up16 (PLAN V1-169): -1 read WHIRL_HC_XNH at the first norm launch (opt-in: "1" = on, else off): a gfx1201
-        // balance / fast prefill norm (rows > small_max, not prec_dec) writes res + the f16 xn into x16 only (hc_comb_norm_v4xh, no
+        // v0252-qwen4-r97up16 (PLAN V1-169): -1 read the numerics flag hc_xnh at the first norm launch (v0252-qwen4-xnhdef: the
+        // plan's per-card per-mode default, WHIRL_HC_XNH=1 / =0 force it): a balance / fast prefill norm (rows > small_max, not prec_dec) writes res + the f16 xn into x16 only (hc_comb_norm_v4xh, no
         // f32 xn), the down(/inject) GEMM reads it as its registered x16 input and hc_up_gm2vh_q8_0's epilogue reads it in place
         // of xn. xn_h: the last grouped norm went to x16 only (hcb.xn's f32 rows are stale until a norm writes them again)
         std::int8_t xnh_mode = -1;

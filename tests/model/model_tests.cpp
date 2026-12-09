@@ -2778,6 +2778,7 @@ void testEnvSnapshot() {
                                      "DQ4_ORDER", "DQ4_MINKEYS",  // v0252-8sq4: numerics loadFlags (unit testDq4F8Flags)
                                      "DQ4_SPLITS",  // v0252-8sq5: numerics loadFlags, not in the exec dump (unit testDq4SplitsFlag)
                                      "HEADQ",  // v0252-headq: numerics loadOverrides, not in the exec dump (unit testHeadqPlan)
+                                     "HC_XNH",  // v0252-qwen4-xnhdef: numerics loadFlags, not in the exec dump (unit testHcXnhDefault)
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
                                      "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
@@ -3323,6 +3324,10 @@ nu::Target targetOf(const q::Model& m) {
     t.w4a4_dense_fast_profile = whirl::device::profile(m.arch).w4a4_dense_fast;  // v0252-w4a4def
     t.w4a4_copy_profile = whirl::device::profile(m.arch).w4a4_dense_fast_copy;  // v0252-w4a4vram
     t.attn_pfx_profile = whirl::device::profile(m.arch).attn_pfx_f16r;  // v0252-attnlat
+    // v0252-qwen4-xnhdef (tune.cpp numericsTarget)
+    t.k_hc_xnh = m.cfg.q4.hc_count > 0 && m.k.hc_comb_norm_v4xh != nullptr && (m.k.hc_up_gm2vh_q8_0 != nullptr || m.k.hc_up_gm_q8_0h != nullptr);
+    t.hc_xnh_balance = whirl::device::profile(m.arch).hc_xnh_balance;
+    t.hc_xnh_fast = whirl::device::profile(m.arch).hc_xnh_fast;
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
     t.moep_guw_profile = whirl::device::profile(m.arch).moep_guw;  // v0252-8smoe (B)

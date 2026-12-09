@@ -188,6 +188,9 @@ struct EnvValues {
     // v0252-headq (PLAN V1-143): headq (WHIRL_HEADQ: "0" / "" off, any other value requests the fast item headq, the Q4_K copy
     // of the output head; fast-only through applyFastOnlyOverride - precise / balance: plan untouched, one Plan::ignored note)
     Raw headq;
+    // v0252-qwen4-xnhdef (PLAN V1-169): hc_xnh (WHIRL_HC_XNH: "1" forces the HC f16-xn prefill norm on, "0" off, unset / other
+    // = the card's per-mode default; balance / fast only, under item h16 - precise never, Plan::ignored notes a value there)
+    Raw hc_xnh;
     // numerics::noteSwitches (k_numerics_switches, same order): recorded as overrides only
     std::array<Raw, 13> switches{};
 
@@ -195,7 +198,7 @@ struct EnvValues {
         const char* name;  // without the WHIRL_ prefix
         Raw EnvValues::* field;
     };
-    static constexpr std::size_t n_fields = 55;  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 56;  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -343,6 +346,12 @@ struct Target {
     // v0252-qwen4-ngram: the model has a PLE n-gram table (Qwen4 cfg.q4.ple) / the 4-bit table file was given (--ngram-fast)
     bool ple = false;
     bool ngram_q4_file = false;
+    // v0252-qwen4-xnhdef (PLAN V1-169): k_hc_xnh = the model has the HC mixer (cfg.q4.hc_count > 0) and the code object has
+    // hc_comb_norm_v4xh plus an f16-xn up kernel (hc_up_gm2vh_q8_0 or hc_up_gm_q8_0h); hc_xnh_balance / hc_xnh_fast =
+    // device::Profile::hc_xnh_balance / _fast (the card's per-mode default of flag hc_xnh)
+    bool k_hc_xnh = false;
+    bool hc_xnh_balance = false;
+    bool hc_xnh_fast = false;
 };
 
 // ---- v0252-f2: the fast MoE relaxacc arms (the G3a / G4a screen arms) and the shipped default per GPU.
@@ -514,7 +523,8 @@ struct ItemState {
     X(B, attn_i4pf, false, "")                                       X(B, attn_pfx, false, "")                                    \
     X(B, attn_sxn, false, "")                                    \
     X(U, moep_guw, 0, "")                                            X(B, moep_dhs, false, "")                                        X(U, moep_dna, 0, "")                                            X(B, moep_fq, false, "")                                         X(B, dq4_order, false, "")                                       X(U, dq4_min_keys, 0, "")                                    \
-    X(U, dq4_splits, 0, "")                                          X(U, w4a4_sim, 0, "")
+    X(U, dq4_splits, 0, "")                                          X(U, w4a4_sim, 0, "")         \
+    X(B, hc_xnh, false, "")
 
 // v0252-w4a4k2 (PLAN V1-144 K2): Flags::w4a4_sim bits (WHIRL_W4A4_SIM): w = the weights re-quantized per 32 to the int4 grid
 // (MatmulKernels::w4s_dq), a = the activations round-tripped per 32 through int4 with step amax / 7, am = the same with the

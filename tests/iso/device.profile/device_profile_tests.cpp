@@ -38,7 +38,9 @@ void testProfiles() {
     CHECK(!a.attn_sx_balance && b.attn_sx_balance);
     // v0252-qwen4-pleov: the PLE host-part overlap (WHIRL_PLE_EARLY / WHIRL_PLE_WARM unset) is on for gfx1201 (KEEP) and off
     // for gfx1151 (OPEN)
-    CHECK(a.ple_overlap && !b.ple_overlap);  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
+    CHECK(a.ple_overlap && !b.ple_overlap);
+    // v0252-qwen4-xnhdef (PLAN V1-169): the HC f16-xn prefill norm: gfx1201 balance on / fast off, gfx1151 balance off / fast on
+    CHECK(a.hc_xnh_balance && !a.hc_xnh_fast && !b.hc_xnh_balance && b.hc_xnh_fast);  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
     // v0252-swattn (PLAN V1-148): the dense model (Swift) takes attn_sx in balance by default on the 8060S too (screen swattn-sx
     // KEEP, pp98304 +0.53 % +-0.38); the gfx1201 object has no attn_sx (WHIRL_ATTN_SX=0 = attn_prefill_wmma)
     CHECK(!a.attn_sx_dense && b.attn_sx_dense);
