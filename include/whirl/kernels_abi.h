@@ -854,6 +854,10 @@ struct MoeKernels {
     F moe_gu_mxw{}, moe_down_mxw{};
     F gemm8_moe{}, gemm8_moe32{}, gemm8_moeh{}, gemm8_moe32h{}, moe_gather_fp8{};
     F gemm8r_moe{}, gemm8r_moe32{}, gemm8r_moeh{}, gemm8r_moe32h{};  // optional
+    // v0252-qwen4-r97moe (measurement only): timing probe twins g8prb_<P> of gemm8r_moeh (same arguments and grid), present
+    // only in a scratch code object built with -DWHIRL_G8_PROBES; used under WHIRL_Q4PROF=1 WHIRL_G8P_PROBE=1
+    static constexpr int kG8Prb[7] = {0, 1, 2, 3, 35, 192, 195};
+    F g8prb[7]{}, g8prbf[7]{};  // f16-output twins (gemm8r_moeh), f32-output twins (gemm8r_moe)
     F gemmr_moegu{}, gemmr_moegu32{}, gemmr_moedn{}, gemmr_moedn32{};  // optional (MXFP4, f16 activations)
     // v0252-qwen4-shared c1 (optional, gfx1201): the Q8_0 twins of the four above (same arguments, grids and values as
     // gemm_moe[32]_q8_0 + moe_act_f16); taken for Q8_0 experts when MoeFlags::moe_rq8 (WHIRL_MOER_Q8)

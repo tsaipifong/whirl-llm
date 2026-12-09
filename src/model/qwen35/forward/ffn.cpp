@@ -360,15 +360,49 @@ void Context::moeBlock(DevPtr post_norm, const Mat& sg, const Mat& su, const Mat
         hip::launch(k.moe_gather_fp8, D(pairs), D(256), 0, stream, h, moe_perm, moe_x16, moe_sx, I(E), I(K));
         mark(OpClass::misc);
         q4prof::moeSub(stream, q4prof::moe_route);
+        // v0252-qwen4-r97moe (measurement only, WHIRL_Q4PROF=1 WHIRL_G8P_PROBE=1, a scratch code object with g8prb_*): the
+        // product launches timed alone, the probe twins next to them writing moe_yd (the product down overwrites it after)
+        const bool g8p = q4prof::probeOn() && pl.fgu == k.gemm8r_moeh && (pl.fdn == k.gemm8r_moeh || pl.fdn == k.gemm8r_moe) && k.g8prb[0] != nullptr;
+        const hip::Function* dnPrb = pl.fdn == k.gemm8r_moe ? k.g8prbf : k.g8prb;  // the down twin with the product's epilogue
+        if (g8p) {
+            hip::streamSync(stream);
+            std::int32_t nt = 0;
+            hip::download(&nt, moe_ntiles, 4);
+            std::vector<std::int32_t> tl(static_cast<std::size_t>(std::max(nt, 0)) * 4 + 4);
+            if (nt > 0) hip::download(tl.data(), moe_tiles, static_cast<std::size_t>(nt) * 16);
+            q4prof::g8Tiles(tl.data(), nt, static_cast<int>(R));
+            q4prof::g8().layers++;
+            q4prof::g8().rows += n;
+        }
         // row-block-fast variants (same outputs): 1-D grid, the blocks sharing a tile's rows together
-        hip::launch(pl.fgu, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.up.ptr, mo.gate.row_bytes, mo.gate.ref, mo.up.ref, I(F), moe_x16, moe_sx,
-                    moe_yg, moe_yu, I(E), moe_tiles, moe_ntiles);
+        const auto guLaunch = [&](hip::Function f, DevPtr y1, DevPtr y2) {
+            hip::launch(f, pl.gu_pgrid, D(256), 0, stream, mo.gate.ptr, mo.up.ptr, mo.gate.row_bytes, mo.gate.ref, mo.up.ref, I(F), moe_x16, moe_sx, y1,
+                        y2, I(E), moe_tiles, moe_ntiles);
+        };
+        const auto dnLaunch = [&](hip::Function f) {
+            hip::launch(f, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, DevPtr{0}, mo.down.row_bytes, mo.down.ref, DevPtr{0}, I(E), moe_x16, moe_sx,
+                        moe_yd, DevPtr{0}, I(F), moe_tiles, moe_ntiles);
+        };
+        if (g8p) {
+            q4prof::g8().real[0] += q4prof::g8Time(stream, [&] { guLaunch(pl.fgu, moe_yg, moe_yu); });
+            for (int i = 0; i < 7; ++i)
+                if (k.g8prb[i] != nullptr)
+                    q4prof::g8().prb[0][i] +=
+                        q4prof::g8Time(stream, [&] { guLaunch(k.g8prb[i], moe_yd, moe_yd + static_cast<u64>(pairs) * F * 2); });
+        } else {
+            guLaunch(pl.fgu, moe_yg, moe_yu);
+        }
         mark(OpClass::matmul);
         hip::launch(k.silu_mul_x8h, D(pairs), D(256), 0, stream, moe_yg, moe_yu, moe_x16, moe_sx, I(F));
         mark(OpClass::misc);
         q4prof::moeSub(stream, q4prof::moe_gu);
-        hip::launch(pl.fdn, pl.dn_pgrid, D(256), 0, stream, mo.down.ptr, DevPtr{0}, mo.down.row_bytes, mo.down.ref, DevPtr{0}, I(E), moe_x16, moe_sx,
-                    moe_yd, DevPtr{0}, I(F), moe_tiles, moe_ntiles);
+        if (g8p) {
+            for (int i = 0; i < 7; ++i)
+                if (dnPrb[i] != nullptr) q4prof::g8().prb[1][i] += q4prof::g8Time(stream, [&] { dnLaunch(dnPrb[i]); });
+            q4prof::g8().real[1] += q4prof::g8Time(stream, [&] { dnLaunch(pl.fdn); });
+        } else {
+            dnLaunch(pl.fdn);
+        }
         mark(OpClass::matmul);
     } else if (pl.kind == ops::MoePrefillKind::fused_gu) {
         // Radeon 8060S: gate + up + SwiGLU in one grouped GEMM over 64-token tiles (A, f16,
