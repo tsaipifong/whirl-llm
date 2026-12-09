@@ -98,6 +98,9 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.w4a4_copy_profile = c.prof.w4a4_dense_fast_copy;
     t.attn_pfx_profile = c.prof.attn_pfx_f16r;  // v0252-attnlat (tune.cpp numericsTarget)
     t.attn_sxn_profile = c.prof.attn_sx_nosel;  // v0252-attnsx (tune.cpp numericsTarget)
+    // v0252-qwen4-xnhdef (tune.cpp numericsTarget): Swift / Ornith have no HC mixer (k_hc_xnh false); the rows as shipped
+    t.hc_xnh_balance = c.prof.hc_xnh_balance;
+    t.hc_xnh_fast = c.prof.hc_xnh_fast;
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -911,6 +914,7 @@ void testFastOnlyOverrides() {
         // v0252-attnsx: attn_sxn<NP>, bit-identical to attn_sx<NP> (kt SXNINV rows), rides on the balance-only attn_sx (testAttnSxnFlag)
         {"ATTN_SXN", 'B'},
         {"HEADQ", 'F'},  // v0252-headq: Q4_K copy of the output head, fast only (applyFastOnlyOverride; testHeadqPlan)
+        {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
     };
     for (const auto& e : nu::EnvValues::names()) NCHECK(k_class.count(e.name) == 1, "FO-4: WHIRL_{} has no override class", e.name);
     // v0251-a6port: WHIRL_GEMV_K (EnvSnapshot, config.cpp) is class B (every gemvk variant bitwise == gemvq). FO-3
@@ -3207,6 +3211,59 @@ static void testNgram4Plan() {
             }
 }
 
+// v0252-qwen4-xnhdef (PLAN V1-169): the per-card per-mode default of flag hc_xnh (the HC mixer norm of a prefill keeps xn only
+// as f16). X1 the four defaults on a Qwen4 (HC) target: gfx1201 balance on / fast off, gfx1151 balance off / fast on; precise
+// never. X2 WHIRL_HC_XNH=1 forces it on in balance / fast on both cards, =0 off; other values keep the default; in precise any
+// value is ignored with one note and the plan is the plain precise plan (bitsKey, flags). X3 without the HC mixer / kernels
+// (Swift, Ornith) the flag stays off in every mode whatever the value. X4 not without item h16 (balance:-h16 style lists).
+static void testHcXnhDefault() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("HC_XNH") = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::EnvValues{}.find("HC_XNH") != nullptr, "X0 env field");
+    for (const CardFake& c : k_cards) {
+        const bool s8 = c.prof.numerics_8060s;
+        nu::Target t = target(c, "moe", false);
+        t.k_hc_xnh = true;  // a Qwen4 (HC mixer) model on a code object with the f16-xn kernels
+        // X1
+        NCHECK(c.prof.hc_xnh_balance == !s8 && c.prof.hc_xnh_fast == s8, "X1 {}: the profile rows", c.name);
+        NCHECK(!pl(t, "precise", nullptr).flags.hc_xnh, "X1 {} precise: on by default", c.name);
+        NCHECK(pl(t, "balance", nullptr).flags.hc_xnh == !s8, "X1 {} balance default", c.name);
+        NCHECK(pl(t, "fast", nullptr).flags.hc_xnh == s8, "X1 {} fast default", c.name);
+        // X2
+        for (const char* mode : {"balance", "fast"}) {
+            const nu::Plan d = pl(t, mode, nullptr), on = pl(t, mode, "1"), off = pl(t, mode, "0"), other = pl(t, mode, "2");
+            NCHECK(on.flags.hc_xnh && !off.flags.hc_xnh, "X2 {} {}: =1 on / =0 off", c.name, mode);
+            NCHECK(other.flags == d.flags && other.bitsKey() == d.bitsKey(), "X2 {} {}: other value != default", c.name, mode);
+            NCHECK(on.ignored.empty() && off.ignored.empty(), "X2 {} {}: a note in balance / fast", c.name, mode);
+            NCHECK((on.bitsKey() != off.bitsKey()) && on.bitsKey().find("hc_xnh=1;") != std::string::npos, "X2 {} {}: not in bitsKey", c.name, mode);
+        }
+        const nu::Plan p0 = pl(t, "precise", nullptr);
+        for (const char* v : {"1", "0"}) {
+            const nu::Plan p = pl(t, "precise", v);
+            NCHECK(!p.flags.hc_xnh && p.flags == p0.flags && p.bitsKey() == p0.bitsKey(), "X2 {} precise WHIRL_HC_XNH={} changed the plan", c.name, v);
+            NCHECK(p.ignored.size() == 1 && p.ignored[0].find("WHIRL_HC_XNH=") == 0, "X2 {} precise WHIRL_HC_XNH={}: one note", c.name, v);
+        }
+        NCHECK(p0.bitsKey().find("hc_xnh=0;") != std::string::npos, "X2 {} precise bitsKey hc_xnh=0", c.name);
+        // X3
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"})
+                for (const char* v : {static_cast<const char*>(nullptr), "1"}) {
+                    const nu::Target tn = target(c, model, false);
+                    NCHECK(!pl(tn, mode, v).flags.hc_xnh, "X3 {} {} {}: on without the HC mixer", c.name, model, mode);
+                }
+        // X4
+        nu::Target tu = t;
+        nu::Request rb = nu::parseMode("balance:fp8,moefp8", "t");
+        rb.load_overrides = true;
+        *rb.env.find("HC_XNH") = "1";
+        NCHECK(!rb.has(nu::Item::h16) && !nu::plan(rb, tu).flags.hc_xnh, "X4 {}: on without item h16", c.name);
+    }
+}
+
 void testNumericsPlan(int& pass, int& fail) {
     testPlanTable();
     testApplyFrontEqualsPlan();  // arch025-N2b (replaces testUnwiredCallerUnchanged: no caller passes Target::gdn_strix now)
@@ -3247,6 +3304,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testGemvhGrpDefault();  // v0252-8sdec (fails to build before the change: no gemvh_grp)
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
+    testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
     testNgram4Plan();  // v0252-qwen4-ngram (fails to build before the change: no Item::ngram4 / NgramPrec / Target::ple)
     pass += g_p;
     fail += g_f;

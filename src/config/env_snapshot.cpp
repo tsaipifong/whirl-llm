@@ -106,6 +106,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"HC_TUNE", &S::hc_tune},  // v0252-qwen4-prefill (loader.cpp Model::hcTuneMats: the HC mixer GEMMs tuned)
     {"PLE_THREADS", &S::ple_threads},  // v0252-qwen4-pleov (loader.cpp Model::load: host threads of the n-gram row fetch)
     {"FAST_EXPMX", &S::fast_expmx},  // v0252-qwen4-fastmx (loader.cpp Model::load: fast Q8_0 experts -> MXFP4 at load)
+    {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (numerics loadFlags: HC f16-xn prefill norm, per-card per-mode default)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

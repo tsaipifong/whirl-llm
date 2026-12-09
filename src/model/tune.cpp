@@ -921,6 +921,11 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.attn_sxn_profile = prof.attn_sx_nosel;  // v0252-attnsx: attn_sxn<NP> for attn_sx<NP> (flag attn_sxn; the 8060S default since round 5)
     t.attn_pfx_profile = prof.attn_pfx_f16r;  // v0252-attnlat: the one-clause f16 prefill attention (flag attn_pfx, opt-in)
     t.attn_i4pf_profile = prof.attn_i4_qlds_pf;  // v0252-8sattn3: its Q-in-LDS + prefetch form (flag attn_i4pf, opt-in)
+    // v0252-qwen4-xnhdef (PLAN V1-169): the HC f16-xn prefill norm (flag hc_xnh): the model has the HC mixer and the code object
+    // the f16-xn norm + up kernels; the card's per-mode default (gfx1201 balance, gfx1151 fast)
+    t.k_hc_xnh = m.cfg.q4.hc_count > 0 && m.k.hc_comb_norm_v4xh != nullptr && (m.k.hc_up_gm2vh_q8_0 != nullptr || m.k.hc_up_gm_q8_0h != nullptr);
+    t.hc_xnh_balance = prof.hc_xnh_balance;
+    t.hc_xnh_fast = prof.hc_xnh_fast;
     t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
     // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
     // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)

@@ -288,6 +288,14 @@ struct Profile {
     // screen ovw on top of 8 fetch threads: balance 2k +4.00 % +-0.84, fast 2k +3.59 % +-3.05, fast 8k +0.89 % +-0.70, balance
     // 8k +0.60 % +-0.84 OPEN, no loss); off for gfx1151 (all four cells OPEN, on the re-test list)
     bool ple_overlap;
+    // v0252-qwen4-xnhdef (PLAN V1-169): the per-mode default of the HC mixer norm keeping xn only as f16 in a prefill
+    // (hc_comb_norm_v4xh + the f16-xn up kernel; numerics::Target::hc_xnh_balance / _fast -> flag hc_xnh under the balance item
+    // h16, f16 intermediates; precise never). WHIRL_HC_XNH=1 / =0 force it on / off (balance / fast). Screens (ADR-0019, paired
+    // change +- 95 %): gfx1201 balance pp 2k +2.66 % +-0.60, 8k +0.30 % +-0.22 GAIN -> on; gfx1201 fast tg 2k -0.38 % +-0.34
+    // LOSS -> off; gfx1151 fast pp 2k +4.55 % +-1.84, tg 2k +0.73 % +-0.68 GAIN (8k OPEN) -> on; gfx1151 balance 2k +3.33 % +-3.80,
+    // 8k +0.33 % +-0.47 OPEN -> off until proven (progress/v0252-qwen4-r97up16 / -xnh8s / -xnhdef HANDOFFs)
+    bool hc_xnh_balance;
+    bool hc_xnh_fast;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -382,6 +390,8 @@ inline constexpr Profile k_profile_gfx1201{
     .moep_fq = false,
     .vision_attn_threads = 128,
     .ple_overlap = true,  // v0252-qwen4-pleov: R9700 KEEP (see the field)
+    .hc_xnh_balance = true,  // v0252-qwen4-xnhdef: balance pp 2k +2.66 % +-0.60 GAIN (see the field)
+    .hc_xnh_fast = false,    // v0252-qwen4-xnhdef: fast tg 2k -0.38 % +-0.34 LOSS
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -543,6 +553,8 @@ inline constexpr Profile k_profile_gfx1151{
     .moep_fq = true,   // E (every mode): WHIRL_MOEP_FQ=0 turns it off
     .vision_attn_threads = 256,
     .ple_overlap = false,  // v0252-qwen4-pleov: 8060S OPEN, re-test list
+    .hc_xnh_balance = false,  // v0252-qwen4-xnhdef: balance 2k +3.33 % +-3.80 OPEN, off until proven
+    .hc_xnh_fast = true,      // v0252-qwen4-xnhdef: fast pp 2k +4.55 % +-1.84 GAIN (see the field)
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

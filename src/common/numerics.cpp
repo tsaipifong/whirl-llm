@@ -249,6 +249,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"W4A4_SIM", &S::w4a4_sim},  // v0252-w4a4k2 (W4A4 fake-quant research arm)
         {"W4A4", &S::w4a4},          // v0252-w4a4p (product W4A4 iu4 GEMM, fast opt-in)
         {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
+        {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (HC f16-xn prefill norm, per-card per-mode default)
     }};
     return t;
 }
@@ -690,6 +691,15 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // where attn_sx is on (balance, gfx1151 row). The card's row (device::Profile::attn_sx_nosel: on in the gfx1151 row since round 5),
     // then WHIRL_ATTN_SXN ("0" / "" off, any other value on). ops::attnSxFor still needs the attn_sxn kernel of that NP.
     if (F.attn_sx) F.attn_sxn = e.attn_sxn ? !e.attn_sxn->empty() && *e.attn_sxn != "0" : t.attn_sxn_profile;
+    // v0252-qwen4-xnhdef (PLAN V1-169): the HC mixer norm of a prefill keeps xn only as f16 (hc_comb_norm_v4xh + the f16-xn up
+    // kernel; Context::hcNormLaunch). xn as an f16 intermediate = the balance item h16, so balance / fast only and only with
+    // h16; precise never. Default = the card's per-mode row (device::Profile::hc_xnh_balance / _fast: gfx1201 balance on /
+    // fast off, gfx1151 balance off / fast on - the screens are in device_profile.h); WHIRL_HC_XNH=1 forces it on, =0 off,
+    // any other value keeps the default. Needs the HC mixer and the kernels (Target::k_hc_xnh).
+    if (r.mode != Mode::precise && t.k_hc_xnh && r.has(Item::h16)) {
+        const bool def = r.mode == Mode::balance ? t.hc_xnh_balance : t.hc_xnh_fast;
+        F.hc_xnh = e.hc_xnh && *e.hc_xnh == "1" ? true : e.hc_xnh && *e.hc_xnh == "0" ? false : def;
+    }
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags
@@ -893,6 +903,10 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
         if (const Raw& v = e.attn_i4pf; v && *v != "0" && p.mode != Mode::fast)
             p.ignored.push_back(std::format("WHIRL_ATTN_I4PF={} ignored: the int4 Q.K^T prefill attention is fast-only ({} never takes it)", *v,
                                             modeName(p.mode)));
+    // v0252-qwen4-xnhdef: WHIRL_HC_XNH in precise is noted once (the flag stays off: f16 xn changes the bits)
+    if (items)
+        if (const Raw& v = e.hc_xnh; v && p.mode == Mode::precise)
+            p.ignored.push_back(std::format("WHIRL_HC_XNH={} ignored: the HC f16-xn prefill norm is balance / fast only (precise never takes it)", *v));
     // v0252-attnsx: WHIRL_ATTN_SXN other than "0" outside balance is noted once (it rides on the balance-only attn_sx)
     if (items)
         if (const Raw& v = e.attn_sxn; v && *v != "0" && p.mode != Mode::balance)
