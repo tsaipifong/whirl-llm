@@ -40,7 +40,10 @@ void testProfiles() {
     // for gfx1151 (OPEN)
     CHECK(a.ple_overlap && !b.ple_overlap);
     // v0252-qwen4-xnhdef (PLAN V1-169): the HC f16-xn prefill norm: gfx1201 balance on / fast off, gfx1151 balance off / fast on
-    CHECK(a.hc_xnh_balance && !a.hc_xnh_fast && !b.hc_xnh_balance && b.hc_xnh_fast);  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
+    CHECK(a.hc_xnh_balance && !a.hc_xnh_fast && !b.hc_xnh_balance && b.hc_xnh_fast);
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off
+    CHECK(std::string_view(a.hc_dnr_balance) == "2f" && std::string_view(a.hc_dnr_fast) == "0" &&
+          std::string_view(b.hc_dnr_balance) == "0" && std::string_view(b.hc_dnr_fast) == "0");  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
     // v0252-swattn (PLAN V1-148): the dense model (Swift) takes attn_sx in balance by default on the 8060S too (screen swattn-sx
     // KEEP, pp98304 +0.53 % +-0.38); the gfx1201 object has no attn_sx (WHIRL_ATTN_SX=0 = attn_prefill_wmma)
     CHECK(!a.attn_sx_dense && b.attn_sx_dense);

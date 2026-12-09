@@ -210,7 +210,10 @@ void testProfiles() {
     CHECK(!a.attn_pfx_f16r && !b.attn_pfx_f16r);  // v0252-attnlat: opt-in on both rows (WHIRL_ATTN_PFX=1)
     CHECK(a.gemm_tail && !b.gemm_tail);
     // v0252-qwen4-xnhdef (PLAN V1-169): the HC f16-xn prefill norm: gfx1201 balance on / fast off, gfx1151 balance off / fast on
-    CHECK(a.hc_xnh_balance && !a.hc_xnh_fast && !b.hc_xnh_balance && b.hc_xnh_fast);  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)
+    CHECK(a.hc_xnh_balance && !a.hc_xnh_fast && !b.hc_xnh_balance && b.hc_xnh_fast);
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off
+    CHECK(std::string_view(a.hc_dnr_balance) == "2f" && std::string_view(a.hc_dnr_fast) == "0" &&
+          std::string_view(b.hc_dnr_balance) == "0" && std::string_view(b.hc_dnr_fast) == "0");  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)
     // v0252-8smoe (A, PLAN V1-95): the 8060S fast moeskip MoE prefill combine = 5 (atomic scatter); the R9700 keeps its rule
     CHECK(a.moep_comb_fast_skip == 0 && b.moep_comb_fast_skip == 5);
     // v0252-8smoe (B, PLAN V1-147): the routing-aware wide moep gate + up tile is opt-in on both cards (v0252-8sopen: screen

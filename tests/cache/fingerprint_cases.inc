@@ -544,6 +544,11 @@ static void testFingerprintCoversBitsKey() {
         t.k_hc_xnh = true;
         t.hc_xnh_balance = !s8060;
         t.hc_xnh_fast = s8060;
+        // v0252-qwen4-hcdnrdef: the split-K HC down kernels and the shipped rows (gfx1201 balance "2f"; WHIRL_HC_DNR changes
+        // bitsKey in balance / fast; never in precise)
+        t.k_hc_dnr = true;
+        t.hc_dnr_balance = s8060 ? 0u : (2u | nu::hc_dnr_f16);
+        t.hc_dnr_fast = 0u;
         return t;
     };
     std::vector<std::string> names;

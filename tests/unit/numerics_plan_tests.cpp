@@ -101,6 +101,9 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     // v0252-qwen4-xnhdef (tune.cpp numericsTarget): Swift / Ornith have no HC mixer (k_hc_xnh false); the rows as shipped
     t.hc_xnh_balance = c.prof.hc_xnh_balance;
     t.hc_xnh_fast = c.prof.hc_xnh_fast;
+    // v0252-qwen4-hcdnrdef (tune.cpp numericsTarget): no HC mixer here either (k_hc_dnr false); the rows as shipped
+    t.hc_dnr_balance = nu::parseHcDnr(c.prof.hc_dnr_balance).value_or(0);
+    t.hc_dnr_fast = nu::parseHcDnr(c.prof.hc_dnr_fast).value_or(0);
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -915,6 +918,7 @@ void testFastOnlyOverrides() {
         {"ATTN_SXN", 'B'},
         {"HEADQ", 'F'},  // v0252-headq: Q4_K copy of the output head, fast only (applyFastOnlyOverride; testHeadqPlan)
         {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
+        {"HC_DNR", 'L'},  // v0252-qwen4-hcdnrdef: HC down split-K (another K sum order, item h16), balance / fast (testHcDnrDefault)
     };
     for (const auto& e : nu::EnvValues::names()) NCHECK(k_class.count(e.name) == 1, "FO-4: WHIRL_{} has no override class", e.name);
     // v0251-a6port: WHIRL_GEMV_K (EnvSnapshot, config.cpp) is class B (every gemvk variant bitwise == gemvq). FO-3
@@ -3264,6 +3268,68 @@ static void testHcXnhDefault() {
     }
 }
 
+// v0252-qwen4-hcdnrdef (PLAN V1-169): the per-card per-mode default of flag hc_dnr (the HC down(/inject) GEMM of a prefill
+// mixer as split-K partials + hc_lo_ps). D0 parseHcDnr. D1 the defaults on a Qwen4 (HC) target with the split-K kernels:
+// gfx1201 balance = "2f" (2 | hc_dnr_f16), gfx1201 fast off, gfx1151 off in both modes, precise never. D2 WHIRL_HC_DNR
+// overrides in balance / fast on both cards: "0" off, "4m" / "2" / "16f" that code; an invalid value keeps the default with
+// one note; in precise any value is ignored with one note and the plan is the plain precise plan (flags, bitsKey). D3 without
+// the HC mixer / kernels (Swift, Ornith; the gfx1151 object) the flag stays off whatever the value. D4 not without item h16.
+static void testHcDnrDefault() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("HC_DNR") = std::string(v);
+        return nu::plan(r, t);
+    };
+    const std::uint32_t f2 = 2u | nu::hc_dnr_f16;
+    // D0
+    NCHECK(nu::EnvValues{}.find("HC_DNR") != nullptr, "D0 env field");
+    NCHECK(nu::parseHcDnr("0") == 0u && nu::parseHcDnr("") == 0u, "D0 off");
+    NCHECK(nu::parseHcDnr("2f") == f2 && nu::parseHcDnr("4m") == (4u | nu::hc_dnr_m64) && nu::parseHcDnr("16") == 16u, "D0 forms");
+    for (const char* bad : {"3", "2x", "f", "m", "32", "2fm", " 2", "auto"}) NCHECK(!nu::parseHcDnr(bad), "D0 '{}' accepted", bad);
+    for (const CardFake& c : k_cards) {
+        const bool s8 = c.prof.numerics_8060s;
+        nu::Target t = target(c, "moe", false);
+        t.k_hc_dnr = true;  // a Qwen4 (HC mixer) model on a code object with the split-K kernels (forces gfx1151 too: rule check)
+        // D1
+        NCHECK(nu::parseHcDnr(c.prof.hc_dnr_balance) == (s8 ? 0u : f2) && nu::parseHcDnr(c.prof.hc_dnr_fast) == 0u, "D1 {}: the profile rows", c.name);
+        NCHECK(pl(t, "precise", nullptr).flags.hc_dnr == 0u, "D1 {} precise: on by default", c.name);
+        NCHECK(pl(t, "balance", nullptr).flags.hc_dnr == (s8 ? 0u : f2), "D1 {} balance default", c.name);
+        NCHECK(pl(t, "fast", nullptr).flags.hc_dnr == 0u, "D1 {} fast default", c.name);
+        // D2
+        for (const char* mode : {"balance", "fast"}) {
+            const nu::Plan d = pl(t, mode, nullptr), off = pl(t, mode, "0"), m4 = pl(t, mode, "4m"), two = pl(t, mode, "2"),
+                           f16 = pl(t, mode, "16f"), bad = pl(t, mode, "3");
+            NCHECK(off.flags.hc_dnr == 0u && m4.flags.hc_dnr == (4u | nu::hc_dnr_m64) && two.flags.hc_dnr == 2u &&
+                       f16.flags.hc_dnr == (16u | nu::hc_dnr_f16),
+                   "D2 {} {}: the value does not override", c.name, mode);
+            NCHECK(off.ignored.empty() && m4.ignored.empty() && two.ignored.empty(), "D2 {} {}: a note for a valid value", c.name, mode);
+            NCHECK(bad.flags == d.flags && bad.bitsKey() == d.bitsKey(), "D2 {} {}: an invalid value changed the default", c.name, mode);
+            NCHECK(bad.ignored.size() == 1 && bad.ignored[0].find("WHIRL_HC_DNR=3") == 0, "D2 {} {}: invalid value not noted", c.name, mode);
+            NCHECK(m4.bitsKey() != off.bitsKey() && off.bitsKey().find("hc_dnr=0;") != std::string::npos, "D2 {} {}: not in bitsKey", c.name, mode);
+        }
+        const nu::Plan p0 = pl(t, "precise", nullptr);
+        for (const char* v : {"2f", "4m", "0"}) {
+            const nu::Plan p = pl(t, "precise", v);
+            NCHECK(p.flags.hc_dnr == 0u && p.flags == p0.flags && p.bitsKey() == p0.bitsKey(), "D2 {} precise WHIRL_HC_DNR={} changed the plan", c.name, v);
+            NCHECK(p.ignored.size() == 1 && p.ignored[0].find("WHIRL_HC_DNR=") == 0, "D2 {} precise WHIRL_HC_DNR={}: one note", c.name, v);
+        }
+        NCHECK(p0.bitsKey().find("hc_dnr=0;") != std::string::npos, "D2 {} precise bitsKey hc_dnr=0", c.name);
+        // D3: no HC mixer / no split-K kernel (the real gfx1151 object: k_hc_dnr false)
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"})
+                for (const char* v : {static_cast<const char*>(nullptr), "2f", "4m"}) {
+                    const nu::Target tn = target(c, model, false);
+                    NCHECK(pl(tn, mode, v).flags.hc_dnr == 0u, "D3 {} {} {}: on without the HC mixer / kernels", c.name, model, mode);
+                }
+        // D4
+        nu::Request rb = nu::parseMode("balance:fp8,moefp8", "t");
+        rb.load_overrides = true;
+        *rb.env.find("HC_DNR") = "2f";
+        NCHECK(!rb.has(nu::Item::h16) && nu::plan(rb, t).flags.hc_dnr == 0u, "D4 {}: on without item h16", c.name);
+    }
+}
+
 void testNumericsPlan(int& pass, int& fail) {
     testPlanTable();
     testApplyFrontEqualsPlan();  // arch025-N2b (replaces testUnwiredCallerUnchanged: no caller passes Target::gdn_strix now)
@@ -3305,6 +3371,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
+    testHcDnrDefault();  // v0252-qwen4-hcdnrdef (fails to build before the change: no Flags::hc_dnr / parseHcDnr / Target::k_hc_dnr)
     testNgram4Plan();  // v0252-qwen4-ngram (fails to build before the change: no Item::ngram4 / NgramPrec / Target::ple)
     pass += g_p;
     fail += g_f;

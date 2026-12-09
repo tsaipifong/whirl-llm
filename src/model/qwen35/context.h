@@ -694,6 +694,8 @@ protected:
         // never precise). dnp: [hc_dnk_splits][max_batch][<= 272] f32, allocated by hcEnsure when the kernels exist.
         std::int8_t dnk_mode = -1;
         DevPtr dnp = 0;
+        // v0252-qwen4-hcdnrdef: -1 read the numerics flag hc_dnr at hcEnsure (the plan's per-card per-mode default: gfx1201
+        // balance "2f"; WHIRL_HC_DNR overrides it, numerics::parseHcDnr). Form of the value:
         // v0252-qwen4-r97hcdn / -r97hcgap (PLAN V1-169): -1 read WHIRL_HC_DNR at hcEnsure (opt-in; unset / "0" off; "2" / "4" / "8" /
         // "16" = that many K slices with hc_dnr_q8_0, a trailing "m" = hc_dnr64_q8_0): a balance / fast prefill (rows > small_max, not
         // prec_dec) runs the down(/inject) GEMM as split-K partials into dnrp + hc_lo_ps (another sum order: never precise; gfx1201

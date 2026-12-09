@@ -296,6 +296,14 @@ struct Profile {
     // 8k +0.33 % +-0.47 OPEN -> off until proven (progress/v0252-qwen4-r97up16 / -xnh8s / -xnhdef HANDOFFs)
     bool hc_xnh_balance;
     bool hc_xnh_fast;
+    // v0252-qwen4-hcdnrdef (PLAN V1-169): the per-mode default of the HC down(/inject) split-K of a prefill mixer, in
+    // WHIRL_HC_DNR's form (numerics::parseHcDnr: "0" off, "<S>[m|f]"; numerics::Target::hc_dnr_balance / _fast -> flag hc_dnr
+    // under the balance item h16; precise never). WHIRL_HC_DNR overrides it (balance / fast). Screens (ADR-0019, paired change
+    // +- 95 %, r97hcgap / r97hcgap rescreen): gfx1201 balance "2f" (dequant_f16 + hc_dnr_f16, 2 K slices) pp 2k +2.04 % +-0.64
+    // GAIN, 8k +0.10 % +-0.31 OPEN, tg OPEN -> "2f"; gfx1201 fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN -> off;
+    // gfx1151: no split-K kernel in the object (not ported) -> off
+    const char* hc_dnr_balance;
+    const char* hc_dnr_fast;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -392,6 +400,8 @@ inline constexpr Profile k_profile_gfx1201{
     .ple_overlap = true,  // v0252-qwen4-pleov: R9700 KEEP (see the field)
     .hc_xnh_balance = true,  // v0252-qwen4-xnhdef: balance pp 2k +2.66 % +-0.60 GAIN (see the field)
     .hc_xnh_fast = false,    // v0252-qwen4-xnhdef: fast tg 2k -0.38 % +-0.34 LOSS
+    .hc_dnr_balance = "2f",  // v0252-qwen4-hcdnrdef: balance pp 2k +2.04 % +-0.64 GAIN (see the field)
+    .hc_dnr_fast = "0",      // v0252-qwen4-hcdnrdef: fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -555,6 +565,8 @@ inline constexpr Profile k_profile_gfx1151{
     .ple_overlap = false,  // v0252-qwen4-pleov: 8060S OPEN, re-test list
     .hc_xnh_balance = false,  // v0252-qwen4-xnhdef: balance 2k +3.33 % +-3.80 OPEN, off until proven
     .hc_xnh_fast = true,      // v0252-qwen4-xnhdef: fast pp 2k +4.55 % +-1.84 GAIN (see the field)
+    .hc_dnr_balance = "0",    // v0252-qwen4-hcdnrdef: no split-K HC down kernel in the gfx1151 object (not ported)
+    .hc_dnr_fast = "0",
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

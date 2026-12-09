@@ -53,16 +53,16 @@ void Context::hcEnsure() {
     hcb.zero = allocZero(B * cfg.n_embd * 4);
     // v0252-qwen4-hcfuse: the split-K partials of hc_down_ps_q8_0 (only a prefill takes it: max_batch > small_max)
     if (k.hc_down_ps_q8_0 != nullptr && k.hc_lo_ps != nullptr && B > small_max) hcb.dnp = alloc(static_cast<u64>(hc_dnk_splits) * B * hc_dnk_rows * 4);
-    // v0252-qwen4-r97hcdn / -r97hcgap: WHIRL_HC_DNR (opt-in): "<S>" = S K slices (2 / 4 / 8 / 16) with hc_dnr_q8_0, "<S>m" = hc_dnr64_q8_0
+    // v0252-qwen4-r97hcdn / -r97hcgap / -hcdnrdef: the numerics flag hc_dnr (the card's per-mode default, WHIRL_HC_DNR overrides;
+    // numerics::parseHcDnr): S = code & 0xff K slices (2 / 4 / 8 / 16) with hc_dnr_q8_0, numerics::hc_dnr_m64 = hc_dnr64_q8_0,
+    // numerics::hc_dnr_f16 = dequant_f16 + hc_dnr_f16; 0 (precise, gfx1151, no HC split-K kernel) = off
     if (hcb.dnr_mode < 0) {
-        const auto v = platform::env::get("WHIRL_HC_DNR");
+        const std::uint32_t code = nf().hc_dnr;
         hcb.dnr_mode = 0;
-        if (v && !v->empty() && *v != "0") {
-            std::string s = *v;
-            const bool m64 = s.back() == 'm';
-            const bool f16w = s.back() == 'f';  // v0252-qwen4-r97hcgap: dequant_f16 + hc_dnr_f16
-            if (m64 || f16w) s.pop_back();
-            const int S = (s == "2" || s == "4" || s == "8" || s == "16") ? std::stoi(s) : 0;
+        if (code != 0) {
+            const std::uint32_t S = code & 0xffu;
+            const bool m64 = (code & whirl::numerics::hc_dnr_m64) != 0;
+            const bool f16w = (code & whirl::numerics::hc_dnr_f16) != 0;
             const hip::Function f = m64 ? k.hc_dnr64_q8_0 : f16w ? k.hc_dnr_f16 : k.hc_dnr_q8_0;
             const bool dq_ok = !f16w || k.dequant_f16[ti(GgmlType::q8_0)] != nullptr;
             if (S > 0 && f != nullptr && dq_ok && k.hc_lo_ps != nullptr) {
@@ -71,13 +71,12 @@ void Context::hcEnsure() {
                 hcb.dnr_m64 = m64;
                 hcb.dnr_f16 = f16w;
             }
-            // one line, so a stale code object (12-09 lesson) or a bad value is never silent
+            // one line, so a stale code object (12-09 lesson) is never silent; the screens count "split-K on"
             const char* what = hcb.dnr_mode > 0 ? (m64    ? "hc_dnr64_q8_0 split-K on (balance / fast prefill)"
                                                    : f16w ? "dequant_f16 + hc_dnr_f16 split-K on (balance / fast prefill)"
                                                           : "hc_dnr_q8_0 split-K on (balance / fast prefill)")
-                               : S == 0         ? "not 2 / 4 / 8 / 16 [m|f]: off"
                                                 : "kernel not in the code object: off";
-            std::fprintf(stderr, "whirl: WHIRL_HC_DNR=%s: %s\n", v->c_str(), what);
+            std::fprintf(stderr, "whirl: hc_dnr=%u%s: %s\n", S, m64 ? "m" : f16w ? "f" : "", what);
         }
     }
     if (hcb.dnr_mode > 0 && B > small_max) hcb.dnrp = alloc(static_cast<u64>(hcb.dnr_s) * B * hc_dnk_rows * 4);
