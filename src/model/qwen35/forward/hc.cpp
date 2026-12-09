@@ -83,19 +83,23 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
     // f16 xn (a mixer whose consumers need the f32 xn recomputes it: hcMixRows). Why: the f32 xn (67 MB at n 2027) plus a separate
     // f32_to_f16 (205 us per mixer on the R9700); writing an f16 copy beside the f32 xn (WHIRL_HC_XN16) pushed the down GEMM's
     // input out of the 64 MB Infinity Cache (KB v0252-qwen4-hcxn16:r9700-loss-rootcause-rgp). xn as an f16 intermediate: balance /
-    // fast only (other output bits). The gfx1151 code object has neither kernel (null: this branch never runs on the 8060S).
+    // fast only (other output bits). v0252-qwen4-xnh8s: the gfx1151 code object has its own hc_comb_norm_v4xh
+    // (kernels/gfx1151/hc_rows2h.hip) and the up kernel hc_up_gm_q8_0h (hc_up_gm_q8_0 reading the f16 xn); gfx1201 keeps
+    // hc_up_gm2vh_q8_0. Either up kernel enables the branch (hcMixRows picks the one its up path uses).
+    const bool xnh_up = k.hc_up_gm2vh_q8_0 != nullptr || k.hc_up_gm_q8_0h != nullptr;
     if (hcb.xnh_mode < 0) {
         const auto v = platform::env::get("WHIRL_HC_XNH");
         hcb.xnh_mode = (v && *v == "1") ? 1 : 0;
         if (hcb.xnh_mode > 0)
             std::fprintf(stderr, "whirl: WHIRL_HC_XNH=1: %s\n",
-                         k.hc_comb_norm_v4xh != nullptr && k.hc_up_gm2vh_q8_0 != nullptr
+                         k.hc_comb_norm_v4xh == nullptr || !xnh_up ? "hc_comb_norm_v4xh / hc_up_gm2vh_q8_0 not in the code object: f32 xn kept"
+                         : k.hc_up_gm2vh_q8_0 != nullptr
                              ? "HC norm keeps xn only as f16 (hc_comb_norm_v4xh + hc_up_gm2vh_q8_0, balance / fast prefill)"
-                             : "hc_comb_norm_v4xh / hc_up_gm2vh_q8_0 not in the code object: f32 xn kept");
+                             : "HC norm keeps xn only as f16 (hc_comb_norm_v4xh + hc_up_gm_q8_0h, balance / fast prefill)");
     }
     const u64 count = static_cast<u64>(n) * cfg.q4.hcWidth(E);
     if (gamma != 0) hcb.xn_h = false;
-    if (allow_h && gamma != 0 && hcb.xnh_mode > 0 && k.hc_comb_norm_v4xh != nullptr && k.hc_up_gm2vh_q8_0 != nullptr && n > small_max &&
+    if (allow_h && gamma != 0 && hcb.xnh_mode > 0 && k.hc_comb_norm_v4xh != nullptr && xnh_up && n > small_max &&
         !nf().prec_dec && E % 4 == 0 && E <= 2048 && count * 2 <= x16_bytes && (x16 & 7) == 0) {
         hip::launch(k.hc_comb_norm_v4xh, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, x16, I(E), I(HC), I(op), cfg.eps);
         x16_src = hcb.xn;
@@ -200,7 +204,11 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
     bool xnh = hcb.xn_h && x16_src == hcb.xn && x16_count == static_cast<u64>(n) * cfg.q4.hcWidth(E) && !x16_fp8;
     if (xnh) {
         const auto f16In = [&](const Mat& m) { return ops::chooseMatmulPath(matShape(m), n, matmulFlags(), k) == ops::MatmulPath::gemm_f16; };
-        xnh = !dnk && f16In(dw) && (!split_inj || f16In(w.inject)) && up_fused && g2_ok && g2 == k.hc_up_gm2v_q8_0 && (out & 15) == 0;
+        // gfx1201: hc_up_gm2v_q8_0's path -> hc_up_gm2vh_q8_0 (float4 out: 16-byte aligned); v0252-qwen4-xnh8s gfx1151: the
+        // hc_up_gm_q8_0 path (no UPGM2 kernel chosen) -> hc_up_gm_q8_0h
+        const bool up_h = g2_ok ? g2 == k.hc_up_gm2v_q8_0 && k.hc_up_gm2vh_q8_0 != nullptr && (out & 15) == 0
+                                : k.hc_up_gm_q8_0 != nullptr && k.hc_up_gm_q8_0h != nullptr;
+        xnh = !dnk && f16In(dw) && (!split_inj || f16In(w.inject)) && up_fused && up_h;
     }
     if (hcb.xn_h && !xnh) {
         hcNormLaunch(res, DevPtr{0}, DevPtr{0}, w.norm, n, 0, false);
@@ -230,8 +238,12 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         // buffer (stale under XNH; [n][R] f16 fits easily) and is not registered in the x16 cache
         const u32 count = n * w.up.ncols;
         hip::launch(k.f32_to_f16, D((count / 4 + 255) / 256), D(256), 0, stream, hcb.loa, hcb.xn, I(count));
-        hip::launch(k.hc_up_gm2vh_q8_0, D(E / 64, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
-                    I(w.up.ncols), I(E), I(n), I(HC));
+        if (g2_ok)
+            hip::launch(k.hc_up_gm2vh_q8_0, D(E / 64, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
+                        I(w.up.ncols), I(E), I(n), I(HC));
+        else  // v0252-qwen4-xnh8s (gfx1151): hc_up_gm_q8_0's grid
+            hip::launch(k.hc_up_gm_q8_0h, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
+                        I(w.up.ncols), I(E), I(n), I(HC));
         q4prof::sub(stream, q4prof::mix_gpu_up);
     } else if (up_fused) {
         const u32 count = n * w.up.ncols;

@@ -75,6 +75,7 @@
     "kernels/hc_rows.hip",
     "kernels/hc_rows2.hip",
     "kernels/gfx1151/hc_rows2.hip",
+    "kernels/gfx1151/hc_rows2h.hip",
     "kernels/ple_rows.hip",
     "kernels/gfx1151/ple_rows.hip"
    ],
