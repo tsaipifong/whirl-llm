@@ -140,6 +140,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_PREFILL_CHUNK",  // src/cli/common.cpp
     "WHIRL_Q3K_U16",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_Q4_RELAXED",  // src/common/numerics.cpp
+    "WHIRL_G8P_PROBE",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-r97moe: R9700 fp8 MoE prefill probe arms skip decode / WMMA, other bits; measurement only)
     "WHIRL_Q4PROF",  // src/model/qwen35/forward/q4prof.h (v0252-qwen4-prof: the unfused qwen4exp combine / norm path, other bits in balance / fast)
     "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
     "WHIRL_HC_TUNE",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c2: HC mixer GEMMs in the prefill tune; same bits, hashed to be safe)
