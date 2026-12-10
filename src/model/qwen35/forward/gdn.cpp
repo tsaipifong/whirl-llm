@@ -240,8 +240,9 @@ void Context::gdnLayer(std::size_t i, const GdnW& g, u32 n, bool gdn_in2) {
     if (gdn_fq8_mode < 0) {
         const auto v = platform::env::get("WHIRL_GDN_FQ8");
         // 12-08 screen KEEP (pp GAIN in all three modes, bitwise): default on; "0" turns it off, "c2" / "1" the c2 tile, "t2"
-        // the 12-08 t2 default; v0252-qwen4-gdnproj: unset / other = c2g8 (grouped raster, same bits), "t2g8" its t2 twin
-        gdn_fq8_mode = (v && *v == "0") ? 0 : (v && (*v == "c2" || *v == "1")) ? 1 : (v && *v == "t2") ? 2 : (v && *v == "t2g8") ? 4 : 3;
+        // the 12-08 t2 default; v0252-qwen4-gdnproj: "c2g8" grouped raster (same bits), "t2g8" its t2 twin; v0252-qwen4-8sfq8:
+        // unset / other = 5 c2g8x (12-10 KEEP, same bits) - ops::gdnFq8Mode
+        gdn_fq8_mode = ops::gdnFq8Mode(v ? v->c_str() : nullptr);
     }
     out_h16 = gdn_h16;
     fq8_slot = fq8Slot(gdn_fq8_mode);

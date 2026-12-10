@@ -180,6 +180,9 @@ struct GemmFlags {
     // v0252-qwen4-gdnproj (PLAN V1-169): with fq8 set, run the slot's grouped-raster twin MatmulKernels::gemmfq8_grp when the
     // object has it (same tile, grid and bits; the plain order's cost per row grows with n). Context::gemmFlags from WHIRL_GDN_FQ8
     bool fq8_grp = false;
+    // v0252-qwen4-8sfq8 (PLAN V1-169): with fq8 slot 1 and fq8_grp, run MatmulKernels::gemmfq8_x (gemmfq8_c2g8x_q8_0: the c2g8
+    // tile with the 8sfq8 schedule, same grid and bits) when the object has it. Context::gemmFlags from WHIRL_GDN_FQ8=c2g8x
+    bool fq8_x = false;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {
@@ -222,6 +225,10 @@ bool w4a4RpipeTakes(const MatShape& w, bool rpipe, const kernels::MatmulKernels&
 std::uint32_t precChoice(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);
 // w.row_bytes is read (an f16 matrix whose rows are padded is not gemmh's layout)
 GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k);
+// v0252-qwen4-8sfq8 (PLAN V1-169): the gdnLayer projection mode from WHIRL_GDN_FQ8 (value; nullptr = unset). "0" = 0 off,
+// "c2" / "1" = 1 c2, "t2" = 2 t2, "c2g8" = 3 c2g8 (the 12-10 default before 8sfq8), "t2g8" = 4, unset / other = 5 c2g8x (c2g8
+// with the 8sfq8 schedule, same bits: 12-10 screen balance pp2k +0.54 +-0.40 GAIN). Context::gdn_fq8_mode
+int gdnFq8Mode(const char* v);
 // v0252-pp2k2 (PLAN V1-139, F1 GEMM tail split): the launches of an f16 GEMM of n token rows, in order. One piece = the
 // chooseGemmF16 plan over all rows. Two pieces when f.gemm_tail is on, the plan is gemmh / gemmhq (256-token tile) and the
 // r = n mod gemmh_bn rows past the last full tile fit a gemms token tile: rows [0, n - r) with that plan on (n - r) / 256

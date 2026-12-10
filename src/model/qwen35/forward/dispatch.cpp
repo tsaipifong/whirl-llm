@@ -535,6 +535,7 @@ ops::GemmFlags Context::gemmFlags() const {
     f.gemm_tail = gemm_tail >= 0 ? gemm_tail != 0 : device::profile(arch).gemm_tail;
     f.fq8 = fq8_slot;  // v0252-qwen4-gdnpf: set only around gdnLayer's projections
     f.fq8_grp = fq8_slot != 0 && gdn_fq8_mode >= 3;  // v0252-qwen4-gdnproj: modes 3 / 4 = the g8 twins
+    f.fq8_x = fq8_slot != 0 && gdn_fq8_mode == 5;    // v0252-qwen4-8sfq8: mode 5 = c2g8 with the 8sfq8 schedule
     return f;
 }
 

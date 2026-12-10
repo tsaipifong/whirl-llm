@@ -345,6 +345,7 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
         // v0252-qwen4-gdnproj: their grouped-raster twins (GemmFlags::fq8_grp; same tile, grid and bits)
         for (std::size_t fi = 0; fi < kGemmFqCfgs.size(); ++fi)
             k.gemmfq8_grp[fi] = L.opt(std::string("gemmfq8_") + kGemmFqNames[fi] + "g" + std::to_string(kGemmFqGrpG) + "_q8_0");
+        k.gemmfq8_x = L.opt("gemmfq8_c2g8x_q8_0");  // v0252-qwen4-8sfq8 (GemmFlags::fq8_x; same bits as gemmfq8_c2g8)
         // v0252-8sbal / v0252-8sbadopt (PLAN V1-53): WHIRL_FQ_RASTER=<slot>g<G>[,...] (development A/B, e.g. "c2g8") loads
         // that grouped-raster prototype into its slot and no twin; unset, the slots keep the product kernels and
         // gemmfq_grp gets their g8 twins, which ops::chooseGemmF16 runs where GemmFlags::fq_grp has the slot's bit (the
