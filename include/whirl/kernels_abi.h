@@ -720,6 +720,9 @@ struct MatmulKernels {
     PerType<F> gemv4{}, gemv8{};  // gemv_<T>_4 / _8 (f32 / f16 only): n = 2..16 bitwise == gemv1 per token
     // gemvh_<T> / gemvh2_<T>: precise decode / verify matmul, f16 x, n <= 16 / 32, bitwise == gemm_c* (gfx1201)
     PerType<F> gemvh{}, gemvh2{};
+    // v0252-qwen4-r97dec (optional, gfx1201 code object only, q8_0): gemvhw_<T> / gemvhw2_<T>, the same ABI and bits as
+    // gemvh_<T> / gemvh2_<T>, block kGemvhwThreads, grid one block per 16 rows (ops::chooseGemmF16, GemmFlags::gemvhw_max_tiles)
+    PerType<F> gemvhw{}, gemvhw2{};
     // v0252-c3port (feat026-moedec L1; optional, gfx1201 code object only): gemvhf_<T> / gemvhf2_<T> = gemvh_<T> /
     // gemvh2_<T> on f32 x, each element rounded to f16 in the B load exactly as f32_to_f16 does (no conversion launch);
     // no f16 entry (f16 weights keep f32_to_f16 + gemvh). Chosen by ops::gemvhF32 (WHIRL_GEMVH_F32)
@@ -1056,4 +1059,8 @@ inline unsigned gemvhCap() {
     return cap;
 }
 inline unsigned gemvhGrid(unsigned nrows) { return gemvhGridCap(nrows, gemvhCap()); }
+// v0252-qwen4-r97dec: gemvhw_<T> block size (kernels/gemv_hw.hip WHIRL_GVHW_NW x 32) and WHIRL_GEMVHW (-1 unset, 0 off,
+// n > 0 = the tile limit), read once at the first call through platform::env::get (src/kernels_host/kernels_abi.cpp)
+inline constexpr unsigned kGemvhwThreads = 256;
+int gemvhwEnv();
 }  // namespace whirl::kernels

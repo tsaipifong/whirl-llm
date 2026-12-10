@@ -28,6 +28,14 @@ std::optional<std::string> getEnv(std::string_view name) {
 
 namespace whirl::kernels {
 
+int gemvhwEnv() {
+    static const int v = [] {
+        const std::optional<std::string> e = getEnv("GEMVHW");
+        return e && !e->empty() ? std::max(0, std::atoi(e->c_str())) : -1;
+    }();
+    return v;
+}
+
 int gemvhWavesEnv() {
     const std::optional<std::string> e = getEnv("GEMVH_WAVES");
     return e ? std::atoi(e->c_str()) : 0;
@@ -416,6 +424,9 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
                     QType::iq4_xs, QType::mxfp4}) {
         k.gemvh[ti(t)] = L.opt(std::string("gemvh_") + sfx(t));
         k.gemvh2[ti(t)] = L.opt(std::string("gemvh2_") + sfx(t));
+        // v0252-qwen4-r97dec (gfx1201 code object only, q8_0): the multi-wave gemvh
+        k.gemvhw[ti(t)] = L.opt(std::string("gemvhw_") + sfx(t));
+        k.gemvhw2[ti(t)] = L.opt(std::string("gemvhw2_") + sfx(t));
         // v0252-c3port (feat026-moedec L1; gfx1201 code object only, no f16 entry): gemvh on f32 x
         k.gemvhf[ti(t)] = L.opt(std::string("gemvhf_") + sfx(t));
         k.gemvhf2[ti(t)] = L.opt(std::string("gemvhf2_") + sfx(t));

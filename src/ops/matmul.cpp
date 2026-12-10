@@ -223,6 +223,14 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
             p.f = hv;
             p.grid = D(f.gemvh_cap != 0 ? kernels::gemvhGridCap(w.nrows, f.gemvh_cap) : (w.nrows + 15) / 16);
             p.block = D(32);
+            // v0252-qwen4-r97dec: few row tiles -> the multi-wave twin (one block per tile, same bits)
+            const Function hw = n <= 16 ? k.gemvhw[t] : k.gemvhw2[t];
+            // n 1 only: screened for single-token decode; at n 4 one shape (256 x 8192) was slower in the kt bench
+            if (hw != nullptr && n == 1 && f.gemvh_cap == 0 && (w.nrows + 15) / 16 <= f.gemvhw_max_tiles) {
+                p.f = hw;
+                p.grid = D((w.nrows + 15) / 16);
+                p.block = D(kernels::kGemvhwThreads);
+            }
             return p;
         }
     }

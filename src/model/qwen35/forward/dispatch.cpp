@@ -521,6 +521,8 @@ ops::GemmFlags Context::gemmFlags() const {
     f.prec_gemvh = prec_gemvh;
     f.prec_gs = prec_gs;
     f.gemvh_cap = device::profile(arch).gemvh_grid_by_rows ? kernels::gemvhCap() : 0;
+    // v0252-qwen4-r97dec: the multi-wave gemvh tile limit (WHIRL_GEMVHW overrides the profile)
+    f.gemvhw_max_tiles = kernels::gemvhwEnv() >= 0 ? static_cast<std::uint32_t>(kernels::gemvhwEnv()) : device::profile(arch).gemvhw_max_tiles;
     f.gemms_tie_larger_bm = device::profile(arch).gemms_tie_larger_bm;
     // v0251-a3port: the gemmfq slot, WHIRL_FDQ8S when set (Model::load -> fdq >= 0), else the device default
     f.fdq = fdq >= 0 ? fdq : static_cast<int>(device::profile(arch).fdq_default);
