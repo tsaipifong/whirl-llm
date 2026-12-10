@@ -26,6 +26,13 @@ using u32 = std::uint32_t;
 
 }  // namespace
 
+u64 x16Bytes(const Config& cfg, u32 B) {
+    const u64 in_max = std::max<u64>(std::max<u64>(cfg.n_ff, 2ull * cfg.n_embd), std::max<u64>(cfg.d_inner, static_cast<u64>(cfg.n_head) * cfg.head_dim));
+    u64 w = std::max<u64>(in_max, cfg.n_embd);
+    if (cfg.q4.hc && cfg.q4.hc_count > 1) w = std::max<u64>(w, cfg.q4.hcWidth(cfg.n_embd));  // whirl/hc.h residualWidth
+    return static_cast<u64>(B) * w * 2;
+}
+
 u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits) {
     // mirrors the buffer allocations of Model::load below (keep in step)
     const u64 f4 = 4;
@@ -62,7 +69,7 @@ u64 bufferBytes(const Config& cfg, u32 Bq, u64 ffs, u64 max_elems, u32 fd_splits
     const u64 in_max = std::max<u64>(std::max<u64>(cfg.n_ff, 2ull * cfg.n_embd), std::max<u64>(cfg.d_inner, static_cast<u64>(cfg.n_head) * cfg.head_dim));
     n += max_verify_rows * in_max + 256;                  // xq
     n += (max_verify_rows * in_max / 32 + 8) * 4;         // xd
-    n += B * std::max<u64>(in_max, cfg.n_embd) * 2;       // x16
+    n += x16Bytes(cfg, Bq);                               // x16 (the HC width on qwen4exp)
     n += B * 4;                                           // sx8
     if (cfg.moe) {
         const u64 Kx = cfg.n_expert_used;

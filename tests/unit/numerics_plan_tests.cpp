@@ -3229,14 +3229,13 @@ static void testHcXnhDefault() {
     };
     NCHECK(nu::EnvValues{}.find("HC_XNH") != nullptr, "X0 env field");
     for (const CardFake& c : k_cards) {
-        const bool s8 = c.prof.numerics_8060s;
         nu::Target t = target(c, "moe", false);
         t.k_hc_xnh = true;  // a Qwen4 (HC mixer) model on a code object with the f16-xn kernels
         // X1
-        NCHECK(c.prof.hc_xnh_balance == !s8 && c.prof.hc_xnh_fast == s8, "X1 {}: the profile rows", c.name);
+        NCHECK(c.prof.hc_xnh_balance && c.prof.hc_xnh_fast, "X1 {}: the profile rows (x16cap: on in balance and fast, both cards)", c.name);
         NCHECK(!pl(t, "precise", nullptr).flags.hc_xnh, "X1 {} precise: on by default", c.name);
-        NCHECK(pl(t, "balance", nullptr).flags.hc_xnh == !s8, "X1 {} balance default", c.name);
-        NCHECK(pl(t, "fast", nullptr).flags.hc_xnh == s8, "X1 {} fast default", c.name);
+        NCHECK(pl(t, "balance", nullptr).flags.hc_xnh, "X1 {} balance default", c.name);
+        NCHECK(pl(t, "fast", nullptr).flags.hc_xnh, "X1 {} fast default", c.name);
         // X2
         for (const char* mode : {"balance", "fast"}) {
             const nu::Plan d = pl(t, mode, nullptr), on = pl(t, mode, "1"), off = pl(t, mode, "0"), other = pl(t, mode, "2");

@@ -694,8 +694,8 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     if (F.attn_sx) F.attn_sxn = e.attn_sxn ? !e.attn_sxn->empty() && *e.attn_sxn != "0" : t.attn_sxn_profile;
     // v0252-qwen4-xnhdef (PLAN V1-169): the HC mixer norm of a prefill keeps xn only as f16 (hc_comb_norm_v4xh + the f16-xn up
     // kernel; Context::hcNormLaunch). xn as an f16 intermediate = the balance item h16, so balance / fast only and only with
-    // h16; precise never. Default = the card's per-mode row (device::Profile::hc_xnh_balance / _fast: gfx1201 balance on /
-    // fast off, gfx1151 balance off / fast on - the screens are in device_profile.h); WHIRL_HC_XNH=1 forces it on, =0 off,
+    // h16; precise never. Default = the card's per-mode row (device::Profile::hc_xnh_balance / _fast: since v0252-qwen4-x16cap on in
+    // balance and fast on both cards - the screens are in device_profile.h); WHIRL_HC_XNH=1 forces it on, =0 off,
     // any other value keeps the default. Needs the HC mixer and the kernels (Target::k_hc_xnh).
     if (r.mode != Mode::precise && t.k_hc_xnh && r.has(Item::h16)) {
         const bool def = r.mode == Mode::balance ? t.hc_xnh_balance : t.hc_xnh_fast;

@@ -542,8 +542,8 @@ static void testFingerprintCoversBitsKey() {
         // v0252-qwen4-xnhdef: a Qwen4 (HC mixer) target with the f16-xn kernels and the shipped rows (WHIRL_HC_XNH changes
         // bitsKey in balance / fast; never in precise)
         t.k_hc_xnh = true;
-        t.hc_xnh_balance = !s8060;
-        t.hc_xnh_fast = s8060;
+        t.hc_xnh_balance = true;  // v0252-qwen4-x16cap: gfx1151 balance on too
+        t.hc_xnh_fast = true;  // v0252-qwen4-x16cap round 3: gfx1201 fast on too
         // v0252-qwen4-hcdnrdef: the split-K HC down kernels and the shipped rows (gfx1201 balance "2f"; WHIRL_HC_DNR changes
         // bitsKey in balance / fast; never in precise)
         t.k_hc_dnr = true;
