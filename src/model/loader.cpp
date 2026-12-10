@@ -5,6 +5,7 @@
 // setupSeqs, snapshots, requantMtpQ4, buildDraftHeadEx).
 
 #include "config/env_snapshot.h"
+#include "whirl/ops/matmul.h"  // v0252-qwen4-8sdfq8: ops::denseFq8Mode
 #include "whirl/dump.h"
 #include "whirl/model.h"
 #include "whirl/kv_layout.h"
@@ -170,6 +171,8 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.fdq_min = fq.fdq_min;
         // v0252-pp2k2: the GEMM token-tail split switch (read by Context::gemmFlags)
         m.gemm_tail = whirl::config::gemmTailEnv(env);
+        // v0252-qwen4-8sdfq8: the dense Q8_0 fused-dequant GEMM switch (-1 = the device default; read by Context::gemmFlags)
+        m.dense_fq8 = whirl::ops::denseFq8Mode(env.dense_fq8 ? env.dense_fq8->c_str() : nullptr);
     }
     m.cfg = Config::fromGguf(f);
     const Config& cfg = m.cfg;

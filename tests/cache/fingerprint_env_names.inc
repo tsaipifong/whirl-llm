@@ -148,6 +148,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
     "WHIRL_HC_TUNE",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c2: HC mixer GEMMs in the prefill tune; same bits, hashed to be safe)
     "WHIRL_HC_UPGM",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c4: up GEMM + gate-mean epilogue; same bits, hashed to be safe)
+    "WHIRL_DENSE_FQ8",  // src/config/env_snapshot.cpp (v0252-qwen4-8sdfq8: fused-dequant Q8_0 GEMM for the dense Q8_0 dequant plans; same bits, hashed like GDN_FQ8)
     "WHIRL_GDN_FQ8",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf: fused-dequant Q8_0 GEMM for the DeltaNet projections; same bits, hashed to be safe)
     "WHIRL_GDN_PREP16",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf c2: gdn_chunk_prep_s16 for the precise f32 chunk prep; same bits, hashed to be safe)
     "WHIRL_HC_XH",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c3: f16 norm copy, opt-in; same bits, hashed to be safe)

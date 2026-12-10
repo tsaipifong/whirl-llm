@@ -191,6 +191,12 @@ struct GemmFlags {
     // v0252-qwen4-8sfq8 (PLAN V1-169): with fq8 slot 1 and fq8_grp, run MatmulKernels::gemmfq8_x (gemmfq8_c2g8x_q8_0: the c2g8
     // tile with the 8sfq8 schedule, same grid and bits) when the object has it. Context::gemmFlags from WHIRL_GDN_FQ8=c2g8x
     bool fq8_x = false;
+    // v0252-qwen4-8sdfq8 (PLAN V1-174): the dense Q8_0 prefill GEMMs outside the DeltaNet projections. 0 = off, else a
+    // gdnFq8Mode value (1 c2, 2 t2, 3 c2g8, 4 t2g8, 5 c2g8x): where the plan would be dequant_f16_q8_0 into w16 + the f16 GEMM
+    // (a tuned choice in [G, 2G), f32 outputs, n >= fdq_min, ncols % 64 == 0) it runs that gemmfq8 kernel instead (same bits:
+    // the same f16 weights in LDS, the same WMMA chain over k). Every other plan (fused, gemms, gemvh, gemmhq, f16 outputs) is
+    // unchanged. Context::gemmFlags from WHIRL_DENSE_FQ8 (denseFq8Mode), else device::Profile::dense_fq8 (off everywhere)
+    int fq8_dense = 0;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {
@@ -237,6 +243,10 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
 // "c2" / "1" = 1 c2, "t2" = 2 t2, "c2g8" = 3 c2g8 (the 12-10 default before 8sfq8), "t2g8" = 4, unset / other = 5 c2g8x (c2g8
 // with the 8sfq8 schedule, same bits: 12-10 screen balance pp2k +0.54 +-0.40 GAIN). Context::gdn_fq8_mode
 int gdnFq8Mode(const char* v);
+// v0252-qwen4-8sdfq8 (PLAN V1-174): GemmFlags::fq8_dense from WHIRL_DENSE_FQ8 (value; nullptr = unset): unset / "" -> -1 (the
+// device profile's default), "0" -> 0 off, "1" -> 5 (c2g8x, the GDN default kernel), any other value as gdnFq8Mode
+// ("c2" 1, "t2" 2, "c2g8" 3, "t2g8" 4, other 5)
+int denseFq8Mode(const char* v);
 // v0252-pp2k2 (PLAN V1-139, F1 GEMM tail split): the launches of an f16 GEMM of n token rows, in order. One piece = the
 // chooseGemmF16 plan over all rows. Two pieces when f.gemm_tail is on, the plan is gemmh / gemmhq (256-token tile) and the
 // r = n mod gemmh_bn rows past the last full tile fit a gemms token tile: rows [0, n - r) with that plan on (n - r) / 256

@@ -566,6 +566,9 @@ ops::GemmFlags Context::gemmFlags() const {
     f.fq8 = fq8_slot;  // v0252-qwen4-gdnpf: set only around gdnLayer's projections
     f.fq8_grp = fq8_slot != 0 && gdn_fq8_mode >= 3;  // v0252-qwen4-gdnproj: modes 3 / 4 = the g8 twins
     f.fq8_x = fq8_slot != 0 && gdn_fq8_mode == 5;    // v0252-qwen4-8sfq8: mode 5 = c2g8 with the 8sfq8 schedule
+    // v0252-qwen4-8sdfq8: the dense Q8_0 dequant plans on gemmfq8, WHIRL_DENSE_FQ8 when set (Model::load -> dense_fq8 >= 0), else
+    // the device default (off everywhere until the screen)
+    f.fq8_dense = dense_fq8 >= 0 ? dense_fq8 : static_cast<int>(device::profile(arch).dense_fq8);
     return f;
 }
 
