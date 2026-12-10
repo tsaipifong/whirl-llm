@@ -135,6 +135,22 @@ public:
     // exactly as uploadMx does (kernels::repackMxfp4Row: layout, per-row reference exponent, fold count).
     // st: nullptr = expertMxStats; count_tensor false: a dense MXFP4 copy (v0252-qwen4-fastdmx round 2), not a tensor of its own
     DevPtr uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, ExpertMxStats* st = nullptr, bool count_tensor = true);
+    // the same requant into existing device memory: dst (rows x MXFP4 row bytes) and ref_dst (one byte per row)
+    void uploadQ80AsMxTo(const gguf::TensorInfo& t, DevPtr dst, DevPtr ref_dst, ExpertMxStats* st, bool count_tensor);
+    // v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): with setDenseMx on, mat() does not upload a dense matrix's MXFP4 copy; it
+    // gives the Mat placeholder addresses (k_dmx_tag | offset in the copies' block, k_dmx_ref_tag | offset among the reference
+    // bytes; rowView / rowsContiguous work on them unchanged) and lists the tensor. finishDenseMx, called once after the last
+    // weight (Model::load: after the MTP block, before the state / scratch / KV buffers), makes ONE allocation for every copy
+    // (each copy 256-byte aligned, then every copy's reference bytes), requantizes and uploads them back to back, and patches
+    // sx / sx_ref of every Mat of w (forEachMat). So the Q8_0 weights get the same allocations in the same order as with the
+    // switch off and the copies sit after all of them. Throws ModelError("DenseMxCopy") when a listed copy is referred to by
+    // no Mat (a Mat field forEachMat does not know). A no-op when nothing is listed.
+    void finishDenseMx();
+    static constexpr DevPtr k_dmx_tag = DevPtr(1) << 63, k_dmx_ref_tag = DevPtr(1) << 62;
+    static constexpr DevPtr k_dmx_off_mask = (DevPtr(1) << 62) - 1;
+    // the device bytes of the copies' block (0 before finishDenseMx / when off); its base
+    std::uint64_t denseMxBlockBytes() const { return dmx_block_bytes_; }
+    DevPtr denseMxBlock() const { return dmx_block_; }
 
     // ---- the bindings of Model::load, in its upload order
     // token_embd (pinned host memory when embd_on_host and allowed), output (else tied to token_embd), output_norm
@@ -173,6 +189,14 @@ private:
     ExpertMxStats expmx_stats_;
     bool dmx_ = false;  // v0252-qwen4-fastdmx
     DenseMxStats dmx_stats_;
+    // v0252-qwen4-fastdmx2: the copies mat() listed (tensor, offset of its rows / of its reference bytes in the block)
+    struct DmxPending {
+        const gguf::TensorInfo* t;
+        std::uint64_t off, ref_off;
+    };
+    std::vector<DmxPending> dmx_pending_;
+    std::uint64_t dmx_copy_bytes_ = 0, dmx_ref_bytes_ = 0, dmx_block_bytes_ = 0;
+    DevPtr dmx_block_ = 0;
     void denseMxNote(const std::string& name, const gguf::TensorInfo& t, DenseMx why);
 };
 

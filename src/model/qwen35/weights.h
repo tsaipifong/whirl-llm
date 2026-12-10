@@ -212,4 +212,69 @@ struct Weights {
     std::uint32_t dense_mx_shadows = 0;
 };
 
+// v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): every bound matrix of a Weights (trunk layers with their MoE, the embedding and
+// head, the MTP block, the hyper-connection mixers, the PLE block, the QSA indexers), for the loader's one pass that turns the
+// placeholder MXFP4 copy addresses into the copies' block (WeightLoader::finishDenseMx). A new Mat field of Weights / Layer /
+// MtpW / HcMixW / ... must be added here; the loader refuses a copy no Mat refers to, and testFastDenseMxCopies checks the
+// copy bytes of every dense field of the C5 form.
+template <class W, class F>
+void forEachMat(W& w, F&& fn) {
+    auto attn = [&](auto& a) {
+        fn(a.q);
+        fn(a.k);
+        fn(a.v);
+        fn(a.o);
+    };
+    auto moe = [&](auto& m) {
+        if (!m) return;
+        fn(m->router);
+        fn(m->gate);
+        fn(m->up);
+        fn(m->down);
+    };
+    auto hc = [&](auto& h) {
+        fn(h.down);
+        fn(h.inject);
+        fn(h.down_inject);
+        fn(h.up);
+    };
+    fn(w.tok_embd);
+    fn(w.output);
+    for (auto& L : w.layers) {
+        fn(L.ffn_gate);
+        fn(L.ffn_up);
+        fn(L.ffn_down);
+        attn(L.attn);
+        fn(L.gdn.qkv);
+        fn(L.gdn.gate);
+        fn(L.gdn.beta);
+        fn(L.gdn.alpha);
+        fn(L.gdn.out);
+        moe(L.moe);
+    }
+    if (w.mtp) {
+        auto& m = *w.mtp;
+        attn(m.attn);
+        fn(m.ffn_gate);
+        fn(m.ffn_up);
+        fn(m.ffn_down);
+        fn(m.eh_proj);
+        moe(m.moe);
+        hc(m.hc.attn);
+        hc(m.hc.ffn);
+        hc(m.hc_head);
+    }
+    for (auto& h : w.hc_layers) {
+        hc(h.attn);
+        hc(h.ffn);
+    }
+    hc(w.hc_head);
+    fn(w.ple_w.key);
+    fn(w.ple_w.value);
+    for (auto& x : w.qsa_layers) {
+        fn(x.q_proj);
+        fn(x.k_proj);
+    }
+}
+
 }  // namespace whirl::qwen35

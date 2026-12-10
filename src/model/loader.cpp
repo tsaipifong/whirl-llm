@@ -368,6 +368,9 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.mtp = ld.mtpBlock();
     // v0252-qwen4-mtppf: the note names WHIRL_MTP=0 (the CLI's and the server's switch, config/run_settings.h settings::mtp)
     if (q4) q4_note += q4load::mtpNote(m.mtp.has_value());
+    // v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): the dense MXFP4 copies in one allocation after every weight (the Q8_0
+    // weights keep the allocations of a load with the switch off), before the scratch / KV buffers; a no-op when off
+    ld.finishDenseMx();
     const auto t1 = std::chrono::steady_clock::now();
     stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     std::string expmx_note;

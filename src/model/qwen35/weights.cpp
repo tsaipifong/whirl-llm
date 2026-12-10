@@ -128,6 +128,16 @@ DevPtr WeightLoader::uploadMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
 // repacked into the WHIRL layout on hardware_concurrency() / 2 host threads (as ik_llama.cpp's llm_requantize_output_tensor),
 // then uploaded. The device side is exactly what uploadMx gives for an MXFP4 file tensor with these blocks.
 DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, ExpertMxStats* st, bool count_tensor) {
+    const u64 ncols = t.ne[0];
+    if (ncols % 256 != 0 || ncols > 0x7FFFFFFF) throw ModelError("UnsupportedTensorType", std::string(t.name) + ": requant to MXFP4 needs rows of 256k values");
+    const DevPtr dst = dev_.alloc(ncols / 32 * 17 * t.rows());
+    const DevPtr ref_dev = dev_.alloc(t.rows());  // the per-row reference exponents (as uploadMx)
+    uploadQ80AsMxTo(t, dst, ref_dev, st, count_tensor);
+    *ref_out = ref_dev;
+    return dst;
+}
+
+void WeightLoader::uploadQ80AsMxTo(const gguf::TensorInfo& t, DevPtr dst, DevPtr ref_dev, ExpertMxStats* st, bool count_tensor) {
     const auto t0 = std::chrono::steady_clock::now();
     const u64 ncols = t.ne[0];
     if (ncols % 256 != 0 || ncols > 0x7FFFFFFF) throw ModelError("UnsupportedTensorType", std::string(t.name) + ": requant to MXFP4 needs rows of 256k values");
@@ -135,7 +145,6 @@ DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, E
     const u64 rb = ncols / 32 * 17;  // MXFP4 row bytes (file and WHIRL layout alike)
     const u64 nrows = t.rows();
     const u64 nbytes = rb * nrows;
-    const DevPtr dst = dev_.alloc(nbytes);
     std::vector<std::uint8_t> refs(static_cast<std::size_t>(nrows));
     const u64 rows_per = std::max<u64>(1, staging_len_ / src_rb);
     std::vector<std::uint8_t> out(static_cast<std::size_t>(rows_per * rb));
@@ -160,9 +169,7 @@ DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, E
         dev_.upload(dst + r0 * rb, out.data(), static_cast<std::size_t>(nr * rb));
         r0 += nr;
     }
-    const DevPtr ref_dev = dev_.alloc(nrows);  // the per-row reference exponents (as uploadMx)
     dev_.upload(ref_dev, refs.data(), refs.size());
-    *ref_out = ref_dev;
     for (const u64 l : lossy_th) w_.mx_fold_lossy += l;
     stats_.bytes += t.nbytes();
     if (count_tensor) stats_.tensors += 1;  // (a dense copy: the tensor is counted by its Q8_0 upload)
@@ -172,7 +179,40 @@ DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, E
     xs.src_bytes += t.nbytes();
     xs.mx_bytes += nbytes;
     xs.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return dst;
+}
+
+// v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): see weight_loader.h. Layout of the one block: every copy at a 256-byte aligned
+// offset in mat() order, then every copy's reference bytes (each at a 256-byte aligned offset too).
+void WeightLoader::finishDenseMx() {
+    if (dmx_pending_.empty()) return;
+    const u64 ref_base = (dmx_copy_bytes_ + 255) & ~u64(255);
+    dmx_block_bytes_ = ref_base + dmx_ref_bytes_;
+    dmx_block_ = dev_.alloc(dmx_block_bytes_);
+    for (const DmxPending& p : dmx_pending_) uploadQ80AsMxTo(*p.t, dmx_block_ + p.off, dmx_block_ + ref_base + p.ref_off, &dmx_stats_.conv, false);
+    // patch every placeholder; a listed copy must be referred to by the Mat mat() returned (its first row)
+    std::vector<std::uint8_t> seen(dmx_pending_.size(), 0);
+    std::uint64_t bad = 0;
+    forEachMat(w_, [&](Mat& m) {
+        if (m.sx == 0) return;
+        if ((m.sx & k_dmx_tag) == 0 || (m.sx_ref & k_dmx_ref_tag) == 0) {
+            bad += 1;
+            return;
+        }
+        const u64 off = m.sx & k_dmx_off_mask, roff = m.sx_ref & k_dmx_off_mask;
+        if (off >= dmx_copy_bytes_ || roff >= dmx_ref_bytes_) {
+            bad += 1;
+            return;
+        }
+        m.sx = dmx_block_ + off;
+        m.sx_ref = dmx_block_ + ref_base + roff;
+        for (std::size_t i = 0; i < dmx_pending_.size(); ++i)
+            if (dmx_pending_[i].off <= off && off < dmx_pending_[i].off + dmx_pending_[i].t->rows() * mxShadowRowBytes(static_cast<u32>(dmx_pending_[i].t->ne[0])))
+                seen[i] = 1;
+    });
+    if (bad != 0) throw ModelError("DenseMxCopy", std::to_string(bad) + " matrices with an MXFP4 copy address outside the copies' block");
+    for (std::size_t i = 0; i < dmx_pending_.size(); ++i)
+        if (seen[i] == 0) throw ModelError("DenseMxCopy", std::string(dmx_pending_[i].t->name) + ": MXFP4 copy bound to no matrix (forEachMat)");
+    dmx_pending_.clear();
 }
 
 // v0252-qwen4-fastdmx (PLAN V1-174): the dense set (weight_loader.h DenseMx). Suffixes after "blk.<i>." (or the whole name
@@ -290,7 +330,8 @@ Mat WeightLoader::mat(const std::string& name) {
     }
     // v0252-qwen4-fastdmx (PLAN V1-174) round 2: a fast qwen4exp load with WHIRL_FASTDMX on keeps every dense Q8_0 matrix as
     // in the file (the prefill GEMMs read it) and adds its MXFP4 requant as Mat::sx / sx_ref, read by the GEMV range only
-    // (Context::matmul / matmulGroup, useShadow). rowView moves the copy with the rows of a merged tensor. Every other Q8_0
+    // (Context::matmul / matmulGroup, useShadow). rowView moves the copy with the rows of a merged tensor. Round 3
+    // (v0252-qwen4-fastdmx2): the copy is uploaded later, after every weight, by finishDenseMx (weight_loader.h). Every other Q8_0
     // tensor that comes here is listed as without a copy, with the reason, in the load log line.
     DenseMx dmx = DenseMx::not_dense;
     if (dmx_ && t->type == GgmlType::q8_0) {
@@ -310,7 +351,12 @@ Mat WeightLoader::mat(const std::string& name) {
         r.ptr = upload(*t);
     }
     if (dmx == DenseMx::convert) {
-        r.sx = uploadQ80AsMx(*t, &r.sx_ref, &dmx_stats_.conv, false);
+        // v0252-qwen4-fastdmx2: listed, uploaded by finishDenseMx after every other weight (placeholder addresses until then)
+        dmx_pending_.push_back({t, dmx_copy_bytes_, dmx_ref_bytes_});
+        r.sx = k_dmx_tag | dmx_copy_bytes_;
+        r.sx_ref = k_dmx_ref_tag | dmx_ref_bytes_;
+        dmx_copy_bytes_ += (t->rows() * mxShadowRowBytes(r.ncols) + 255) & ~u64(255);
+        dmx_ref_bytes_ += (t->rows() + 255) & ~u64(255);
         w_.dense_mx_shadows += 1;
     }
     return r;

@@ -16,6 +16,12 @@ struct Q4WeightRun {
     q::Config cfg;
     std::string err;
     std::vector<std::uint8_t> img;
+    // v0252-qwen4-fastdmx2: allocations before WeightLoader::finishDenseMx, the copies' block, placeholder count seen before it
+    std::size_t allocs_before_finish = 0;
+    std::vector<std::uint64_t> sizes;  // every allocation's bytes, in order
+    q::DevPtr dmx_block = 0;
+    std::uint64_t dmx_block_bytes = 0;
+    std::uint32_t placeholders_before_finish = 0;
 };
 
 // dmx (v0252-qwen4-fastdmx round 2): WeightLoader::setDenseMx(true) with every MXFP4 kernel denseMxKernels asks for present
@@ -62,6 +68,7 @@ std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m, bool dmx = fals
             std::vector<std::uint8_t> staging(4096);
             q::WeightLoader::Device dev{[&R](std::uint64_t n) {
                                             R.bufs.push_back(whirl::device::DevBuf::alloc(R.nb, n));
+                                            R.sizes.push_back(n);
                                             return R.bufs.back().get();
                                         },
                                         [](q::DevPtr d, const void* s, std::size_t n) { std::memcpy(reinterpret_cast<void*>(d), s, n); },
@@ -74,6 +81,14 @@ std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m, bool dmx = fals
             ld.hcTrunk();
             ld.pleBlock();
             ld.qsaTrunk();
+            // v0252-qwen4-fastdmx2: before the finish, a dense matrix's copy is a placeholder (no device memory yet)
+            if (dmx)
+                for (const q::Layer& L : R.w.layers)
+                    if (L.gdn.out.sx != 0) R.placeholders_before_finish += (L.gdn.out.sx & q::WeightLoader::k_dmx_tag) != 0 ? 1 : 0;
+            R.allocs_before_finish = R.bufs.size();
+            ld.finishDenseMx();
+            R.dmx_block = ld.denseMxBlock();
+            R.dmx_block_bytes = ld.denseMxBlockBytes();
         } catch (const q::ModelError& e) {
             R.err = e.what();
         }
@@ -276,6 +291,42 @@ void testFastDenseMxCopies() {
     check(rows > 0 && cb == on.w.type_bytes[mx] - off.w.type_bytes[mx] + rows && q::denseMxCopyBytes(loaded, false) == 0,
           std::format("fast dmx copies: denseMxCopyBytes = the uploaded copies + reference bytes ({} vs {} + {})", cb,
                       on.w.type_bytes[mx] - off.w.type_bytes[mx], rows));
+    // v0252-qwen4-fastdmx2 (round 3): the copies are uploaded after every weight into ONE allocation. With the switch on the
+    // allocations before WeightLoader::finishDenseMx are exactly those of the switch off (same count, same sizes, same order:
+    // the Q8_0 weights keep their layout), then one more, the copies' block; before the finish a copy is only a placeholder;
+    // every bound copy (views of merged tensors too) and its reference bytes lie inside that block, and no Mat keeps a
+    // placeholder. Off: no block, finishDenseMx a no-op.
+    {
+        check(on.placeholders_before_finish > 0, "fast dmx copies: before finishDenseMx a copy is a placeholder address");
+        check(off.dmx_block == 0 && off.dmx_block_bytes == 0 && off.allocs_before_finish == off.sizes.size(), "fast dmx copies: off: no copies' block");
+        const bool same_allocs = on.allocs_before_finish == off.sizes.size() &&
+                                 std::equal(off.sizes.begin(), off.sizes.end(), on.sizes.begin(), on.sizes.begin() + static_cast<std::ptrdiff_t>(on.allocs_before_finish));
+        check(same_allocs && on.sizes.size() == off.sizes.size() + 1 && on.dmx_block != 0 && on.sizes.back() == on.dmx_block_bytes,
+              std::format("fast dmx copies: on = the off allocations ({} / {}) then one block of {} bytes", on.allocs_before_finish, off.sizes.size(),
+                          on.dmx_block_bytes));
+        const auto inBlock = [&](q::DevPtr p, std::uint64_t n) { return p >= on.dmx_block && p + n <= on.dmx_block + on.dmx_block_bytes; };
+        bool inside = true, aligned = true;
+        for (const B& b : bs) {
+            if (b.on->sx == 0) continue;
+            inside = inside && inBlock(b.on->sx, b.on->nrows * q::mxShadowRowBytes(b.on->ncols)) && inBlock(b.on->sx_ref, b.on->nrows);
+            if (b.r0 == 0) aligned = aligned && (b.on->sx - on.dmx_block) % 256 == 0 && (b.on->sx_ref - on.dmx_block) % 256 == 0;
+        }
+        check(inside && aligned, "fast dmx copies: every copy and its reference bytes inside the block, each tensor's copy 256-byte aligned");
+        std::uint32_t tagged = 0, with = 0;
+        q::forEachMat(on.w, [&](const q::Mat& mm) {
+            if (mm.sx == 0) return;
+            with += 1;
+            tagged += ((mm.sx | mm.sx_ref) & (q::WeightLoader::k_dmx_tag | q::WeightLoader::k_dmx_ref_tag)) != 0 ? 1 : 0;
+        });
+        check(with > 0 && tagged == 0, std::format("fast dmx copies: no placeholder left after the finish ({} of {})", tagged, with));
+        // the gate view of attn_qkv_gate: its copy starts convCh() rows into the tensor's copy
+        bool views = true;
+        for (const q::Layer& L : on.w.layers)
+            if (L.kind == q::LayerKind::gdn && L.gdn.qkv.sx != 0)
+                views = views && L.gdn.gate.sx == L.gdn.qkv.sx + std::uint64_t(c.convCh()) * q::mxShadowRowBytes(L.gdn.qkv.ncols) &&
+                        L.gdn.gate.sx_ref == L.gdn.qkv.sx_ref + c.convCh();
+        check(views, "fast dmx copies: merged-tensor views point into the copy at their row offset");
+    }
     // rowView / rowsContiguous / concatRows keep the copy with the rows
     {
         q::Mat a;

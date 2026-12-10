@@ -441,7 +441,7 @@ inline constexpr Profile k_profile_gfx1201{
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
     .ple_gatep_balance = false,  // v0252-qwen4-pleg: no ple_gate_xp in the gfx1201 object
     .ple_gatep_fast = false,
-    .fast_dmx = false,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +11.90 % +-0.84, 8k +10.57 % +-0.78 GAIN but pp 2k -1.08 % +-0.92, 8k -0.42 % +-0.18 LOSS: off until the pp loss is found
+    .fast_dmx = true,  // v0252-qwen4-fastdmx2 (copies after all weights): screen 12-11 05:04 tg 2k +11.77 % +-1.06, 8k +11.10 % +-0.67 GAIN; pp 2k +0.03 % +-0.58 OPEN, 8k +0.16 % +-0.14 GAIN
 };
 
 inline constexpr Profile k_profile_gfx1151{
