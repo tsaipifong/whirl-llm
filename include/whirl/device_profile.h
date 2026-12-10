@@ -399,7 +399,10 @@ inline constexpr Profile k_profile_gfx1201{
     .vision_attn_threads = 128,
     .ple_overlap = true,  // v0252-qwen4-pleov: R9700 KEEP (see the field)
     .hc_xnh_balance = true,  // v0252-qwen4-xnhdef: balance pp 2k +2.66 % +-0.60 GAIN (see the field)
-    .hc_xnh_fast = false,    // v0252-qwen4-xnhdef: fast tg 2k -0.38 % +-0.34 LOSS
+    // v0252-qwen4-x16cap (xnhR97f, ABBA 8): fast pp 2k +3.09 % +-0.88 GAIN, 8k +4.65 % +-0.34 GAIN; tg 2k -0.10 % +-1.34, 8k
+    // +0.15 % +-0.86 OPEN. xnh runs only in a prefill (n > small_max): the decode path is untouched, so the xnhdef tg 2k
+    // -0.38 % +-0.34 (the earlier off reason) cannot be caused by it and does not outweigh the pp gains.
+    .hc_xnh_fast = true,
     .hc_dnr_balance = "2f",  // v0252-qwen4-hcdnrdef: balance pp 2k +2.04 % +-0.64 GAIN (see the field)
     .hc_dnr_fast = "0",      // v0252-qwen4-hcdnrdef: fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN
 };
@@ -563,7 +566,7 @@ inline constexpr Profile k_profile_gfx1151{
     .moep_fq = true,   // E (every mode): WHIRL_MOEP_FQ=0 turns it off
     .vision_attn_threads = 256,
     .ple_overlap = false,  // v0252-qwen4-pleov: 8060S OPEN, re-test list
-    .hc_xnh_balance = false,  // v0252-qwen4-xnhdef: balance 2k +3.33 % +-3.80 OPEN, off until proven
+    .hc_xnh_balance = true,   // v0252-qwen4-x16cap: balance pp 2k +6.58 % +-0.99 GAIN (xnh8sb), 8k +4.71 % +-0.25 GAIN (x16c8Sx8k)
     .hc_xnh_fast = true,      // v0252-qwen4-xnhdef: fast pp 2k +4.55 % +-1.84 GAIN (see the field)
     .hc_dnr_balance = "0",    // v0252-qwen4-hcdnrdef: no split-K HC down kernel in the gfx1151 object (not ported)
     .hc_dnr_fast = "0",

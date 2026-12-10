@@ -27,6 +27,12 @@ inline constexpr std::uint64_t am_ws_bytes = 512;
 // fd_splits: attention split-K partials (resolveFdSplits: 64, 256 with q4 KV, WHIRL_FD_SPLITS).
 std::uint64_t bufferBytes(const Config& cfg, std::uint32_t B, std::uint64_t ffs, std::uint64_t max_elems, std::uint32_t fd_splits = 64);
 
+// v0252-qwen4-x16cap (PLAN V1-169): bytes of the f16 activation scratch x16 for prefill batch B: B rows of the widest f16 matmul
+// input. On a hyper-connection model (qwen4exp, q4.hc with hc_count > 1) that includes the mixer's down / inject GEMM input,
+// hc E wide (Qwen4-35B-A3B: 8192 > in_max 4096) - sized for in_max only, a 4096-row prefill's down GEMM conversion wrote 64 MiB
+// into a 32 MiB x16 and the f16-xn norm (hc_xnh) / hc_dnr split-K were skipped at 8k. qwen35 / qwen35moe: max(in_max, E).
+std::uint64_t x16Bytes(const Config& cfg, std::uint32_t B);
+
 // v0252-kvlong2 (O1, PLAN V1-137): the f16 copy of a sequence's K / V that q8 / q8h / q4 prefill attention reads lives in
 // ffn_g / ffn_u (Model::allocScratch). rows: keys it holds (dq_rows); bytes_each: the size of ffn_g and of ffn_u; extra:
 // what both add over the FFN scratch (B * ffs * 4 each). ctx: keys one sequence may reach (CLI --ctx, the server's

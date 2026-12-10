@@ -209,8 +209,10 @@ void testProfiles() {
     CHECK(a.attn_sxn_kv_max == 0 && b.attn_sxn_kv_max == 40960);
     CHECK(!a.attn_pfx_f16r && !b.attn_pfx_f16r);  // v0252-attnlat: opt-in on both rows (WHIRL_ATTN_PFX=1)
     CHECK(a.gemm_tail && !b.gemm_tail);
-    // v0252-qwen4-xnhdef (PLAN V1-169): the HC f16-xn prefill norm: gfx1201 balance on / fast off, gfx1151 balance off / fast on
-    CHECK(a.hc_xnh_balance && !a.hc_xnh_fast && !b.hc_xnh_balance && b.hc_xnh_fast);
+    // v0252-qwen4-xnhdef / -x16cap (PLAN V1-169): the HC f16-xn prefill norm: gfx1201 balance on / fast off, gfx1151 balance on
+    // (x16cap: 2k +6.58 % +-0.99, 8k +4.71 % +-0.25) / fast on
+    // x16cap round 3: gfx1201 fast on too (xnhR97f: pp 2k +3.09 % +-0.88, 8k +4.65 % +-0.34; tg OPEN)
+    CHECK(a.hc_xnh_balance && a.hc_xnh_fast && b.hc_xnh_balance && b.hc_xnh_fast);
     // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off
     CHECK(std::string_view(a.hc_dnr_balance) == "2f" && std::string_view(a.hc_dnr_fast) == "0" &&
           std::string_view(b.hc_dnr_balance) == "0" && std::string_view(b.hc_dnr_fast) == "0");  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)

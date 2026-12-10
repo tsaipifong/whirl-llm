@@ -116,7 +116,7 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
     const u32 E = cfg.n_embd;
     const u32 HC = cfg.q4.hc_count;
     // v0252-qwen4-r97up16 (PLAN V1-169): the numerics flag hc_xnh (v0252-qwen4-xnhdef: the card's per-mode default in the plan,
-    // device::Profile::hc_xnh_balance / _fast - gfx1201 balance, gfx1151 fast; WHIRL_HC_XNH=1 / =0 force it on / off; precise
+    // device::Profile::hc_xnh_balance / _fast - since x16cap balance and fast on both cards; WHIRL_HC_XNH=1 / =0 force it on / off; precise
     // never): a balance / fast prefill norm (rows > small_max, not prec_dec: precise and every decode / verify step keep their kernels) writes res and the
     // grouped norm ONLY as f16 into x16 (hc_comb_norm_v4xh: hc_comb_norm_v4's arithmetic, then (_Float16)), registered as hcb.xn's
     // x16 conversion; hcMixRows then feeds the down(/inject) GEMM from x16 and runs hc_up_gm2vh_q8_0, whose epilogue reads that
@@ -146,6 +146,17 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
         x16_fp8 = false;
         hcb.xn_h = true;
         return;
+    }
+    // v0252-qwen4-x16cap: say once per process when only x16's size kept a balance / fast prefill off the f16-xn norm (before the
+    // fix every Qwen4 forward over 2048 rows, i.e. every 8k prompt; x16Bytes now covers hc E, so this is a guard only)
+    if (allow_h && gamma != 0 && nf().hc_xnh && k.hc_comb_norm_v4xh != nullptr && xnh_up && n > small_max && !nf().prec_dec &&
+        count * 2 > x16_bytes) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "whirl: hc_xnh skipped at %u rows: x16 %llu MiB < %llu MiB (f32 xn + f32_to_f16 kept)\n", n,
+                         static_cast<unsigned long long>(x16_bytes >> 20), static_cast<unsigned long long>((count * 2) >> 20));
+        }
     }
     if (hcb.xh_mode < 0) {
         const auto v = platform::env::get("WHIRL_HC_XH");

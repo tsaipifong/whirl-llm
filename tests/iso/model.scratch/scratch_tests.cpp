@@ -111,6 +111,59 @@ void testDqCopyCoversContext() {
     ISO_CHECK(q::dqCopyFits(0, 0, 0));
 }
 
+// v0252-qwen4-x16cap (PLAN V1-169): x16 holds B rows of the widest f16 matmul input; on a hyper-connection model that is the
+// mixer's down / inject GEMM input (hc E). The Qwen4-35B-A3B shape: in_max 4096 but hc E 8192, so a 4096-row prefill needs
+// 64 MiB (the old in_max sizing gave 32 MiB: the f16-xn norm and hc_dnr were skipped at 8k and the down GEMM's f32_to_f16
+// overran x16). Non-HC models: the old size; bufferBytes counts the HC size.
+q::Config qwen4() {
+    q::Config c;
+    c.n_embd = 2048;
+    c.n_ff = 512;
+    c.n_head = 16;
+    c.n_head_kv = 2;
+    c.head_dim = 256;
+    c.d_inner = 4096;
+    c.q4.hc = true;
+    c.q4.hc_count = 4;
+    c.q4.hc_rank = 256;
+    return c;
+}
+
+void testX16CoversHcWidth() {
+    const q::Config c = qwen4();
+    ISO_CHECK(q::x16Bytes(c, 4096) == 4096ull * 8192 * 2);         // 64 MiB: n 4096 x hc E 8192 f16
+    ISO_CHECK(q::x16Bytes(c, 4096) >= 4096ull * c.q4.hcWidth(c.n_embd) * 2);
+    // the estimate follows the HC size: at least + B * (hc E - in_max) * 2 against the same shape without hyper-connections
+    // (the HC model also adds hcb.res / xn / gate / lo / loa / inj / mres, so the difference is larger than the x16 growth)
+    q::Config n = c;
+    n.q4.hc = false;
+    ISO_CHECK(q::x16Bytes(n, 4096) == 4096ull * 4096 * 2);
+    ISO_CHECK(q::bufferBytes(c, 4096, 8192, 0, 64) - q::bufferBytes(n, 4096, 8192, 0, 64) >= q::x16Bytes(c, 4096) - q::x16Bytes(n, 4096));
+    // a non-HC model (the dense Swift shape): unchanged by either switch value
+    const q::Config d = dense();
+    ISO_CHECK(q::x16Bytes(d, 512) == 512ull * 17408 * 2);
+    // hc_count 1 is not an HC path (whirl/hc.h hcPath)
+    q::Config one = c;
+    one.q4.hc_count = 1;
+    ISO_CHECK(q::x16Bytes(one, 4096) == 4096ull * 4096 * 2);
+}
+
+// v0252-qwen4-x16cap: the down / inject GEMM input of a prefill forward over 2048 rows (the rows that overran before) fits:
+// count * 2 <= x16Bytes for every n up to the batch, i.e. hcNormLaunch's xnh test, hcDnr's and matmul's f32_to_f16 into x16
+void testX16HoldsHcDownInputPast2048() {
+    const q::Config c = qwen4();
+    const u64 W = c.q4.hcWidth(c.n_embd);
+    for (const std::uint32_t B : {4096u, 8192u, 16384u}) {
+        for (const std::uint32_t n : {2048u, 2049u, 3000u, 4096u, B}) {
+            if (n > B) continue;
+            const u64 count = static_cast<u64>(n) * W;
+            ISO_CHECK(count * 2 <= q::x16Bytes(c, B));
+        }
+    }
+    // before: B * in_max * 2 held only n <= 2048 of a 4096 batch
+    ISO_CHECK(2049ull * W * 2 > 4096ull * 4096 * 2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -119,6 +172,8 @@ int main(int argc, char** argv) {
                      {"max_elems_and_ffs_terms", testMaxElemsAndFfsTerms},
                      {"dq_ptab_term", testDqPtabTerm},
                      {"moe_adds_expert_buffers", testMoeAddsExpertBuffers},
-                     {"dq_copy_covers_context", testDqCopyCoversContext}},
+                     {"dq_copy_covers_context", testDqCopyCoversContext},
+                     {"x16_covers_hc_width", testX16CoversHcWidth},
+                     {"x16_holds_hc_down_input_past_2048", testX16HoldsHcDownInputPast2048}},
                     argc, argv);
 }

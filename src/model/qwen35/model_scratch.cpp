@@ -8,6 +8,7 @@
 #include "whirl/model.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -121,7 +122,16 @@ void Model::allocScratch(u32 fd_splits_, u32 dq_ctx) {
     const u64 in_max = std::max<u64>(std::max<u64>(cfg.n_ff, 2ull * cfg.n_embd), std::max<u64>(cfg.d_inner, static_cast<u64>(cfg.n_head) * cfg.head_dim));
     m.xq = m.alloc(max_verify_rows * in_max + 256);
     m.xd = m.alloc((max_verify_rows * in_max / 32 + 8) * 4);
-    m.x16_bytes = B * std::max<u64>(in_max, cfg.n_embd) * 2;
+    // v0252-qwen4-x16cap: the HC mixer's down / inject GEMM input (hc E) too (scratch.cpp x16Bytes). Sized for in_max only,
+    // a 4096-row Qwen4 prefill's down GEMM conversion wrote 64 MiB into a 32 MiB x16, and the f16-xn norm (hc_xnh) / hc_dnr
+    // split-K were skipped at 8k. No switch back to the old size (it would overrun); WHIRL_HC_XNH=0 / WHIRL_HC_DNR turn the
+    // 8k paths off with this size.
+    m.x16_bytes = x16Bytes(cfg, static_cast<std::uint32_t>(B));
+    // one line on a hyper-connection model: the size and its growth over the in_max sizing
+    if (const u64 old = B * std::max<u64>(in_max, cfg.n_embd) * 2; cfg.q4.hc && cfg.q4.hc_count > 1)
+        std::fprintf(stderr, "whirl: x16 %llu MiB for %llu rows (HC width; in_max sizing %llu MiB, +%llu MiB)\n",
+                     static_cast<unsigned long long>(m.x16_bytes >> 20), static_cast<unsigned long long>(B),
+                     static_cast<unsigned long long>(old >> 20), static_cast<unsigned long long>((m.x16_bytes - old) >> 20));
     m.x16 = m.alloc(m.x16_bytes);
     // GDN prefill x16b (fp8 rows + f16 rows from one norm) must fit in x16 for any batch > 16
     if (B > 16 && m.x16bOff() + B * cfg.n_embd * 2 > m.x16_bytes) throw ModelError("X16bOverflow");
