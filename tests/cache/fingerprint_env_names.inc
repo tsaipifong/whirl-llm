@@ -148,6 +148,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GDN_FQ8",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf: fused-dequant Q8_0 GEMM for the DeltaNet projections; same bits, hashed to be safe)
     "WHIRL_GDN_PREP16",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf c2: gdn_chunk_prep_s16 for the precise f32 chunk prep; same bits, hashed to be safe)
     "WHIRL_HC_XH",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c3: f16 norm copy, opt-in; same bits, hashed to be safe)
+    "WHIRL_HC_XNT",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-8hcn: token-major f16-xn norm, default on; same bits, hashed to be safe)
     "WHIRL_HC_DNK",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse: split-K HC down GEMM of a balance / fast prefill; other sum order, other bits)
     "WHIRL_HC_DNR",  // src/common/numerics.cpp (v0252-qwen4-r97hcdn / -r97hcgap / -hcdnrdef: plan flag hc_dnr, split-K gemmh twin for the HC down GEMM of a gfx1201 balance / fast prefill, default gfx1201 balance "2f"; other sum order, other bits, in bitsKey)
     "WHIRL_HC_CNV",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse c3: float4 combine + grouped norm of a balance / fast prefill, default on gfx1151; other sum order, other bits)

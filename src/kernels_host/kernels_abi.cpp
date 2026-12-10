@@ -800,7 +800,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_up_gm2v_q8_0, "hc_up_gm2v_q8_0"},  // v0252-qwen4-r97hcup (gfx1201 only): float4 gate-mean epilogue
         {&KernelTable::hc_comb_norm_v4xh, "hc_comb_norm_v4xh"},  // v0252-qwen4-r97up16 (gfx1201 only): norm -> res + f16 xn only
         {&KernelTable::hc_up_gm2vh_q8_0, "hc_up_gm2vh_q8_0"},  // v0252-qwen4-r97up16 (gfx1201 only): up epilogue reads the f16 xn
-        {&KernelTable::hc_up_gm_q8_0h, "hc_up_gm_q8_0h"},  // v0252-qwen4-xnh8s (gfx1151 only): hc_up_gm_q8_0 reading the f16 xn
+        {&KernelTable::hc_up_gm_q8_0h, "hc_up_gm_q8_0h"},
+        {&KernelTable::hc_comb_norm_v4xt, "hc_comb_norm_v4xt"},  // v0252-qwen4-8hcn (gfx1151 only): hc_comb_norm_v4xh token-major (same bits)  // v0252-qwen4-xnh8s (gfx1151 only): hc_up_gm_q8_0 reading the f16 xn
         {&KernelTable::hc_dnr_q8_0, "hc_dnr_q8_0"},  // v0252-qwen4-r97hcdn / -r97hcgap (gfx1201 only): split-K HC down GEMM (WHIRL_HC_DNR)
         {&KernelTable::hc_dnr64_q8_0, "hc_dnr64_q8_0"},
         {&KernelTable::hc_dnr_f16, "hc_dnr_f16"},  // v0252-qwen4-r97hcgap: f16-weight twin (WHIRL_HC_DNR "<S>f", after dequant_f16)
