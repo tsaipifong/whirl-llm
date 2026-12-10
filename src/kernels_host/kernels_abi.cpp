@@ -36,6 +36,28 @@ int gemvhwEnv() {
     return v;
 }
 
+GemvqwSel gemvqwEnv() {
+    static const GemvqwSel v = [] {
+        GemvqwSel r;
+        const std::optional<std::string> e = getEnv("GEMVQW");
+        if (!e || e->empty()) return r;
+        r.has = true;
+        unsigned f[3] = {0, 0, 0};
+        std::size_t a = 0;
+        for (int i = 0; i < 3 && a <= e->size(); ++i) {
+            std::size_t b = e->find(':', a);
+            if (b == std::string::npos) b = e->size();
+            f[i] = static_cast<unsigned>(std::max(0, std::atoi(e->substr(a, b - a).c_str())));
+            a = b + 1;
+        }
+        r.big = f[0] < kGemvqwRows.size() ? f[0] : 0;
+        r.small = f[1] < kGemvqwRows.size() ? f[1] : 0;
+        r.rows = f[2];
+        return r;
+    }();
+    return v;
+}
+
 int gemvhWavesEnv() {
     const std::optional<std::string> e = getEnv("GEMVH_WAVES");
     return e ? std::atoi(e->c_str()) : 0;
@@ -427,6 +449,8 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
         // v0252-qwen4-r97dec (gfx1201 code object only, q8_0): the multi-wave gemvh
         k.gemvhw[ti(t)] = L.opt(std::string("gemvhw_") + sfx(t));
         k.gemvhw2[ti(t)] = L.opt(std::string("gemvhw2_") + sfx(t));
+        if (t == QType::q8_0)  // v0252-qwen4-gemvq: one-token Q8_0 int8 GEMV variants
+            for (std::size_t v = 1; v < k.gemvqw.size(); ++v) k.gemvqw[v] = L.opt("gemvqw" + std::to_string(v) + "_q8_0");
         // v0252-c3port (feat026-moedec L1; gfx1201 code object only, no f16 entry): gemvh on f32 x
         k.gemvhf[ti(t)] = L.opt(std::string("gemvhf_") + sfx(t));
         k.gemvhf2[ti(t)] = L.opt(std::string("gemvhf2_") + sfx(t));

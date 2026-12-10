@@ -99,6 +99,21 @@ GemvPlan chooseGemvTile(const MatShape* mats, std::size_t n_mats, std::uint32_t 
         }
     }
     GemvPlan p;
+    // v0252-qwen4-gemvq: one-token Q8_0 variant by launch size (same GvArgs ABI; gqu / gqw same bits, gqk summation order)
+    if (n == 1 && w.ty == GgmlType::q8_0 && (tn.qw_big != 0 || tn.qw_small != 0)) {
+        std::uint32_t total_rows = 0;
+        bool fit = true;
+        for (std::size_t si = 0; si < n_mats; ++si) {
+            total_rows += mats[si].nrows;
+            fit = fit && mats[si].ncols % 256 == 0 && mats[si].row_bytes % 16 == 0;
+        }
+        const std::uint8_t v = total_rows >= tn.qw_rows ? tn.qw_big : tn.qw_small;
+        if (fit && v >= 1 && v < k.gemvqw.size() && k.gemvqw[v] != nullptr) {
+            f = k.gemvqw[v];
+            rows_per_block = kernels::kGemvqwRows[v];
+            p.block = Dim3{kernels::kGemvqwThreads[v], 1, 1};
+        }
+    }
     // one-token entries always take GvArgs (gv_grp); a multi-token group takes the twin
     const bool twin = n >= 2 && n_mats > 1 && fg != nullptr && n <= gvNmax(w.ty, tn.gv_nmax_override);
     if (twin) f = fg;

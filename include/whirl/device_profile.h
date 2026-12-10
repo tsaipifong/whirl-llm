@@ -68,6 +68,11 @@ struct Profile {
     // (kernels/gemv_hw.hip: 8 waves per tile, 7 copy the weights, same bits as gemvh_<T>) when the code object has it;
     // 0 = off. WHIRL_GEMVHW=0 turns it off, =<n> sets the limit (kernels::gemvhwEnv)
     std::uint32_t gemvhw_max_tiles;
+    // v0252-qwen4-gemvq (PLAN V1-169): one-token Q8_0 int8 decode GEMV (balance / fast) variant gemvqw<v>_q8_0
+    // (kernels/shared/gemv_qw.h, ids 1..8, 0 = gemvq_q8_0) for launches of >= gemvqw_rows total rows (big) and of fewer
+    // (small). WHIRL_GEMVQW=<big>:<small>:<rows> replaces the three, =0 turns it off (kernels::gemvqwEnv)
+    std::uint8_t gemvqw_big, gemvqw_small;
+    std::uint32_t gemvqw_rows;
     // f16 GEMM outputs (h16) are decided from the tuner's candidate list, not the tuned choices (the code
     // object has no h16 fused / dequant GEMM; GEMVH-2)
     bool h16_from_candidates;
@@ -333,6 +338,9 @@ inline constexpr Profile k_profile_gfx1201{
     .gemvh_grid_by_rows = false,
     .gemvh_group_dense = false,  // v0252-8sdec: the gfx1201 object has no gemvhg (unchanged)
     .gemvhw_max_tiles = 32,  // v0252-qwen4-r97dec: kt bench n 1 faster for every shape <= 32 tiles; screen precise tg 2k +5.67 % +-0.81, 8k +5.53 % +-0.50, bitwise (PLAN V1-169)
+    .gemvqw_big = 1,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_small = 2,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_rows = 9217,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
     .h16_from_candidates = false,
     .gemms_tie_larger_bm = false,
     .fdq_default = 0,
@@ -449,6 +457,9 @@ inline constexpr Profile k_profile_gfx1151{
     // bits SAME every round, kt gemvhg invariant. WHIRL_GEMVH_GRP=0 = one gemvh launch per matrix.
     .gemvh_group_dense = true,  // v0252-8sgrp: default on (8060S precise decode / verify, same bits)
     .gemvhw_max_tiles = 0,  // v0252-qwen4-r97dec: no gemvhw in the gfx1151 object
+    .gemvqw_big = 7,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_small = 1,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_rows = 8193,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
     .h16_from_candidates = true,
     .gemms_tie_larger_bm = true,
     .fdq_default = 2,  // t2 (v0251-a3port; v0251-judge1 sec 1 screening)

@@ -81,6 +81,10 @@ struct GemvTune {
     // feat026-ggemv (WHIRL_GEMV_K): gfx1151 MXFP4 gemvk variant per n; 0 = off (default, the gemvq_mr / gemvw
     // path), 1..10 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
     const GemvR* gemv_k = nullptr;
+    // v0252-qwen4-gemvq: n = 1 Q8_0 launches run gemvqw<v>_q8_0, v = qw_big for >= qw_rows total rows, qw_small below
+    // (0 = gemvq_q8_0); needs ncols % 256 == 0 and row_bytes % 16 == 0 for every matrix
+    std::uint8_t qw_big = 0, qw_small = 0;
+    std::uint32_t qw_rows = 0;
 };
 inline constexpr std::uint8_t kGemvkAuto = 15;
 // gemvk variant for one launch of K = ncols over total_rows rows: the K-wave count KW (8, 4, 2) with no idle

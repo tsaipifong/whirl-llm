@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
                      {"matmul_path", testMatmulPath},
                      {"gemv_tile", testGemvTile},
                      {"gemv_k", testGemvK},  // v0251-a6port (feat026-ggemv), the order of whirl-ops-tests
+                     {"gemvqw_sel", testGemvqwSel},  // v0252-qwen4-gemvq
                      {"gemv_wide", testGemvWide},
                      {"gemm", testOpsGemm},
                      {"gemmfq", testOpsGemmFq},

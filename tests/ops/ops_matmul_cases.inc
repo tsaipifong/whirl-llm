@@ -159,6 +159,46 @@ void testGemvTile() {
 
 // feat026-ggemv / v0251-a6port: the gemvk selector (TuneTable::gemv_k through GemvTune::gemv_k) and its auto rule;
 // nullptr or an all-0 row = the 0.2.5 gemvq path; the 8060S dense profile row routes 5 / 6 tokens to v7
+// v0252-qwen4-gemvq: n = 1 Q8_0 launches take gemvqw<v>_q8_0 by total rows (big >= qw_rows > small), with its rows per
+// block / threads; any other n, type, a non-256 k or a missing kernel keeps gemvq
+void testGemvqwSel() {
+    ops::GemvR r{};
+    r.fill(1);
+    std::array<ops::GemvR, kn::kNTypes> w{};
+    ops::GemvR wh{};
+    kn::KernelTable k = actTable(false);  // gemvq_q8_0 + the q4_k set, grouped ABI
+    for (std::size_t v = 1; v < k.gemvqw.size(); ++v) k.gemvqw[v] = tag("gemvqw" + std::to_string(v) + "_q8_0");
+    ops::GemvTune tn{&r, &w, &wh, 0};
+    const ops::MatShape few[1] = {mat(GgmlType::q8_0, 260, 8192)};
+    const ops::MatShape many[3] = {mat(GgmlType::q8_0, 8192, 2048), mat(GgmlType::q8_0, 512, 2048), mat(GgmlType::q8_0, 512, 2048)};
+    auto p = ops::chooseGemvTile(few, 1, 1, k, tn);  // off by default
+    CHECK(nameOf(p.f) == "gemvq_q8_0" && p.rows_per_block == 8 && p.block.x == 256);
+    tn.qw_big = 3;
+    tn.qw_small = 5;
+    tn.qw_rows = 2048;
+    p = ops::chooseGemvTile(few, 1, 1, k, tn);
+    CHECK(nameOf(p.f) == "gemvqw5_q8_0" && p.grouped && p.rows_per_block == 1 && p.grid[0].x == 260 && p.block.x == 256);
+    p = ops::chooseGemvTile(many, 3, 1, k, tn);
+    CHECK(nameOf(p.f) == "gemvqw3_q8_0" && p.grouped && p.rows_per_block == 8 && p.grid[0].x == 1024 + 64 + 64 && p.block.x == 256);
+    tn.qw_small = 6;
+    p = ops::chooseGemvTile(few, 1, 1, k, tn);
+    CHECK(nameOf(p.f) == "gemvqw6_q8_0" && p.block.x == 128 && p.grid[0].x == 260);
+    tn.qw_small = 4;
+    p = ops::chooseGemvTile(few, 1, 1, k, tn);
+    CHECK(nameOf(p.f) == "gemvqw4_q8_0" && p.rows_per_block == 2 && p.grid[0].x == 130);
+    p = ops::chooseGemvTile(many, 3, 4, k, tn);  // multi-token: unchanged
+    CHECK(nameOf(p.f).find("gemvqw") == std::string::npos);
+    const ops::MatShape odd[1] = {mat(GgmlType::q8_0, 260, 2112)};  // k % 256 != 0
+    p = ops::chooseGemvTile(odd, 1, 1, k, tn);
+    CHECK(nameOf(p.f) == "gemvq_q8_0" && p.block.x == 256);
+    const ops::MatShape q4[1] = {mat(GgmlType::q4_k, 260, 8192)};
+    p = ops::chooseGemvTile(q4, 1, 1, k, tn);
+    CHECK(nameOf(p.f).find("gemvqw") == std::string::npos);
+    k.gemvqw[4] = nullptr;
+    p = ops::chooseGemvTile(few, 1, 1, k, tn);
+    CHECK(nameOf(p.f) == "gemvq_q8_0" && p.rows_per_block == 8);
+}
+
 void testGemvK() {
     ops::GemvR r{};
     r.fill(1);
