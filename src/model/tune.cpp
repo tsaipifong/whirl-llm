@@ -932,6 +932,11 @@ whirl::numerics::Target numericsTarget(const Model& m) {
                  (m.k.hc_dnr_q8_0 != nullptr || m.k.hc_dnr64_q8_0 != nullptr || m.k.hc_dnr_f16 != nullptr);
     t.hc_dnr_balance = nu::parseHcDnr(prof.hc_dnr_balance).value_or(0);
     t.hc_dnr_fast = nu::parseHcDnr(prof.hc_dnr_fast).value_or(0);
+    // v0252-qwen4-r97c0 (PLAN V1-169): the device-written QSA prefill cache rows (flag qsa_pfdev): a QSA model (cfg.q4.qsa) and the code
+    // object's qsa_kstore + qsa_kpool; the card's per-mode default (gfx1201 balance / fast on)
+    t.k_qsa_pfdev = m.cfg.q4.qsa && m.k.qsa_kstore != nullptr && m.k.qsa_kpool != nullptr;
+    t.qsa_pfdev_balance = prof.qsa_pfdev_balance;
+    t.qsa_pfdev_fast = prof.qsa_pfdev_fast;
     t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
     // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
     // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)

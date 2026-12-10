@@ -786,6 +786,9 @@ protected:
     struct QsaSeqCache {
         DevPtr dev = 0;
         std::vector<float> host;
+        // v0252-qwen4-r97c0: positions [st_lo, st_hi] (empty when st_lo > st_hi) written only on the device by a
+        // WHIRL_QSA_PFDEV prefill: the host mirror of those rows is stale until qsaHostRows fetches them
+        std::uint32_t st_lo = 1, st_hi = 0;
     };
     struct QsaBufs {
         DevPtr kraw = 0;
@@ -810,6 +813,20 @@ protected:
         std::shared_ptr<void> pin_rows;  // [n_slots][max_small_batch][D] keys down, [n_slots][max_small_batch][2 D] rows up
         std::uint32_t kr_n = 0;
         bool kr_pend = false;
+        // v0252-qwen4-r97c0 (PLAN V1-169): WHIRL_QSA_PFDEV=1 (read once into pf_env): a prefill forward (one sequence, more
+        // than max_small_batch rows) writes each QSA layer's cache rows on the device (qsaDevRows) instead of the per-layer
+        // sync + download + host writeRow + upload; the host mirror of those rows is owed (pf_pend: pf_n rows of sequence
+        // pf_seq, positions h_pos); at the next host step qsaPfPool marks them stale (PFDEV=1: qsaHostRows fetches the few
+        // rows a later host pooling reads) or fills the mirror in full (PFDEV=2 / PFCHECK). Never precise (RoPE last bits).
+        int pf_env = -1;
+        int pf_check = -1;  // WHIRL_QSA_PFCHECK=1: qsaPfPool compares the device pooled keys with the host ones (stderr)
+        int pf_time = 0;    // WHIRL_QSA_PFTIME=1: the host mirror fetch / fill times on stderr
+        // try3: pf_tail [n_slots][c][2 D] f32 device gather of the incomplete block's rows [pf_tlo, pf_tlo + pf_tn) (qsaPfTail)
+        DevPtr pf_tail = 0;
+        std::uint32_t pf_tlo = 0, pf_tn = 0;
+        bool pf_pend = false;
+        std::uint32_t pf_n = 0, pf_seq = 0;
+        std::vector<float> h_pf;
         // v0252-qwen4-sparse (PLAN V1-166): rows = the cache rows per layer (max_ctx rounded up to c, at least the dense limit);
         // sparse_fwd: this forward runs the block-sparse path (a row past the dense limit, WHIRL_QSA_SPARSE on). Device
         // scratch of qsaSparseAttn for up to kSpRows rows at a time: qidx [max_batch][H D] (the indexer query rows),
@@ -860,7 +877,13 @@ protected:
     void qsaDeferEnsure();
     void qsaDeferred(bool prev);  // pool one deferred row (prev or cur) into the host mirror + device cache
     void qsaFlush();              // pool every deferred row still owed (before an eager forward / a new capture)
-    void qsaRowsPool();           // v0252-qwen4-mtp: pool the small eager forward's rows (qsab.kr), once per forward
+    // v0252-qwen4-mtp: pool the small eager forward's rows (qsab.kr), once per forward; pf (v0252-qwen4-r97c0): also the
+    // host mirror a WHIRL_QSA_PFDEV prefill left owed (false at the end of that forward itself: the next host step pools it)
+    void qsaRowsPool(bool pf = true);
+    bool qsaPfOn();    // v0252-qwen4-r97c0: WHIRL_QSA_PFDEV=1
+    void qsaPfPool();  // v0252-qwen4-r97c0: the owed host mirror rows of a device-written prefill (one sync, no upload)
+    void qsaHostRows(std::uint32_t s, std::uint32_t lo, std::uint32_t hi);  // v0252-qwen4-r97c0: fetch stale host mirror rows
+    void qsaPfTail(std::size_t i, std::uint32_t n);  // v0252-qwen4-r97c0 try3: device gather of the tail rows of layer i
 };
 
 }  // namespace whirl::qwen35

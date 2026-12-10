@@ -304,6 +304,14 @@ struct Profile {
     // gfx1151: no split-K kernel in the object (not ported) -> off
     const char* hc_dnr_balance;
     const char* hc_dnr_fast;
+    // v0252-qwen4-r97c0 (PLAN V1-169): the per-mode default of the device-written QSA indexer cache rows of a prefill
+    // (qsa_kstore / qsa_kpool instead of the per-layer host round trip; numerics::Target::qsa_pfdev_balance / _fast -> flag
+    // qsa_pfdev; precise never: the device RoPE of the pooled keys differs from the host one in the last bits). WHIRL_QSA_PFDEV
+    // =1 / =0 force it (balance / fast). Screens (ADR-0019, paired change +- 95 %, ABBA 8 rounds, try3): gfx1201 pp balance 2k
+    // +8.67 % +-1.22, balance 8k +7.95 % +-0.41 GAIN, fast 2k +4.58 % +-7.62 OPEN (try2 same prefill path +8.58 % +-0.65 GAIN);
+    // tg balance 2k -0.17 % +-0.68, fast 2k -0.27 % +-1.43, balance 8k -0.22 % +-0.46 OPEN -> on; gfx1151 not screened -> off
+    bool qsa_pfdev_balance;
+    bool qsa_pfdev_fast;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -405,6 +413,8 @@ inline constexpr Profile k_profile_gfx1201{
     .hc_xnh_fast = true,
     .hc_dnr_balance = "2f",  // v0252-qwen4-hcdnrdef: balance pp 2k +2.04 % +-0.64 GAIN (see the field)
     .hc_dnr_fast = "0",      // v0252-qwen4-hcdnrdef: fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN
+    .qsa_pfdev_balance = true,  // v0252-qwen4-r97c0: balance pp 2k +8.67 % +-1.22 GAIN, tg OPEN (see the field)
+    .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -570,6 +580,8 @@ inline constexpr Profile k_profile_gfx1151{
     .hc_xnh_fast = true,      // v0252-qwen4-xnhdef: fast pp 2k +4.55 % +-1.84 GAIN (see the field)
     .hc_dnr_balance = "0",    // v0252-qwen4-hcdnrdef: no split-K HC down kernel in the gfx1151 object (not ported)
     .hc_dnr_fast = "0",
+    .qsa_pfdev_balance = false,  // v0252-qwen4-r97c0: not screened on the 8060S
+    .qsa_pfdev_fast = false,
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

@@ -251,6 +251,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"HEADQ", &S::headq},  // v0252-headq (fast Q4_K copy of the output head)
         {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (HC f16-xn prefill norm, per-card per-mode default)
         {"HC_DNR", &S::hc_dnr},  // v0252-qwen4-hcdnrdef (HC down split-K of a prefill mixer, per-card per-mode default)
+        {"QSA_PFDEV", &S::qsa_pfdev},  // v0252-qwen4-r97c0 (device-written QSA prefill cache rows, per-card per-mode default)
     }};
     return t;
 }
@@ -712,6 +713,17 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         const std::optional<std::uint32_t> v = e.hc_dnr ? parseHcDnr(*e.hc_dnr) : std::nullopt;
         F.hc_dnr = v ? *v : def;
     }
+    // v0252-qwen4-r97c0 (PLAN V1-169): the QSA indexer cache rows of a prefill written on the device (qsa_kstore / qsa_kpool,
+    // Context::qsaAttn) instead of the per-layer sync + download + host pooling + upload; the host mirror is fetched lazily.
+    // The device RoPE of the pooled keys differs from the host's in the last bits (pfcheck: typical rel 3e-7 .. 8.5e-6), which
+    // can change a balance / fast sparse selection: balance / fast only, precise never. Default = the card's per-mode row
+    // (device::Profile::qsa_pfdev_balance / _fast: gfx1201 on / on, gfx1151 off / off); WHIRL_QSA_PFDEV=1 forces it on, =0 off,
+    // any other value keeps the default (Context::qsaPfOn reads "2" itself: the probe's full host mirror). Needs a QSA model
+    // and the kernels (Target::k_qsa_pfdev).
+    if (r.mode != Mode::precise && t.k_qsa_pfdev) {
+        const bool def = r.mode == Mode::balance ? t.qsa_pfdev_balance : t.qsa_pfdev_fast;
+        F.qsa_pfdev = e.qsa_pfdev && *e.qsa_pfdev == "1" ? true : e.qsa_pfdev && *e.qsa_pfdev == "0" ? false : def;
+    }
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags
@@ -928,6 +940,10 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
             else if (!parseHcDnr(*v))
                 p.ignored.push_back(std::format("WHIRL_HC_DNR={} ignored: not 0 or 2 / 4 / 8 / 16 with an optional m or f (the card's default is kept)", *v));
         }
+    // v0252-qwen4-r97c0: WHIRL_QSA_PFDEV in precise is noted once (the flag stays off: the device pooled keys differ in bits)
+    if (items)
+        if (const Raw& v = e.qsa_pfdev; v && p.mode == Mode::precise)
+            p.ignored.push_back(std::format("WHIRL_QSA_PFDEV={} ignored: the device-written QSA prefill rows are balance / fast only (precise never takes it)", *v));
     // v0252-attnsx: WHIRL_ATTN_SXN other than "0" outside balance is noted once (it rides on the balance-only attn_sx)
     if (items)
         if (const Raw& v = e.attn_sxn; v && *v != "0" && p.mode != Mode::balance)

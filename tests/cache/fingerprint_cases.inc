@@ -549,6 +549,11 @@ static void testFingerprintCoversBitsKey() {
         t.k_hc_dnr = true;
         t.hc_dnr_balance = s8060 ? 0u : (2u | nu::hc_dnr_f16);
         t.hc_dnr_fast = 0u;
+        // v0252-qwen4-r97c0: a QSA target with qsa_kstore / qsa_kpool and the shipped rows (gfx1201 balance / fast on;
+        // WHIRL_QSA_PFDEV changes bitsKey in balance / fast; never in precise)
+        t.k_qsa_pfdev = true;
+        t.qsa_pfdev_balance = !s8060;
+        t.qsa_pfdev_fast = !s8060;
         return t;
     };
     std::vector<std::string> names;

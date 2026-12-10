@@ -32,6 +32,9 @@
 #include <algorithm>  // v0252-qwen4-qsaunion
 #include <cstdio>  // v0252-qwen4-sparse: WHIRL_QSA_DUMPSEL
 #include <cstdlib>  // v0252-qwen4-qsaunion: std::strtoul, std::atexit
+#include <chrono>  // v0252-qwen4-r97c0: WHIRL_QSA_PFTIME
+#include <cmath>  // v0252-qwen4-r97c0: std::fabs (WHIRL_QSA_PFCHECK)
+#include <cstring>  // v0252-qwen4-r97c0: std::memcmp (WHIRL_QSA_PFCHECK)
 #include <vector>
 
 namespace whirl::qwen35 {
@@ -140,10 +143,34 @@ void Context::qsaAttn(std::size_t i, u32 n) {
         attnBlock(layers[i].attn, kvLayer(i), n);
         return;
     }
+    if (bplan == nullptr && qsaPfOn()) {
+        // v0252-qwen4-r97c0 (PLAN V1-169): the cache rows of this forward on the device (raw key copy + pooled keys, the
+        // reference's order), no host stop here; the host mirror is owed to the next host step (qsaPfPool). A forward with
+        // rows of several sequences keeps the host path below (qsaDevRows writes cur_seq's cache only).
+        matmul(qsa_layers[i].k_proj, h, qsab.kraw, n, false);
+        qsaDevRows(i, n, qsab.kraw, D);
+        qsab.pf_pend = true;
+        qsab.pf_n = n;
+        qsab.pf_seq = cur_seq;
+        qsaPfTail(i, n);  // try3: the incomplete block's rows the next host pooling reads, gathered on the device
+        mark(OpClass::attn);
+        q4prof::lap(stream, q4prof::qsa_idx);
+        if (qsab.sparse_fwd) {
+            qsaSparseAttn(i, n);
+            return;
+        }
+        attnBlock(layers[i].attn, kvLayer(i), n);
+        return;
+    }
     matmul(qsa_layers[i].k_proj, h, qsab.kraw, n, false);
     if (qsab.h_kraw.size() < static_cast<std::size_t>(n) * D) qsab.h_kraw.resize(static_cast<std::size_t>(n) * D);
     hip::streamSync(stream);
     hip::download(qsab.h_kraw.data(), qsab.kraw, static_cast<std::size_t>(n) * D * 4);
+    // v0252-qwen4-r97c0: the stale rows (a device-written prefill's) each row's block reads, all before any host write
+    for (u32 t = 0; t < n; ++t) {
+        const u32 p = static_cast<u32>(qsab.h_pos[t]);
+        qsaHostRows(qsab.h_seq[t], p + 1 >= g.c ? p + 1 - g.c : 0, p);
+    }
     // rows in order (positions ascending within a sequence), then each touched sequence's row range back to the device
     std::vector<std::pair<u32, u32>> span(qsab.seqs.size() + n, {~0u, 0u});
     for (u32 t = 0; t < n; ++t) {
@@ -195,6 +222,7 @@ void Context::qsaDeferEnsure() {
 // Pools one deferred row: the same writeRow per QSA layer as qsaAttn, on the host mirror; the touched cache row of each
 // layer goes back to the device with an async copy from pinned memory (the next deferred pooling syncs the stream first).
 void Context::qsaDeferred(bool prev) {
+    qsaPfPool();  // v0252-qwen4-r97c0: a device-written prefill's host mirror rows come first (earlier positions)
     bool& pend = prev ? qsab.pend_prev : qsab.pend_cur;
     if (!pend) return;
     pend = false;
@@ -213,6 +241,7 @@ void Context::qsaDeferred(bool prev) {
     q4prof::xfer(t);
     const u32 p = static_cast<u32>(*pin_pos);
     QsaSeqCache& c = qsaSeq(s);
+    qsaHostRows(s, p + 1 >= g.c ? p + 1 - g.c : 0, p);  // v0252-qwen4-r97c0: stale rows of a device-written prefill
     for (std::size_t i = 0; i < qsab.slot.size(); ++i) {
         if (qsab.slot[i] < 0) continue;
         const std::size_t sl = static_cast<std::size_t>(qsab.slot[i]);
@@ -228,7 +257,8 @@ void Context::qsaDeferred(bool prev) {
 // v0252-qwen4-mtp: the rows a small eager forward left in qsab.kr (qsaAttn above): one download and one sync, then per QSA
 // layer the same writeRow of each row in order as qsaAttn's eager path and the touched row range back to the device (async
 // from pinned memory; the next pooling syncs before it reuses the staging).
-void Context::qsaRowsPool() {
+void Context::qsaRowsPool(bool pf) {
+    if (pf) qsaPfPool();
     if (!qsab.kr_pend) return;
     qsab.kr_pend = false;
     const u32 n = qsab.kr_n;
@@ -242,6 +272,11 @@ void Context::qsaRowsPool() {
     hip::downloadAsync(pin_k, qsab.kr, static_cast<std::size_t>(S) * max_small_batch * D * 4, stream);
     hip::streamSync(stream);
     q4prof::xfer(t);
+    // v0252-qwen4-r97c0: the stale rows (a device-written prefill's) each row's block reads, all before any host write
+    for (u32 t = 0; t < n; ++t) {
+        const u32 p = static_cast<u32>(qsab.h_pos[t]);
+        qsaHostRows(qsab.h_seq[t], p + 1 >= g.c ? p + 1 - g.c : 0, p);
+    }
     for (std::size_t i = 0; i < qsab.slot.size(); ++i) {
         if (qsab.slot[i] < 0) continue;
         const std::size_t sl = static_cast<std::size_t>(qsab.slot[i]);
@@ -271,6 +306,182 @@ void Context::qsaRowsPool() {
             up_off += cnt;
         }
     }
+}
+
+// v0252-qwen4-r97c0 (PLAN V1-169): numerics flag qsa_pfdev (gfx1201 balance / fast default on, WHIRL_QSA_PFDEV=1 / =0) turns on the device-written prefill cache rows (qsaAttn) in balance /
+// fast (the device pooled keys differ from the host ones in the last bits of the RoPE: never precise).
+// WHIRL_QSA_PFDEV=2: the same, but the host mirror is filled in full at the next host step (try1's form, kept for the probe).
+bool Context::qsaPfOn() {
+    if (qsab.pf_env < 0) {
+        const auto v = platform::env::get("WHIRL_QSA_PFDEV");
+        const bool ok = k.qsa_kstore != nullptr && k.qsa_kpool != nullptr;  // (kernels in the code object)
+        // the plan flag (numerics loadFlags: the card's per-mode default, WHIRL_QSA_PFDEV=1 / =0 force it; precise never);
+        // WHIRL_QSA_PFDEV=2 (probe): the full host mirror at the next host step instead of the lazy fetch
+        qsab.pf_env = (!ok || !nf().qsa_pfdev) ? 0 : (v && *v == "2") ? 2 : 1;
+        const auto c = platform::env::get("WHIRL_QSA_PFCHECK");
+        qsab.pf_check = (c && *c == "1") ? 1 : 0;
+        const auto t = platform::env::get("WHIRL_QSA_PFTIME");
+        qsab.pf_time = (t && *t == "1") ? 1 : 0;
+    }
+    return qsab.pf_env >= 1 && num_plan.mode != numerics::Mode::precise;
+}
+
+// The host mirror rows [lo, hi] of sequence s, in every QSA layer, before a host writeRow may read them (its block's
+// earlier raw keys): the rows a WHIRL_QSA_PFDEV prefill wrote only on the device (c.st_lo .. c.st_hi) are downloaded
+// once, then no longer stale. The device cache is always current (every host write is uploaded), so a refetch is harmless.
+void Context::qsaHostRows(u32 s, u32 lo, u32 hi) {
+    if (s >= qsab.seqs.size()) return;
+    QsaSeqCache& c = qsab.seqs[s];
+    if (c.st_lo > c.st_hi) return;
+    const u32 a = std::max(lo, c.st_lo), b = std::min(hi, c.st_hi);
+    if (a > b) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const qsa::CacheGeom g{cfg.q4.idx_dim, cfg.q4.compress, qsaRows()};
+    const std::size_t rf = g.rowFloats();
+    hip::streamSync(stream);
+    for (std::size_t i = 0; i < qsab.slot.size(); ++i) {
+        if (qsab.slot[i] < 0) continue;
+        const std::size_t off = g.floats() * static_cast<std::size_t>(qsab.slot[i]) + static_cast<std::size_t>(a) * rf;
+        hip::download(c.host.data() + off, c.dev + off * 4, static_cast<std::size_t>(b - a + 1) * rf * 4);
+    }
+    if (a <= c.st_lo) {
+        if (b >= c.st_hi) c.st_lo = 1, c.st_hi = 0;  // all fetched
+        else c.st_lo = b + 1;
+    } else if (b >= c.st_hi) {
+        c.st_hi = a - 1;
+    }  // (a range inside: the hull stays; the refetch is harmless)
+    if (qsab.pf_time == 1)
+        std::fprintf(stderr, "[qsa-pftime] host rows %u..%u fetched in %.3f ms\n", a, b,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// v0252-qwen4-r97c0 try3: per QSA layer of a WHIRL_QSA_PFDEV=1 prefill (no PFCHECK), the rows of the block the forward's
+// last row leaves incomplete ([tlo, hi], at most c - 1 rows; none when the last row completes a block) are copied on the
+// device (async, stream order after qsa_kstore / qsa_kpool) into pf_tail [slot][c][2 D]; qsaPfPool fetches all of them
+// with one download at the next host step, so the first decode pooling (which reads exactly those raw keys) needs no
+// per-layer synchronous download. Rows further back stay stale for qsaHostRows (a rewind / re-run).
+void Context::qsaPfTail(std::size_t i, u32 n) {
+    qsab.pf_tn = 0;
+    if (qsab.pf_env != 1 || qsab.pf_check == 1) return;
+    const qsa::CacheGeom g{cfg.q4.idx_dim, cfg.q4.compress, qsaRows()};
+    u32 hi = 0;
+    bool any = false;
+    for (u32 t = 0; t < n; ++t) {
+        const u32 p = static_cast<u32>(qsab.h_pos[t]);
+        if (p >= g.rows) continue;
+        hi = any ? std::max(hi, p) : p;
+        any = true;
+    }
+    if (!any) return;
+    const u32 tlo = (hi + 1) / g.c * g.c;
+    if (tlo > hi) return;  // the last row completes its block
+    const std::size_t rf = g.rowFloats();
+    const u64 S = std::max<u32>(qsab.n_slots, 1);
+    if (qsab.pf_tail == 0) qsab.pf_tail = alloc(S * g.c * rf * 4);
+    const std::size_t sl = static_cast<std::size_t>(qsab.slot[i]);
+    const DevPtr cache = qsaSeq(cur_seq).dev;
+    hip::copyAsync(qsab.pf_tail + sl * g.c * rf * 4, cache + (g.floats() * sl + static_cast<std::size_t>(tlo) * rf) * 4,
+                   static_cast<std::size_t>(hi - tlo + 1) * rf * 4, stream);
+    qsab.pf_tlo = tlo;
+    qsab.pf_tn = hi - tlo + 1;
+}
+
+// The end of a WHIRL_QSA_PFDEV prefill forward's bookkeeping, at the next host step. PFDEV=1 (and no PFCHECK): the
+// forward's rows only join the sequence's stale range (qsaHostRows fetches the few a later host pooling needs). PFDEV=2
+// or WHIRL_QSA_PFCHECK=1: one sync, per QSA layer one download of the forward's rows and the host writeRow of each (the
+// host mirror in full); PFCHECK compares the device pooled key of every completed block with the host one (count, max
+// absolute / relative difference, the first differing keys) on stderr.
+void Context::qsaPfPool() {
+    if (!qsab.pf_pend) return;
+    qsab.pf_pend = false;
+    const u32 n = qsab.pf_n;
+    const u32 D = cfg.q4.idx_dim;
+    const qsa::CacheGeom g{D, cfg.q4.compress, qsaRows()};
+    const qsa::Rope rope{cfg.n_rot, cfg.rope_base};
+    const std::size_t rf = g.rowFloats();
+    u32 lo = ~0u, hi = 0;
+    for (u32 t = 0; t < n; ++t) {
+        const u32 p = static_cast<u32>(qsab.h_pos[t]);
+        if (p >= g.rows) continue;  // (qsa_kstore skips such a row as well)
+        lo = std::min(lo, p);
+        hi = std::max(hi, p);
+    }
+    if (lo > hi) return;
+    QsaSeqCache& c = qsaSeq(qsab.pf_seq);
+    if (qsab.pf_env == 1 && qsab.pf_check != 1) {
+        if (c.st_lo > c.st_hi) c.st_lo = lo, c.st_hi = hi;
+        else c.st_lo = std::min(c.st_lo, lo), c.st_hi = std::max(c.st_hi, hi);
+        // try3: the gathered tail rows (qsaPfTail) in one download, into the host mirror; they are no longer stale
+        if (qsab.pf_tn > 0 && qsab.pf_tlo + qsab.pf_tn - 1 == hi && c.st_hi == hi) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const u32 tn = qsab.pf_tn, tlo = qsab.pf_tlo;
+            const u64 S = std::max<u32>(qsab.n_slots, 1);
+            if (qsab.h_pf.size() < S * g.c * rf) qsab.h_pf.resize(S * g.c * rf);
+            hip::streamSync(stream);
+            hip::download(qsab.h_pf.data(), qsab.pf_tail, static_cast<std::size_t>(S) * g.c * rf * 4);
+            for (std::size_t i = 0; i < qsab.slot.size(); ++i) {
+                if (qsab.slot[i] < 0) continue;
+                const std::size_t sl = static_cast<std::size_t>(qsab.slot[i]);
+                std::copy(qsab.h_pf.data() + sl * g.c * rf, qsab.h_pf.data() + sl * g.c * rf + static_cast<std::size_t>(tn) * rf,
+                          c.host.data() + g.floats() * sl + static_cast<std::size_t>(tlo) * rf);
+            }
+            if (tlo <= c.st_lo) c.st_lo = 1, c.st_hi = 0;
+            else c.st_hi = tlo - 1;
+            if (qsab.pf_time == 1)
+                std::fprintf(stderr, "[qsa-pftime] tail rows %u..%u (one download) in %.3f ms\n", tlo, hi,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        qsab.pf_tn = 0;
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    qsaHostRows(qsab.pf_seq, lo + 1 >= g.c ? lo + 1 - g.c : 0, lo);  // a block's earlier rows (none stale in this form)
+    const std::size_t rows = static_cast<std::size_t>(hi - lo) + 1;
+    if (qsab.h_pf.size() < rows * rf) qsab.h_pf.resize(rows * rf);
+    hip::streamSync(stream);
+    u64 pooled = 0, bad = 0, shown = 0;
+    double max_abs = 0, max_rel = 0;
+    for (std::size_t i = 0; i < qsab.slot.size(); ++i) {
+        if (qsab.slot[i] < 0) continue;
+        const std::size_t slot_floats = g.floats() * static_cast<std::size_t>(qsab.slot[i]);
+        hip::download(qsab.h_pf.data(), c.dev + (slot_floats + static_cast<std::size_t>(lo) * rf) * 4, rows * rf * 4);
+        for (u32 t = 0; t < n; ++t) {
+            const u32 p = static_cast<u32>(qsab.h_pos[t]);
+            if (p >= g.rows) continue;
+            const float* dev_row = qsab.h_pf.data() + static_cast<std::size_t>(p - lo) * rf;
+            qsa::writeRow(c.host.data() + slot_floats, g, p, dev_row, qsab.h_knorm[i].data(), cfg.eps, rope);
+            if (qsab.pf_check == 1 && (p + 1) % g.c == 0) {
+                ++pooled;
+                const float* hk = c.host.data() + slot_floats + static_cast<std::size_t>(p) * rf + D;
+                const float* dk = dev_row + D;
+                if (std::memcmp(hk, dk, static_cast<std::size_t>(D) * 4) == 0) continue;
+                ++bad;
+                u32 nd = 0, e0 = D;
+                double ka = 0, kr = 0;
+                for (u32 e = 0; e < D; ++e) {
+                    if (hk[e] == dk[e]) continue;
+                    ++nd;
+                    if (e0 == D) e0 = e;
+                    const double d = std::fabs(static_cast<double>(hk[e]) - dk[e]);
+                    ka = std::max(ka, d);
+                    kr = std::max(kr, d / std::max(std::fabs(static_cast<double>(hk[e])), 1e-30));
+                }
+                max_abs = std::max(max_abs, ka);
+                max_rel = std::max(max_rel, kr);
+                if (shown++ < 4)
+                    std::fprintf(stderr, "[qsa-pfcheck] layer %zu pos %u: %u of %u values differ, first e %u host %.9g dev %.9g, max abs %.3g rel %.3g\n",
+                                 i, p, nd, D, e0, hk[e0], dk[e0], ka, kr);
+            }
+        }
+    }
+    // these rows are on the host now
+    if (c.st_lo <= c.st_hi && lo <= c.st_lo && hi >= c.st_hi) c.st_lo = 1, c.st_hi = 0;
+    if (qsab.pf_check == 1)
+        std::fprintf(stderr, "[qsa-pfcheck] rows %u..%u pooled keys %llu differing from the host pooling %llu (max abs %.3g, max rel %.3g)\n", lo, hi,
+                     static_cast<unsigned long long>(pooled), static_cast<unsigned long long>(bad), max_abs, max_rel);
+    if (qsab.pf_time == 1)
+        std::fprintf(stderr, "[qsa-pftime] full host mirror rows %u..%u in %.3f ms\n", lo, hi,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 void Context::qsaFlush() {
