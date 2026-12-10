@@ -96,7 +96,10 @@ bool fingerprintEnvKept(std::string_view key) {
                                  // v0252-qwen4-sparse: QSA selection dumps (print the chosen blocks, change nothing)
                                  "WHIRL_QSA_DUMPSEL", "WHIRL_QSA_DUMPLAYER",
                                  // v0252-qwen4-qsaunion: top-k cross-check (recomputes and compares, keeps nothing)
-                                 "WHIRL_QSA_TOPKCHK"};
+                                 "WHIRL_QSA_TOPKCHK",
+                                 // v0252-qwen4-r97c0: device vs host pooled-key check / host mirror timing (print only; the
+                                 // device cache and every output stay the same)
+                                 "WHIRL_QSA_PFCHECK", "WHIRL_QSA_PFTIME"};
     for (const char* x : skip)
         if (up == x) return false;
     return true;

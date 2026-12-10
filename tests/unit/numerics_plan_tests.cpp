@@ -104,6 +104,9 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     // v0252-qwen4-hcdnrdef (tune.cpp numericsTarget): no HC mixer here either (k_hc_dnr false); the rows as shipped
     t.hc_dnr_balance = nu::parseHcDnr(c.prof.hc_dnr_balance).value_or(0);
     t.hc_dnr_fast = nu::parseHcDnr(c.prof.hc_dnr_fast).value_or(0);
+    // v0252-qwen4-r97c0 (tune.cpp numericsTarget): Swift / Ornith are no QSA model (k_qsa_pfdev false); the rows as shipped
+    t.qsa_pfdev_balance = c.prof.qsa_pfdev_balance;
+    t.qsa_pfdev_fast = c.prof.qsa_pfdev_fast;
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -919,6 +922,7 @@ void testFastOnlyOverrides() {
         {"HEADQ", 'F'},  // v0252-headq: Q4_K copy of the output head, fast only (applyFastOnlyOverride; testHeadqPlan)
         {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
         {"HC_DNR", 'L'},  // v0252-qwen4-hcdnrdef: HC down split-K (another K sum order, item h16), balance / fast (testHcDnrDefault)
+        {"QSA_PFDEV", 'L'},  // v0252-qwen4-r97c0: device-written QSA prefill rows (pooled-key RoPE bits), balance / fast (testQsaPfdevDefault)
     };
     for (const auto& e : nu::EnvValues::names()) NCHECK(k_class.count(e.name) == 1, "FO-4: WHIRL_{} has no override class", e.name);
     // v0251-a6port: WHIRL_GEMV_K (EnvSnapshot, config.cpp) is class B (every gemvk variant bitwise == gemvq). FO-3
@@ -3268,6 +3272,53 @@ static void testHcXnhDefault() {
     }
 }
 
+// v0252-qwen4-r97c0 (PLAN V1-169): the per-card per-mode default of flag qsa_pfdev (the QSA indexer cache rows of a prefill
+// written on the device). P1 on a QSA target: gfx1201 balance / fast on, gfx1151 off; precise never. P2 WHIRL_QSA_PFDEV=1
+// forces it on in balance / fast on both cards, =0 off; other values (e.g. the probe's "2") keep the default; in precise any
+// value is ignored with one note and the plan is the plain precise plan (bitsKey, flags). P3 not a QSA model / no kernels
+// (Swift, Ornith targets): off in every mode whatever the value.
+static void testQsaPfdevDefault() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("QSA_PFDEV") = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::EnvValues{}.find("QSA_PFDEV") != nullptr, "P0 env field");
+    for (const CardFake& c : k_cards) {
+        const bool s8 = c.prof.numerics_8060s;
+        nu::Target t = target(c, "moe", false);
+        t.k_qsa_pfdev = true;  // a QSA (qwen4exp) model on a code object with qsa_kstore / qsa_kpool
+        // P1
+        NCHECK(c.prof.qsa_pfdev_balance == !s8 && c.prof.qsa_pfdev_fast == !s8, "P1 {}: the profile rows", c.name);
+        NCHECK(!pl(t, "precise", nullptr).flags.qsa_pfdev, "P1 {} precise: on by default", c.name);
+        NCHECK(pl(t, "balance", nullptr).flags.qsa_pfdev == !s8, "P1 {} balance default", c.name);
+        NCHECK(pl(t, "fast", nullptr).flags.qsa_pfdev == !s8, "P1 {} fast default", c.name);
+        // P2
+        for (const char* mode : {"balance", "fast"}) {
+            const nu::Plan d = pl(t, mode, nullptr), on = pl(t, mode, "1"), off = pl(t, mode, "0"), other = pl(t, mode, "2");
+            NCHECK(on.flags.qsa_pfdev && !off.flags.qsa_pfdev, "P2 {} {}: =1 on / =0 off", c.name, mode);
+            NCHECK(other.flags == d.flags && other.bitsKey() == d.bitsKey(), "P2 {} {}: other value != default", c.name, mode);
+            NCHECK(on.ignored.empty() && off.ignored.empty(), "P2 {} {}: a note in balance / fast", c.name, mode);
+            NCHECK(on.bitsKey() != off.bitsKey() && on.bitsKey().find("qsa_pfdev=1;") != std::string::npos, "P2 {} {}: not in bitsKey", c.name, mode);
+        }
+        const nu::Plan p0 = pl(t, "precise", nullptr);
+        for (const char* v : {"1", "0", "2"}) {
+            const nu::Plan p = pl(t, "precise", v);
+            NCHECK(!p.flags.qsa_pfdev && p.flags == p0.flags && p.bitsKey() == p0.bitsKey(), "P2 {} precise WHIRL_QSA_PFDEV={} changed the plan", c.name, v);
+            NCHECK(p.ignored.size() == 1 && p.ignored[0].find("WHIRL_QSA_PFDEV=") == 0, "P2 {} precise WHIRL_QSA_PFDEV={}: one note", c.name, v);
+        }
+        NCHECK(p0.bitsKey().find("qsa_pfdev=0;") != std::string::npos, "P2 {} precise bitsKey qsa_pfdev=0", c.name);
+        // P3
+        for (const char* model : {"swift", "moe"})
+            for (const char* mode : {"precise", "balance", "fast"})
+                for (const char* v : {static_cast<const char*>(nullptr), "1"}) {
+                    const nu::Target tn = target(c, model, false);
+                    NCHECK(!pl(tn, mode, v).flags.qsa_pfdev, "P3 {} {} {}: on without a QSA model / kernels", c.name, model, mode);
+                }
+    }
+}
+
 // v0252-qwen4-hcdnrdef (PLAN V1-169): the per-card per-mode default of flag hc_dnr (the HC down(/inject) GEMM of a prefill
 // mixer as split-K partials + hc_lo_ps). D0 parseHcDnr. D1 the defaults on a Qwen4 (HC) target with the split-K kernels:
 // gfx1201 balance = "2f" (2 | hc_dnr_f16), gfx1201 fast off, gfx1151 off in both modes, precise never. D2 WHIRL_HC_DNR
@@ -3371,6 +3422,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
+    testQsaPfdevDefault();  // v0252-qwen4-r97c0 (fails to build before the change: no Flags::qsa_pfdev / Target::k_qsa_pfdev)
     testHcDnrDefault();  // v0252-qwen4-hcdnrdef (fails to build before the change: no Flags::hc_dnr / parseHcDnr / Target::k_hc_dnr)
     testNgram4Plan();  // v0252-qwen4-ngram (fails to build before the change: no Item::ngram4 / NgramPrec / Target::ple)
     pass += g_p;

@@ -481,7 +481,9 @@ void Context::runHc(u32 n) {
     matmul(output, h, logits, 1, false);
     head_phase = false;
     q4prof::lap(stream, q4prof::head);
-    if (qsa_on) qsaRowsPool();  // v0252-qwen4-mtp: a small eager forward's indexer rows, once (forward/qsa.cpp)
+    // v0252-qwen4-mtp: a small eager forward's indexer rows, once (forward/qsa.cpp); v0252-qwen4-r97c0: a WHIRL_QSA_PFDEV
+    // prefill's host mirror stays owed to the next host step (false), so no sync ends this forward
+    if (qsa_on) qsaRowsPool(false);
     q4prof::end(stream);
 }
 
