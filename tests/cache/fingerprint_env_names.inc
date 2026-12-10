@@ -161,6 +161,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_PLE_WARM",     // src/model/qwen35/forward/ple.cpp (v0252-qwen4-pleov: the PLE host state at load instead of the first block; same bits)
     "WHIRL_QSA_SCORE8",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: 8-row indexer score tiles, the same scores; hashed to be safe)
     "WHIRL_QSA_SPARSE",  // src/config/env_snapshot.cpp (v0252-qwen4-sparse: qwen4exp block-sparse QSA past 2051 tokens, other attention and indexer-cache contents)
+    "WHIRL_PLE_GATEP",  // src/common/numerics.cpp + src/model/qwen35/forward/ple.cpp (v0252-qwen4-pleg: plan flag ple_gatep, parallel PLE gate kernel of a balance / fast prefill, gfx1151 only; other gate / norm bits, in bitsKey)
     "WHIRL_QSA_PFDEV",  // src/common/numerics.cpp + src/model/qwen35/forward/qsa.cpp (v0252-qwen4-r97c0: plan flag qsa_pfdev, device-written QSA prefill cache rows in balance / fast, default gfx1201 on; other pooled-key bits, in bitsKey)
     "WHIRL_QSA_CHUNK",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: rows per QSA score / top-k launch; same bits, hashed to be safe)
     "WHIRL_QSA_TOPK",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: radix top-k, the same selection; hashed to be safe)

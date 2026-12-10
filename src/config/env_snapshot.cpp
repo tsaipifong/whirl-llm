@@ -109,6 +109,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (numerics loadFlags: HC f16-xn prefill norm, per-card per-mode default)
     {"HC_DNR", &S::hc_dnr},  // v0252-qwen4-hcdnrdef (numerics loadFlags: HC down split-K of a prefill mixer, per-card per-mode default)
     {"QSA_PFDEV", &S::qsa_pfdev},  // v0252-qwen4-r97c0 (numerics loadFlags: device-written QSA prefill rows, per-card per-mode default)
+    {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (numerics loadFlags: parallel PLE gate kernel of a prefill, per-card per-mode default)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

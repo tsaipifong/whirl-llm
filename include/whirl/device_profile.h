@@ -312,6 +312,12 @@ struct Profile {
     // tg balance 2k -0.17 % +-0.68, fast 2k -0.27 % +-1.43, balance 8k -0.22 % +-0.46 OPEN -> on; gfx1151 not screened -> off
     bool qsa_pfdev_balance;
     bool qsa_pfdev_fast;
+    // v0252-qwen4-pleg (PLAN V1-169): the per-mode default of the parallel PLE gate kernel of a prefill (ple_gate_xp: one
+    // 256-thread block per (row, stream), float4 loads, tree sums, instead of ple_gate_x's one serial thread per (row, stream);
+    // numerics::Target::ple_gatep_balance / _fast -> flag ple_gatep; precise never: another float summation order).
+    // WHIRL_PLE_GATEP=1 / =0 force it (balance / fast). gfx1151 object only (gfx1201 has no ple_gate_xp).
+    bool ple_gatep_balance;
+    bool ple_gatep_fast;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -415,6 +421,8 @@ inline constexpr Profile k_profile_gfx1201{
     .hc_dnr_fast = "0",      // v0252-qwen4-hcdnrdef: fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN
     .qsa_pfdev_balance = true,  // v0252-qwen4-r97c0: balance pp 2k +8.67 % +-1.22 GAIN, tg OPEN (see the field)
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
+    .ple_gatep_balance = false,  // v0252-qwen4-pleg: no ple_gate_xp in the gfx1201 object
+    .ple_gatep_fast = false,
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -582,6 +590,8 @@ inline constexpr Profile k_profile_gfx1151{
     .hc_dnr_fast = "0",
     .qsa_pfdev_balance = false,  // v0252-qwen4-r97c0: not screened on the 8060S
     .qsa_pfdev_fast = false,
+    .ple_gatep_balance = true,  // v0252-qwen4-pleg: screen 12-10 14:26 balance 8k pp +3.30 % +-0.84 GAIN, 2k +0.99 % +-3.16 OPEN
+    .ple_gatep_fast = true,  // v0252-qwen4-pleg: same kernel as balance; fast 2k pp +1.85 % +-2.22 OPEN (screen 12-10 14:23)
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no
