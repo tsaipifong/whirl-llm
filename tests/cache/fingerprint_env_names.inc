@@ -72,6 +72,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GEMVH_F32",  // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits)
     "WHIRL_GEMVH_GRP",  // src/common/numerics.cpp (v0252-8sdec: grouped gemvh launch, same bits)
     "WHIRL_GEMVH_WAVES",  // src/kernels_host/kernels_abi.cpp
+    "WHIRL_GEMVQW",  // src/kernels_host/kernels_abi.cpp (v0252-qwen4-gemvq: one-token Q8_0 int8 GEMV variant; gqu / gqw same bits, gqk balance / fast order)
     "WHIRL_GEMVX_VARIANT",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_GEMV_BITWISE_FLOAT",  // src/config/env_snapshot.cpp
     "WHIRL_GEMV_K",  // src/config/env_snapshot.cpp (v0251-a6port)

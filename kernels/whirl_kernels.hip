@@ -67,6 +67,7 @@
 #include "gemm_hcup2.hip"           // v0252-qwen4-hcfuse c4: hc_up_gm2_q8_0, HC up GEMM + gate mean in registers (balance / fast prefill; WHIRL_HC_UPGM2; LAST)
 #include "gemm_hcdnr.hip"           // v0252-qwen4-r97hcdn / -r97hcgap: hc_dnr_q8_0 / hc_dnr64_q8_0, split-K twin of gemmh for the HC down GEMM (balance / fast prefill; WHIRL_HC_DNR; LAST)
 #include "gemv_hw.hip"              // v0252-qwen4-r97dec: gemvhw_q8_0 / gemvhw2_q8_0, multi-wave precise decode matmul (same bits as gemvh; LAST)
+#include "gemv_qw.hip"              // v0252-qwen4-gemvq: gemvqw<v>_q8_0, one-token Q8_0 int8 GEMV variants (balance / fast decode; LAST)
 #if defined(WHIRL_G8_PROBES)
 #include "moe_g8probe.hip"          // v0252-qwen4-r97moe: timing-only gemm8r_moeh probe twins (scratch code object only; never in the product object)
 #endif

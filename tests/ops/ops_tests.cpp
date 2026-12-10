@@ -228,6 +228,7 @@ int main() {
     testMatmulPath();
     testGemvTile();
     testGemvK();  // v0251-a6port (feat026-ggemv)
+    testGemvqwSel();  // v0252-qwen4-gemvq
     testGemvWide();
     testOpsGemm();
     testOpsGemmFq();  // v0251-a3port

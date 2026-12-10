@@ -73,7 +73,14 @@ void Context::gemvLaunch(std::span<const Mat> ws, DevPtr xin, std::span<const De
 void Context::gemvKernels(std::span<const Mat> ws, std::span<const DevPtr> ys, u32 n, i32 acc, DevPtr xqp, DevPtr xdp) {
     ops::MatShape sh[3];
     for (std::size_t si = 0; si < ws.size(); ++si) sh[si] = matShape(ws[si]);
-    const ops::GemvTune tn{&gemv_r, &gemv_w, &gemv_w_head, nf().gv_nmax, &gemv_k};  // gemv_k: v0251-a6port
+    ops::GemvTune tn{&gemv_r, &gemv_w, &gemv_w_head, nf().gv_nmax, &gemv_k};  // gemv_k: v0251-a6port
+    {  // v0252-qwen4-gemvq: WHIRL_GEMVQW over the device profile
+        const kernels::GemvqwSel e = kernels::gemvqwEnv();
+        const device::Profile& pr = device::profile(arch);
+        tn.qw_big = static_cast<std::uint8_t>(e.has ? e.big : pr.gemvqw_big);
+        tn.qw_small = static_cast<std::uint8_t>(e.has ? e.small : pr.gemvqw_small);
+        tn.qw_rows = e.has ? e.rows : pr.gemvqw_rows;
+    }
     const ops::GemvPlan p = ops::chooseGemvTile(sh, ws.size(), n, k, tn);
     const i32 ncols = I(ws[0].ncols);
     if (p.grouped) {
