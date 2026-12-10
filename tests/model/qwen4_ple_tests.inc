@@ -512,6 +512,7 @@ static void testQwen4Ple() {
 // ucrtbase expf fails here. The device runs the same IEEE operations (no contraction: the kernel set's ISA with and without
 // -ffp-contract=off is identical, scratch/qwen4_ple/devchk); the GPU bit-compare is scratch/qwen4_ple/gpu_ple.sh.
 #include "../../kernels/shared/ple_rows.h"
+#include "../../kernels/gfx1151/ple_gatep.h"  // v0252-qwen4-pleg: ple_gate_xp math (testQwen4PleGatep)
 
 namespace ple_test {
 
@@ -578,6 +579,86 @@ bool sameBits(const float* a, const float* b, std::size_t n, std::size_t* first 
 }
 
 }  // namespace ple_test
+
+// v0252-qwen4-pleg (PLAN V1-169): host twin of ple_gate_xp (kernels/gfx1151/ple_rows.hip) for (row, stream) idx, in the
+// kernel's order: per-thread slot sums (plegp_acc), the wave32 butterfly (lane l: x_l + x_{l ^ off}), waves 0..7 in order
+namespace ple_test {
+void twinGateXp(int idx, float* key_x, const float* val, const float* res, const float* nk, const float* nq, const float* nc, float* gate,
+                int E, int hc, float eps, float inv) {
+    const int t = idx / hc, s = idx - t * hc, E4 = E / 4;
+    float* k = key_x + static_cast<std::size_t>(idx) * E;
+    const float* r = res + static_cast<std::size_t>(idx) * E;
+    const float* v = val + static_cast<std::size_t>(t) * E;
+    const float *a_n = nk + static_cast<std::size_t>(s) * E, *b_n = nq + static_cast<std::size_t>(s) * E, *c_n = nc + static_cast<std::size_t>(s) * E;
+    std::vector<std::array<float, 4>> part(PLEGP_THREADS);
+    for (int tid = 0; tid < PLEGP_THREADS; ++tid) {
+        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < PLEGP_V; ++j) {
+            const int e4 = tid + j * PLEGP_THREADS;
+            if (e4 < E4) plegp_acc(a, k + 4 * e4, r + 4 * e4, v + 4 * e4, a_n + 4 * e4, b_n + 4 * e4);
+        }
+        for (int c = 0; c < 4; ++c) part[static_cast<std::size_t>(tid)][static_cast<std::size_t>(c)] = a[c];
+    }
+    float S[4];
+    for (int c = 0; c < 4; ++c) {
+        float wsum[PLEGP_WAVES];
+        for (int w = 0; w < PLEGP_WAVES; ++w) {
+            float x[32];
+            for (int l = 0; l < 32; ++l) x[l] = part[static_cast<std::size_t>(32 * w + l)][static_cast<std::size_t>(c)];
+            for (int off = 16; off >= 1; off >>= 1) {
+                float y[32];
+                for (int l = 0; l < 32; ++l) {
+                    volatile float sum = x[l] + x[l ^ off];
+                    y[l] = sum;
+                }
+                std::copy(y, y + 32, x);
+            }
+            wsum[w] = x[0];
+        }
+        float acc = wsum[0];
+        for (int w = 1; w < PLEGP_WAVES; ++w) acc = acc + wsum[w];
+        S[c] = acc;
+    }
+    float g, cs;
+    plegp_finish(S, E, eps, inv, &g, &cs);
+    gate[idx] = g;
+    for (int e = 0; e < E; ++e) k[e] = plegp_x(v[e], g, cs, c_n[e]);
+}
+}  // namespace ple_test
+
+// v0252-qwen4-pleg: the parallel PLE gate (balance / fast) against the serial one: same gate and conv input up to the
+// summation order (relative 1e-5 on the gate, 1e-4 of the row's largest |x| on x), on Qwen4's shape and a small E; and the
+// eligibility check (E % 4, E <= 4096). The device runs the twin's functions in the twin's order (kt bench pleg checks it).
+static void testQwen4PleGatep() {
+    using namespace ple_test;
+    check(plegpFits(2048) && plegpFits(8) && plegpFits(4096) && !plegpFits(4100) && !plegpFits(2046) && !plegpFits(0),
+          "pleg: plegpFits accepts E % 4 == 0, 0 < E <= 4096 only");
+    for (const std::uint32_t E : {8u, 2048u, 4096u}) {
+        const int T = 6, HC = 4;
+        const Case c = makeCaseE(T, 4242 + E, HC, E);
+        const float inv = 1.0f / std::sqrt(static_cast<float>(E));
+        std::vector<float> ks = c.key, kp = c.key, gs(static_cast<std::size_t>(T) * HC), gp(gs.size());
+        for (int idx = 0; idx < T * HC; ++idx) {
+            pler_gate_x_one(idx, ks.data(), c.value.data(), c.res.data(), c.nk.data(), c.nq.data(), c.nc.data(), gs.data(), static_cast<int>(E), HC,
+                            c.d.eps, inv);
+            twinGateXp(idx, kp.data(), c.value.data(), c.res.data(), c.nk.data(), c.nq.data(), c.nc.data(), gp.data(), static_cast<int>(E), HC,
+                       c.d.eps, inv);
+        }
+        double gerr = 0.0, xerr = 0.0;
+        for (std::size_t i = 0; i < gs.size(); ++i) gerr = std::max(gerr, std::fabs(static_cast<double>(gs[i]) - gp[i]) / std::max(1e-30, std::fabs(static_cast<double>(gs[i]))));
+        for (int idx = 0; idx < T * HC; ++idx) {
+            double mx = 0.0, d = 0.0;
+            for (std::uint32_t e = 0; e < E; ++e) {
+                const std::size_t i = static_cast<std::size_t>(idx) * E + e;
+                mx = std::max(mx, std::fabs(static_cast<double>(ks[i])));
+                d = std::max(d, std::fabs(static_cast<double>(ks[i]) - kp[i]));
+            }
+            xerr = std::max(xerr, d / std::max(mx, 1e-30));
+        }
+        check(gerr <= 1e-5 && xerr <= 1e-4, "pleg: E " + std::to_string(E) + " ple_gate_xp twin == ple_gate_x within the summation order (gate rel " +
+                                                std::to_string(gerr) + ", x rel " + std::to_string(xerr) + ")");
+    }
+}
 
 static void testQwen4PleKernels() {
     using namespace ple_test;

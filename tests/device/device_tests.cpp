@@ -215,6 +215,8 @@ void testProfiles() {
     CHECK(a.hc_xnh_balance && a.hc_xnh_fast && b.hc_xnh_balance && b.hc_xnh_fast);
     // v0252-qwen4-r97c0 (PLAN V1-169): the device-written QSA prefill rows: gfx1201 balance / fast on, gfx1151 off
     CHECK(a.qsa_pfdev_balance && a.qsa_pfdev_fast && !b.qsa_pfdev_balance && !b.qsa_pfdev_fast);
+    // v0252-qwen4-pleg (PLAN V1-169): the parallel PLE gate kernel: gfx1201 off (no kernel), gfx1151 as screened
+    CHECK(!a.ple_gatep_balance && !a.ple_gatep_fast && b.ple_gatep_balance && b.ple_gatep_fast);
     // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off
     CHECK(std::string_view(a.hc_dnr_balance) == "2f" && std::string_view(a.hc_dnr_fast) == "0" &&
           std::string_view(b.hc_dnr_balance) == "0" && std::string_view(b.hc_dnr_fast) == "0");  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)
