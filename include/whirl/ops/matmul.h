@@ -144,6 +144,10 @@ struct GemmFlags {
     // device::Profile gemvh_grid_by_rows: the gemvh grid is kernels::gemvhGridCap(rows, cap) with this device's cap
     // (kernels::gemvhCap(), read by the caller: the choice stays a pure function); 0: one block per 16 rows
     unsigned gemvh_cap = 0;
+    // v0252-qwen4-r97dec: a gemvh choice with at most this many 16-row tiles runs gemvhw_<T> / gemvhw2_<T> (same bits,
+    // block kernels::kGemvhwThreads) when the table has it; 0 = never. Context::gemmFlags: device::Profile::gemvhw_max_tiles
+    // unless WHIRL_GEMVHW sets it
+    std::uint32_t gemvhw_max_tiles = 0;
     bool gemms_tie_larger_bm = false; // device::Profile: precise gemms ties go to the larger row block
     // fused-dequant MXFP4 GEMM slot (gfx1151 gemmfq, v0251-a3port; bitwise == dequant_f16 + gemm_c<i>_f16): an MXFP4
     // dequant choice at n >= fdq_min rows runs gemmfq_<kGemmFqNames[fdq - 1]>_mxfp4 when the code object has it;
