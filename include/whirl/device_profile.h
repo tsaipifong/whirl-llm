@@ -327,6 +327,11 @@ struct Profile {
     // WHIRL_PLE_GATEP=1 / =0 force it (balance / fast). gfx1151 object only (gfx1201 has no ple_gate_xp).
     bool ple_gatep_balance;
     bool ple_gatep_fast;
+    // v0252-qwen4-fastdmx (PLAN V1-174): the fast-mode default of requantizing a qwen4exp file's dense Q8_0 matrices to MXFP4
+    // at load (numerics::fastDenseMx -> WeightLoader::setDenseMx; the one-token decode GEMVs then read 4.25 instead of 8.5 bits
+    // per weight). WHIRL_FASTDMX=1 / =0 force it on / off (fast); precise / balance never. Off on both cards until the paired
+    // screen (scratch/qwen4_fastdmx/screen.ps1) decides.
+    bool fast_dmx;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -436,6 +441,7 @@ inline constexpr Profile k_profile_gfx1201{
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
     .ple_gatep_balance = false,  // v0252-qwen4-pleg: no ple_gate_xp in the gfx1201 object
     .ple_gatep_fast = false,
+    .fast_dmx = false,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +11.90 % +-0.84, 8k +10.57 % +-0.78 GAIN but pp 2k -1.08 % +-0.92, 8k -0.42 % +-0.18 LOSS: off until the pp loss is found
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -609,6 +615,7 @@ inline constexpr Profile k_profile_gfx1151{
     .qsa_pfdev_fast = false,
     .ple_gatep_balance = true,  // v0252-qwen4-pleg: screen 12-10 14:26 balance 8k pp +3.30 % +-0.84 GAIN, 2k +0.99 % +-3.16 OPEN
     .ple_gatep_fast = true,  // v0252-qwen4-pleg: same kernel as balance; fast 2k pp +1.85 % +-2.22 OPEN (screen 12-10 14:23)
+    .fast_dmx = true,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +20.51 % +-1.92, 8k +19.65 % +-1.75 GAIN; pp 2k +0.05 % +-0.71 OPEN, 8k +0.01 % +-0.12 FLAT
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

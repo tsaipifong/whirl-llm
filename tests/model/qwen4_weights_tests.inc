@@ -18,7 +18,8 @@ struct Q4WeightRun {
     std::vector<std::uint8_t> img;
 };
 
-std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m) {
+// dmx (v0252-qwen4-fastdmx round 2): WeightLoader::setDenseMx(true) with every MXFP4 kernel denseMxKernels asks for present
+std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m, bool dmx = false) {
     static int fake = 0;
     auto r = std::make_unique<Q4WeightRun>();
     r->img = m.build();
@@ -27,6 +28,12 @@ std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m) {
         for (const gguf::TensorInfo& t : f0.tensors()) {
             const std::uint64_t at = f0.absOffset(t);
             for (std::uint64_t i = 0; i < t.nbytes(); ++i) r->img[static_cast<std::size_t>(at + i)] = wpat(t.name, i);
+            // a Q8_0 tensor (v0252-qwen4-fastdmx tests): every block's f16 scale 0.0625 (finite), the int8 quants as patterned
+            if (t.type == gguf::GgmlType::q8_0)
+                for (std::uint64_t b = 0; b + 34 <= t.nbytes(); b += 34) {
+                    r->img[static_cast<std::size_t>(at + b)] = 0x00;
+                    r->img[static_cast<std::size_t>(at + b + 1)] = 0x2C;
+                }
         }
     }
     static int file_no = 0;
@@ -44,6 +51,14 @@ std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m) {
             q::Kernels k{};
             k.gemv1[static_cast<std::size_t>(gguf::GgmlType::f32)] = &fake;
             k.moe_gu[static_cast<std::size_t>(gguf::GgmlType::f32)] = &fake;
+            k.gemv1[static_cast<std::size_t>(gguf::GgmlType::q8_0)] = &fake;
+            if (dmx) {
+                const std::size_t mx = static_cast<std::size_t>(gguf::GgmlType::mxfp4);
+                k.gemv1[mx] = &fake;
+                k.gemvq[mx] = &fake;
+                k.dequant_f16[mx] = &fake;
+                for (auto& nt : k.gemvq_nt) nt[mx] = &fake;
+            }
             std::vector<std::uint8_t> staging(4096);
             q::WeightLoader::Device dev{[&R](std::uint64_t n) {
                                             R.bufs.push_back(whirl::device::DevBuf::alloc(R.nb, n));
@@ -53,6 +68,7 @@ std::unique_ptr<Q4WeightRun> runQwen4Weights(const Qwen4Tiny& m) {
                                         &R.nb};
             q::WeightLoader ld(f, R.cfg, k, R.w, R.stats, dev, staging.data(), staging.size());
             R.w.layers.resize(R.cfg.n_layer);
+            ld.setDenseMx(dmx);
             ld.embeddings(false);
             for (std::uint32_t il = 0; il < R.cfg.n_layer; ++il) ld.layer(il);
             ld.hcTrunk();
@@ -144,5 +160,142 @@ void testQwen4Weights() {
         check(r.w.hc_layers.size() == c.n_layer && r.w.hc_layers[0].attn.up.ptr != 0 && r.w.hc_head.up.ptr != 0 && r.w.hc_head.norm != 0,
               tag + "hyper-connection mixers bound");
         check(r.w.ple_w.key.ptr != 0 && r.w.ple_w.conv != 0, tag + "PLE block bound");
+    }
+}
+
+// v0252-qwen4-fastdmx round 2 (PLAN V1-174): the dense MXFP4 copies on a qwen4exp file in the C5 form (merged attn_qkv_gate,
+// ssm_beta_alpha, down_inject; split attn q / k / v) with the dense matrices Q8_0. Switch on: every matrix keeps its Q8_0
+// bytes exactly as with the switch off (the prefill GEMMs read them), and exactly the dense matrices with rows of 256k values
+// get a copy whose rows and reference exponents are the host requant of the matching file rows (merged tensors' views too);
+// hc up (rows of R = 32 values), the router and the f32 tensors get none. Switch off (as precise / balance, which never turn
+// it on: testFastDenseMx): no copy anywhere. The GEMV-range rule (useShadow / shadowView) and the fit-check bytes too.
+void testFastDenseMxCopies() {
+    using GT = gguf::GgmlType;
+    Qwen4Tiny m;
+    m.m_qkv_gate = true;
+    m.m_beta_alpha = true;
+    m.m_attn_qkv = false;
+    m.m_down_inject = true;
+    m.makeTensors();
+    for (const auto& [name, ne] : m.tensors) {
+        const std::string g = q::denseMxGroup(name);
+        if (g == name && g.rfind("output_hc_", 0) != 0) continue;
+        if (q::denseMxDecide(name, GT::q8_0, 256, true) != q::DenseMx::not_dense && ne.size() >= 2 && ne[0] % 32 == 0)
+            m.types[name] = static_cast<std::uint32_t>(GT::q8_0);
+    }
+    const std::unique_ptr<Q4WeightRun> on_p = runQwen4Weights(m, true), off_p = runQwen4Weights(m, false);
+    const Q4WeightRun &on = *on_p, &off = *off_p;
+    check(on.err.empty() && off.err.empty(), "fast dmx copies: binds with the switch on and off (" + on.err + " / " + off.err + ")");
+    if (!on.err.empty() || !off.err.empty()) return;
+    const gguf::File f = gguf::File::parse(on.img);
+    // the bound dense matrices, each with its tensor name and first row
+    struct B {
+        std::string name;
+        std::uint64_t r0;
+        const q::Mat* on;
+        const q::Mat* off;
+    };
+    std::vector<B> bs;
+    const q::Config& c = on.cfg;
+    for (std::uint32_t il = 0; il < c.n_layer; ++il) {
+        const q::Layer &a = on.w.layers[il], &b = off.w.layers[il];
+        const auto bn = [il](const char* s) { return q::WeightLoader::bn(il, s); };
+        if (c.isAttn(il)) {
+            bs.push_back({bn("attn_q.weight"), 0, &a.attn.q, &b.attn.q});
+            bs.push_back({bn("attn_k.weight"), 0, &a.attn.k, &b.attn.k});
+            bs.push_back({bn("attn_v.weight"), 0, &a.attn.v, &b.attn.v});
+            bs.push_back({bn("attn_output.weight"), 0, &a.attn.o, &b.attn.o});
+        } else {
+            bs.push_back({bn("attn_qkv_gate.weight"), 0, &a.gdn.qkv, &b.gdn.qkv});
+            bs.push_back({bn("attn_qkv_gate.weight"), c.convCh(), &a.gdn.gate, &b.gdn.gate});
+            bs.push_back({bn("ssm_out.weight"), 0, &a.gdn.out, &b.gdn.out});
+        }
+        const q::HcLayerW &ha = on.w.hc_layers[il], &hb = off.w.hc_layers[il];
+        bs.push_back({bn("hc_attn_down_inject.weight"), 0, &ha.attn.down_inject, &hb.attn.down_inject});
+        bs.push_back({bn("hc_attn_up.weight"), 0, &ha.attn.up, &hb.attn.up});
+        bs.push_back({bn("hc_ffn_down_inject.weight"), 0, &ha.ffn.down_inject, &hb.ffn.down_inject});
+        bs.push_back({bn("hc_ffn_up.weight"), 0, &ha.ffn.up, &hb.ffn.up});
+    }
+    bs.push_back({"output_hc_down.weight", 0, &on.w.hc_head.down, &off.w.hc_head.down});
+    bs.push_back({"output_hc_up.weight", 0, &on.w.hc_head.up, &off.w.hc_head.up});
+    std::uint32_t with_copy = 0;
+    for (const B& b : bs) {
+        const gguf::TensorInfo* t = f.tensor(b.name);
+        const std::string tag = "fast dmx copies: " + b.name + std::format(" rows from {}: ", b.r0);
+        if (t == nullptr || b.on->ptr == 0 || b.off->ptr == 0) {
+            check(false, tag + "bound");
+            continue;
+        }
+        const std::uint64_t ncols = t->ne[0], rb = t->rowBytes(), nr = b.on->nrows;
+        check(t->type == GT::q8_0 && b.on->ty == GT::q8_0 && b.on->row_bytes == rb && b.off->sx == 0 && b.off->sx_ref == 0, tag + "Q8_0, no copy when off");
+        const std::uint8_t* src = on.img.data() + f.absOffset(*t) + b.r0 * rb;
+        check(std::memcmp(reinterpret_cast<const void*>(b.on->ptr), src, static_cast<std::size_t>(nr * rb)) == 0 &&
+                  std::memcmp(reinterpret_cast<const void*>(b.off->ptr), src, static_cast<std::size_t>(nr * rb)) == 0,
+              tag + "Q8_0 bytes kept, on and off");
+        const bool want = ncols % 256 == 0;
+        check((b.on->sx != 0) == want && (b.on->sx_ref != 0) == want, tag + (want ? "has an MXFP4 copy" : "no copy (rows not 256k values)"));
+        if (!want || b.on->sx == 0) continue;
+        if (b.r0 == 0) with_copy += 1;
+        const std::uint64_t mrb = q::mxShadowRowBytes(static_cast<std::uint32_t>(ncols));
+        std::vector<std::uint8_t> gg(static_cast<std::size_t>(mrb)), out(static_cast<std::size_t>(mrb));
+        bool same = true;
+        for (std::uint64_t r = 0; r < nr && same; ++r) {
+            std::uint64_t lossy = 0;
+            whirl::kernels::quantizeQ80RowMxfp4(src + r * rb, gg.data(), static_cast<int>(ncols));
+            const std::uint8_t e = whirl::kernels::repackMxfp4Row(gg.data(), out.data(), static_cast<int>(ncols), &lossy);
+            same = std::memcmp(reinterpret_cast<const void*>(b.on->sx + r * mrb), out.data(), static_cast<std::size_t>(mrb)) == 0 &&
+                   reinterpret_cast<const std::uint8_t*>(b.on->sx_ref)[r] == e;
+        }
+        check(same, tag + "copy rows and reference exponents = the host requant of the file rows");
+        // the GEMV range reads the copy, anything larger the Q8_0
+        const q::Mat sv = q::shadowView(*b.on);
+        check(q::useShadow(*b.on, 1, 16) && q::useShadow(*b.on, 16, 16) && !q::useShadow(*b.on, 17, 16) && !q::useShadow(*b.on, 512, 16) &&
+                  !q::useShadow(*b.off, 1, 16),
+              tag + "useShadow: n 1..gv_max only, and only with a copy");
+        check(sv.ty == GT::mxfp4 && sv.ptr == b.on->sx && sv.ref == b.on->sx_ref && sv.row_bytes == mrb && sv.nrows == nr && sv.ncols == ncols &&
+                  sv.sx == 0,
+              tag + "shadowView: the copy as an MXFP4 matrix");
+    }
+    check(with_copy > 0 && on.w.dense_mx_shadows > 0 && off.w.dense_mx_shadows == 0, "fast dmx copies: counted on, none off");
+    check(on.stats.tensors == off.stats.tensors, std::format("fast dmx copies: the copies are not tensors of their own ({} / {})", on.stats.tensors, off.stats.tensors));
+    // non-dense matrices: no copy (router f32, beta / alpha f32 here, the embedding / head f32 here)
+    bool none = on.w.output.sx == 0 && on.w.tok_embd.sx == 0;
+    for (const q::Layer& L : on.w.layers) none = none && L.gdn.beta.sx == 0 && L.gdn.alpha.sx == 0 && (!L.moe || (L.moe->router.sx == 0 && L.moe->down.sx == 0));
+    check(none, "fast dmx copies: none on non-dense matrices");
+    // fit check bytes: the MXFP4 bytes uploaded for the copies plus one reference byte per row (rows: the merged tensors once;
+    // the runner loads no MTP block, so its tensors blk.<n_layer>.* are left out of the list here)
+    std::vector<gguf::TensorInfo> loaded;
+    const std::string mtp_prefix = std::format("blk.{}.", c.n_layer);
+    for (const gguf::TensorInfo& t : f.tensors())
+        if (!std::string(t.name).starts_with(mtp_prefix)) loaded.push_back(t);
+    std::uint64_t rows = 0;
+    for (const gguf::TensorInfo& t : loaded)
+        if (q::denseMxDecide(std::string(t.name), t.type, t.ne[0], true) == q::DenseMx::convert) rows += t.rows();
+    const std::size_t mx = static_cast<std::size_t>(GT::mxfp4);
+    const std::uint64_t cb = q::denseMxCopyBytes(loaded, true);
+    check(rows > 0 && cb == on.w.type_bytes[mx] - off.w.type_bytes[mx] + rows && q::denseMxCopyBytes(loaded, false) == 0,
+          std::format("fast dmx copies: denseMxCopyBytes = the uploaded copies + reference bytes ({} vs {} + {})", cb,
+                      on.w.type_bytes[mx] - off.w.type_bytes[mx], rows));
+    // rowView / rowsContiguous / concatRows keep the copy with the rows
+    {
+        q::Mat a;
+        a.ptr = 0x10000;
+        a.ty = GT::q8_0;
+        a.ncols = 256;
+        a.nrows = 8;
+        a.row_bytes = 272;
+        a.sx = 0x80000;
+        a.sx_ref = 0x90000;
+        const q::Mat v0 = q::rowView(a, 0, 3), v1 = q::rowView(a, 3, 5);
+        check(v1.ptr == a.ptr + 3 * 272 && v1.sx == a.sx + 3 * 136 && v1.sx_ref == a.sx_ref + 3 && v1.nrows == 5, "fast dmx copies: rowView moves the copy");
+        check(q::rowsContiguous(v0, v1) && q::concatRows(v0, v1).sx == a.sx, "fast dmx copies: views of one tensor stay contiguous with their copies");
+        q::Mat w1 = v1;
+        w1.sx += 136;  // a copy that does not follow
+        q::Mat w0 = v0;
+        w0.sx = 0;  // one with, one without a copy
+        check(!q::rowsContiguous(v0, w1) && !q::rowsContiguous(w0, v1), "fast dmx copies: copies that do not follow are not contiguous");
+        q::Mat p0 = v0, p1 = v1;
+        p0.sx = p0.sx_ref = p1.sx = p1.sx_ref = 0;
+        check(q::rowsContiguous(p0, p1), "fast dmx copies: no copies: contiguous as before");
     }
 }

@@ -108,6 +108,21 @@ void Context::gemvKernels(std::span<const Mat> ws, std::span<const DevPtr> ys, u
 // Matmuls (no accumulate) of ws on the same input into ys. On the int8 GEMV
 // path the matrices of one type run as one grouped launch (bitwise the same).
 void Context::matmulGroup(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, u32 n) {
+    // v0252-qwen4-fastdmx round 2: in the GEMV range a matrix with an MXFP4 copy runs on the copy (weights.h useShadow); the
+    // group is formed over what actually runs, so the copies group as MXFP4 matrices (as round 1's in-place requant did)
+    if (ws.size() <= 3 && !nf().prec_dec) {
+        Mat sw[3];
+        bool any = false;
+        for (std::size_t i = 0; i < ws.size(); ++i) {
+            const bool sh = useShadow(ws[i], n, gvMax());
+            sw[i] = sh ? shadowView(ws[i]) : ws[i];
+            any = any || sh;
+        }
+        if (any) {
+            matmulGroup(std::span<const Mat>(sw, ws.size()), xin, ys, n);
+            return;
+        }
+    }
     const bool ok = nf().gv_group && k.gv_grp && n <= gvMax() && !nf().float_gemv && ops::preciseAllows(ops::BitClass::q8_row, nf().prec_dec, n, gvMax());
     if (!ok && nf().gemvh_grp && matmulGroupGemvh(ws, xin, ys, n)) return;
     // v0252-w4a4p round 2: the matrices below share one input (WHIRL_W4A4=3 packs it once for the LUT form); no input packed
@@ -188,6 +203,12 @@ bool Context::matmulGroupGemvh(std::span<const Mat> ws, DevPtr xin, std::span<co
 
 // y[t][:] (+)= W x[t][:] for n tokens: GEMV for small n, tiled GEMM otherwise.
 void Context::matmul(const Mat& w, DevPtr xin, DevPtr y, u32 n, bool accumulate) {
+    // v0252-qwen4-fastdmx round 2 (PLAN V1-174): a dense Q8_0 matrix with an MXFP4 copy (fast WHIRL_FASTDMX loads) runs the
+    // GEMV range (n <= gvMax(): one-token decode, MTP verify / draft) on the copy; every larger n (prefill) on the Q8_0
+    if (useShadow(w, n, gvMax()) && !nf().prec_dec) {
+        matmul(shadowView(w), xin, y, n, accumulate);
+        return;
+    }
     const i32 acc = accumulate ? 1 : 0;
     const i32 ncols = I(w.ncols);
     const i32 nrows = I(w.nrows);
