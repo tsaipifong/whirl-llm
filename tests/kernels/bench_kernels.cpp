@@ -3401,7 +3401,6 @@ void benchPleg(Env& e) {
     }
 }
 
-}  // namespace
 
 // ---------------------------------------------------------------- hcn (v0252-qwen4-8hcn)
 void benchHcn(Env& e) {
