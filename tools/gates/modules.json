@@ -1255,7 +1255,7 @@
      "lands_on": "arch025-kern (lane 3)",
      "steps": ["cpu_kernel_iso", "cpu_kernel_abi", "kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_swift_balance", "st_swift_fast"],
      "gpus": {"kt_full": 2, "golden_swift": 2, "golden_moe": 2, "st_swift_precise": 2, "st_swift_balance": 2, "st_swift_fast": 2},
-     "arch": {"gfx1151": {"paths": ["kernels/gfx1151/gemv_f.hip", "kernels/gfx1151/gemv_q.hip", "kernels/gfx1151/gemv_mr.hip", "kernels/gfx1151/gemv_wunit.hip", "kernels/gfx1151/gemv_q6.hip", "kernels/gfx1151/gemv_gk.hip"], "tests": ["tests/kernels/test_gemv.cpp", "tests/kernels/test_gemvk.cpp"], "steps": ["kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_swift_balance", "st_swift_fast"]}},
+     "arch": {"gfx1151": {"paths": ["kernels/gfx1151/gemv_f.hip", "kernels/gfx1151/gemv_q.hip", "kernels/gfx1151/gemv_qw.hip", "kernels/gfx1151/gemv_mr.hip", "kernels/gfx1151/gemv_wunit.hip", "kernels/gfx1151/gemv_q6.hip", "kernels/gfx1151/gemv_gk.hip"], "tests": ["tests/kernels/test_gemv.cpp", "tests/kernels/test_gemvk.cpp"], "steps": ["kt_full", "golden_swift", "golden_moe", "st_swift_precise", "st_swift_balance", "st_swift_fast"]}},
      "manual": ["V-co: code objects per architecture identical to the base build (tools/impact/work_equal.py code_objects; CPU)", "kernel tests (tests/kernels) unchanged by a refactor of the family"]
   },
   "kernels.gemm": {
