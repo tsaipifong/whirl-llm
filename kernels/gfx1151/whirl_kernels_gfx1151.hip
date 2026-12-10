@@ -63,3 +63,4 @@
 #include "hc_rows2h.hip"             // v0252-qwen4-xnh8s: hc_comb_norm_v4xh, the norm writes res + the f16 xn only (norm family; WHIRL_HC_XNH; LAST: no existing kernel moves)
 #include "gemm_hcuph.hip"            // v0252-qwen4-xnh8s: hc_up_gm_q8_0h, hc_up_gm_q8_0 reading the f16 xn (gemm family; WHIRL_HC_XNH; LAST: no existing kernel moves)
 #include "gemm_hcupv.hip"            // v0252-qwen4-8shcup: hc_up_gmv_q8_0 / hc_up_gmv_q8_0h, hc_up_gm_q8_0 / _h with a float4 epilogue + early xn (same bits; WHIRL_HC_UPEPI; LAST: no existing kernel moves)
+#include "hc_rows2t.hip"             // v0252-qwen4-8hcn: hc_comb_norm_v4xt, hc_comb_norm_v4xh token-major (one block per token, x read once; same bits; WHIRL_HC_XNT; LAST: no existing kernel moves)

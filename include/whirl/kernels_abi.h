@@ -985,6 +985,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-xnh8s, gfx1151 only, kernels/gfx1151/gemm_hcuph.hip; WHIRL_HC_XNH=1): hc_up_gm_q8_0 reading the f16 xn
     // (the gfx1151 hc_comb_norm_v4xh is kernels/gfx1151/hc_rows2h.hip; null: off)
     F hc_up_gm_q8_0h{};
+    // optional (v0252-qwen4-8hcn, gfx1151 only, kernels/gfx1151/hc_rows2t.hip): hc_comb_norm_v4xt, hc_comb_norm_v4xh token-major (one
+    // block per token, its x row read once; same bits; WHIRL_HC_XNT, default on when present; null: hc_comb_norm_v4xh)
+    F hc_comb_norm_v4xt{};
     // optional (v0252-qwen4-r97hcdn / -r97hcgap, gfx1201 only, kernels/gemm_hcdnr.hip): the HC down GEMM of a balance / fast prefill as
     // a split-K twin of gemmhq_q8_0 (K slice per blockIdx.z, partial sums added by hc_lo_ps), 128 / 64 rows per block (WHIRL_HC_DNR;
     // null: off). r97hcgap: in the forward the down GEMM reads x16 from DRAM (cold after the norm), and S x more workgroups hide it;

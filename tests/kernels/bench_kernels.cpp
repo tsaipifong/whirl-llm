@@ -38,6 +38,8 @@
 //   w4a4p W4A4 SPEED PROBE (v0252-w4a4, gfx1151, bench-only entries w4a4p_*): register-rate A/B (f16 vs iu8 / iu4 +- fold),
 //         gemmfq_t2_mxfp4 vs the iu4 GEMMs per Swift dense shape (B checked vs its own CPU reference), the int4 activation
 //         producer, and the projected prefill gain (benchW4a4p, kt_w4a4p.h)
+//   hcn   in-object A/B (v0252-qwen4-8hcn, gfx1151): the Qwen4 prefill HC combine + norm hc_comb_norm_v4xh (grid (n, hc)) vs
+//         hc_comb_norm_v4xt (grid (n), one block per token, x read once); E 2048, hc 4, n 2048 / 8192; A vs the host formulas, B bitwise == A
 //   pleg  in-object A/B (v0252-qwen4-pleg, gfx1151): the Qwen4 prefill PLE gate ple_gate_x (one serial thread per (row,
 //         stream)) vs ple_gate_xp (one 256-thread block per (row, stream), tree sums); E 2048, hc 4, n 2048 / 4096 / 8192
 //         rows; A bitwise == the host pler_gate_x_one (sampled rows), B within the summation-order tolerance of A
@@ -47,6 +49,7 @@
 // Weights: --mx (Swift-1.5 27B MXFP4-A) for gemv / gemvh / gemm / anchor, --moemx (Ornith-1.5-35B-A3B MXFP4) for moe;
 // without a model the cells use synthetic MXFP4 blocks of the same shapes (cell names start with "synthetic.").
 
+#include "../../kernels/shared/hc_rows.h"  // v0252-qwen4-8hcn: family hcn host reference (hcr_comb_w / hcr_comb)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -3400,7 +3403,134 @@ void benchPleg(Env& e) {
 
 }  // namespace
 
-const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq", "pleg"};
+// ---------------------------------------------------------------- hcn (v0252-qwen4-8hcn)
+void benchHcn(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "hcn";
+    if (!c.k.hc_comb_norm_v4xh || !c.k.hc_comb_norm_v4xt) {
+        c.rep.skip("hcn", "bench hc_comb_norm_v4xt", "kernel not in this code object");
+        return;
+    }
+    const int E = 2048, HC = 4, W = E * HC, op = 1;
+    const float eps = 1e-6f;
+    std::mt19937 rng(20261210u);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    auto fill = [&](std::size_t n, float sc, float off) {
+        std::vector<float> v(n);
+        for (float& x : v) x = off + sc * u(rng);
+        return v;
+    };
+    const std::vector<float> gam = fill(W, 0.5f, 1.0f);
+    auto dg = std::make_shared<Buf>(gam);
+    for (const int n : {2048, 8192}) {
+        const std::vector<float> res = fill(static_cast<std::size_t>(n) * W, 4.0f, 0.0f), x = fill(static_cast<std::size_t>(n) * E, 2.0f, 0.0f),
+                                 inj = fill(static_cast<std::size_t>(n) * HC, 2.0f, 0.0f);
+        auto dx = std::make_shared<Buf>(x), dinj = std::make_shared<Buf>(inj);
+        auto ra = std::make_shared<Buf>(res), rb = std::make_shared<Buf>(res);
+        auto ha = std::make_shared<Buf>(static_cast<std::size_t>(n) * W * 2), hb = std::make_shared<Buf>(static_cast<std::size_t>(n) * W * 2);
+        Cell k;
+        const std::string cell = "qwen4.E2048.hc4.n" + std::to_string(n);
+        k.ci = e.info("hcn", "hc_comb_norm_v4xh", cell, "n" + std::to_string(n) + "_hc4_E2048");
+        k.ci.settings = e.settings(ra->bytes() + dx->bytes() + ha->bytes(), 1);
+        k.kernel = k.ci.kernel;
+        k.fa = c.k.hc_comb_norm_v4xh;
+        auto launchA = [&c, ra, dx, dinj, dg, ha, n, E, HC, op, eps](hip::Function fn) {
+            int ei = E, hi = HC, oi = op;
+            float ep = eps;
+            hip::launch(fn, {static_cast<unsigned>(n), static_cast<unsigned>(HC), 1}, {256, 1, 1}, 0, c.s, ra->p(), dx->p(), dinj->p(), dg->p(), ha->p(),
+                        ei, hi, oi, ep);
+        };
+        auto launchB = [&c, rb, dx, dinj, dg, hb, n, E, HC, op, eps](hip::Function fn) {
+            int ei = E, hi = HC, oi = op;
+            float ep = eps;
+            hip::launch(fn, {static_cast<unsigned>(n), 1, 1}, {256, 1, 1}, 0, c.s, rb->p(), dx->p(), dinj->p(), dg->p(), hb->p(), ei, hi, oi, ep);
+        };
+        k.call = [launchA](hip::Function fn, std::uint64_t) { launchA(fn); };  // in place: later calls combine into the previous res (timing only)
+        k.run = [&c, ra, ha, res, launchA, n, W](hip::Function fn) {
+            ra->up(res);
+            launchA(fn);
+            c.sync();
+            std::vector<float> o = ra->down<float>(static_cast<std::size_t>(n) * W);
+            const std::vector<std::uint16_t> h = ha->down<std::uint16_t>(static_cast<std::size_t>(n) * W);
+            o.reserve(o.size() + h.size());
+            for (const std::uint16_t v : h) o.push_back(h2f(v));
+            return o;
+        };
+        k.verify = [res, x, inj, gam, n, E, HC, W, eps](const std::vector<float>& got) {
+            // A = hc_comb_norm_v4xh vs the host formulas (kernels/shared/hc_rows.h, double norm) on every 37th (row, stream), as a
+            // tolerance: the host expf / no FMA contraction differ from the device in the last bits of res (8hcn fix1: the first
+            // version asked res bitwise and failed every row, max|d| 0 because it never set max_err), and the norm sums in another
+            // order. Bounds: res 1e-5 of the row max, xh 1e-3 of the row max (f16 rounding 4.9e-4 + the sum order); max_err =
+            // worst |err| / bound over both. The real check of this family is B bitwise == A (bitwise_b).
+            Result r;
+            r.kind = Kind::tol;
+            std::size_t bad = 0, cnt = 0;
+            double worst = 0.0, rmax = 0.0, hmax = 0.0;
+            for (int idx = 0; idx < n * HC; idx += 37) {
+                const int t = idx / HC, s = idx % HC;
+                const std::size_t row = static_cast<std::size_t>(idx) * E;
+                const float w = hcr_comb_w(inj[static_cast<std::size_t>(idx)]);
+                double ss = 0.0, mr = 0.0;
+                std::vector<double> rr(static_cast<std::size_t>(E));
+                for (int i = 0; i < E; ++i) {
+                    const std::size_t ii = static_cast<std::size_t>(i);
+                    rr[ii] = static_cast<double>(res[row + ii]) + static_cast<double>(x[static_cast<std::size_t>(t) * E + ii]) * w;
+                    ss += rr[ii] * rr[ii];
+                    mr = std::max(mr, std::fabs(rr[ii]));
+                }
+                const double sc = 1.0 / std::sqrt(ss / E + eps);
+                double dr = 0.0, dh = 0.0, mh = 0.0;
+                for (int i = 0; i < E; ++i) {
+                    const std::size_t ii = static_cast<std::size_t>(i);
+                    const double ref = rr[ii] * sc * gam[static_cast<std::size_t>(s) * E + ii];
+                    mh = std::max(mh, std::fabs(ref));
+                    const double gr = got[row + ii], gh = got[static_cast<std::size_t>(n) * W + row + ii];
+                    dr = std::max(dr, std::isfinite(gr) ? std::fabs(gr - rr[ii]) : 1e30);
+                    dh = std::max(dh, std::isfinite(gh) ? std::fabs(gh - ref) : 1e30);
+                }
+                const double er = dr / (1e-5 * std::max(mr, 1e-30)), eh = dh / (1e-3 * std::max(mh, 1e-30));
+                rmax = std::max(rmax, dr / std::max(mr, 1e-30));
+                hmax = std::max(hmax, dh / std::max(mh, 1e-30));
+                worst = std::max(worst, std::max(er, eh));
+                bad += (er > 1.0 || eh > 1.0) ? 1 : 0;
+                ++cnt;
+            }
+            r.n = cnt;
+            r.mismatches = bad;
+            r.max_err = worst;
+            r.metric = worst;
+            r.pass = bad == 0;
+            char nb[160];
+            std::snprintf(nb, sizeof(nb), "res max rel %.3g (bound 1e-5), xh max rel %.3g (bound 1e-3)", rmax, hmax);
+            r.note = nb;
+            std::printf("   hcn n %d: A vs host: %s\n", n, nb);
+            r.name = "A res within 1e-5, xh within 1e-3 of the row max of the host formulas (every 37th row-stream)";
+            return r;
+        };
+        k.kernel_b = "hc_comb_norm_v4xt";
+        const hip::Function fb = c.k.hc_comb_norm_v4xt;
+        k.call_b = [launchB, fb](std::uint64_t) { launchB(fb); };
+        k.b_rule = "bitwise (res and the f16 xn) ==";
+        k.bitwise_b = [&c, ra, rb, ha, hb, res, launchA, launchB, fb, &k, n, W]() -> std::pair<std::size_t, std::size_t> {
+            ra->up(res);
+            rb->up(res);
+            launchA(k.fa);
+            launchB(fb);
+            c.sync();
+            const auto r1 = ra->down<std::uint32_t>(static_cast<std::size_t>(n) * W), r2 = rb->down<std::uint32_t>(static_cast<std::size_t>(n) * W);
+            const auto h1 = ha->down<std::uint16_t>(static_cast<std::size_t>(n) * W), h2 = hb->down<std::uint16_t>(static_cast<std::size_t>(n) * W);
+            std::size_t bad = 0;
+            for (std::size_t i = 0; i < r1.size(); ++i) bad += (r1[i] != r2[i]) + (h1[i] != h2[i]);
+            std::printf("   hcn n %d: B vs A differing values %zu of %zu (res + xh)\n", n, bad, r1.size() * 2);
+            return {r1.size() * 2, bad};
+        };
+        runCell(e, k);
+    }
+}
+
+}  // namespace
+
+const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq", "pleg", "hcn"};
 
 bool benchFamilyKnown(const std::string& f) {
     for (const char* n : kBenchFamilies)
@@ -3453,7 +3583,7 @@ void runBench(Ctx& c, const BenchOpts& o) {
     const F fams[] = {{"gemv", benchGemv}, {"gemvh", benchGemvh}, {"gemm", benchGemm}, {"attn", benchAttnDecode}, {"moe", benchMoe}, {"gdn", benchGdn},
                       {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}, {"silu", benchSilu}, {"lsplit", benchLsplit},
                       {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s}, {"w4a4p", benchW4a4p}, {"w4q", benchW4q},
-                      {"headq", benchHeadq}, {"pleg", benchPleg}};
+                      {"headq", benchHeadq}, {"pleg", benchPleg}, {"hcn", benchHcn}};
     for (const F& f : fams) {
         if (!o.families.count(f.name)) continue;
         std::printf("== bench %s\n", f.name);
