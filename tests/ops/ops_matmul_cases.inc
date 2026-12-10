@@ -588,6 +588,33 @@ void testOpsGemmFq8() {
     ops::GemmFlags g_only;
     g_only.fq8_grp = true;  // fq8 slot 0: the twin flag alone selects nothing
     CHECK(ops::chooseGemmF16(qkv, 2027, gs3, g_only, k).kind == ops::GemmKind::gemms);
+    // v0252-qwen4-8sfq8: GemmFlags::fq8_x runs MatmulKernels::gemmfq8_x in place of the c2 g8 twin (same grid); not the t2 slot,
+    // not without fq8_grp, not without the entry
+    ops::GemmFlags c2x = c2g;
+    c2x.fq8_x = true;
+    CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2x, k).f) == "gemmfq8_c2g8_q8_0");  // no entry yet
+    k.gemmfq8_x = tag("gemmfq8_c2g8x_q8_0");
+    p = ops::chooseGemmF16(qkv, 2027, gs3, c2x, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 16 && p.grid.y == 32 && p.block.x == 256);
+    CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2g, k).f) == "gemmfq8_c2g8_q8_0");  // fq8_x off
+    ops::GemmFlags t2x = t2g;
+    t2x.fq8_x = true;
+    CHECK(nameOf(ops::chooseGemmF16(out, 4096, gs1, t2x, k).f) == "gemmfq8_t2g8_q8_0");  // t2 slot: unchanged
+    ops::GemmFlags c2x_ng = c2;
+    c2x_ng.fq8_x = true;
+    CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2x_ng, k).f) == "gemmfq8_c2_q8_0");  // no fq8_grp: the plain slot
+    // v0252-qwen4-8sfq8: WHIRL_GDN_FQ8 -> gdnLayer mode; unset / unknown = 5 (c2g8x, the 12-10 default), every older
+    // value still forces its mode ("c2g8" = 3, the default before)
+    CHECK(ops::gdnFq8Mode(nullptr) == 5);
+    CHECK(ops::gdnFq8Mode("c2g8x") == 5);
+    CHECK(ops::gdnFq8Mode("junk") == 5);
+    CHECK(ops::gdnFq8Mode("") == 5);
+    CHECK(ops::gdnFq8Mode("0") == 0);
+    CHECK(ops::gdnFq8Mode("c2") == 1 && ops::gdnFq8Mode("1") == 1);
+    CHECK(ops::gdnFq8Mode("t2") == 2);
+    CHECK(ops::gdnFq8Mode("c2g8") == 3);
+    CHECK(ops::gdnFq8Mode("t2g8") == 4);
+    k.gemmfq8_x = nullptr;
     k.gemmfq8_grp[0] = nullptr;
     CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2g, k).f) == "gemmfq8_c2_q8_0");
 }

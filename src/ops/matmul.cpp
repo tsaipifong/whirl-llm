@@ -199,6 +199,12 @@ std::uint32_t precChoice(const MatShape& w, std::uint32_t n, std::uint8_t tuned,
     return c >= 2 * G ? 0u : static_cast<std::uint32_t>(c % G);
 }
 
+int gdnFq8Mode(const char* v) {
+    if (v == nullptr) return 5;
+    const std::string s(v);
+    return s == "0" ? 0 : (s == "c2" || s == "1") ? 1 : s == "t2" ? 2 : s == "c2g8" ? 3 : s == "t2g8" ? 4 : 5;
+}
+
 GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k) {
     const std::size_t t = ti(w.ty);
     const std::size_t G = kernels::kGemmCfgs.size();
@@ -230,6 +236,8 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
         // v0252-qwen4-gdnproj: the grouped-raster twin where GemmFlags::fq8_grp asks for it (same grid and bits)
         const Function g8 = f.fq8_grp ? k.gemmfq8_grp[si] : nullptr;
         p.f = g8 != nullptr ? g8 : k.gemmfq8[si];
+        // v0252-qwen4-8sfq8: the c2g8 schedule twin (same tile, grid and bits) where GemmFlags::fq8_x asks for it
+        if (f.fq8_x && g8 != nullptr && si == 0 && k.gemmfq8_x != nullptr) p.f = k.gemmfq8_x;
         p.grid = Dim3{static_cast<unsigned>((n + fc.bn - 1) / fc.bn), static_cast<unsigned>((w.nrows + fc.bm - 1) / fc.bm), 1};
         p.block = D(fc.nth);
         return p;

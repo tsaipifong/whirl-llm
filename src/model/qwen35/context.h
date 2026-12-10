@@ -263,7 +263,8 @@ public:
     // (1 c2, 2 t2) while the projections run; modes 3 / 4 also set GemmFlags::fq8_grp (Context::gemmFlags)
     int fq8_slot = 0;
     int gdn_fq8_mode = -1;
-    static int fq8Slot(int mode) { return mode == 1 || mode == 3 ? 1 : mode == 2 || mode == 4 ? 2 : 0; }
+    // v0252-qwen4-8sfq8: mode 5 ("c2g8x") = slot 1 + grouped raster + MatmulKernels::gemmfq8_x (same bits as mode 3)
+    static int fq8Slot(int mode) { return mode == 1 || mode == 3 || mode == 5 ? 1 : mode == 2 || mode == 4 ? 2 : 0; }
     // v0252-qwen4-gdnpf c2: WHIRL_GDN_PREP16 (gdnChunked f32 path launches gdn_chunk_prep_s16, bitwise equal) read at the first
     // f32 chunked prep (-1 = not read yet, 0 off, 1 on; 2 = c6 gdn_chunk_prep_t, q staged in LDS)
     int gdn_prep16_mode = -1;

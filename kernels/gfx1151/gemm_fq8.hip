@@ -19,7 +19,13 @@
 
 #include "fq_raster.h"  // v0252-qwen4-gdnproj: fq_group_tile (the g8 twins below; #pragma once, gemm_fq.hip has it too)
 
-template <int BM, int BN, int WAVES_M, int GRP = 0>
+// v0252-qwen4-8sfq8 (PLAN V1-169) knobs, all 0 = the shipped kernels (their code unchanged):
+//   SP  1 = s_setprio 1 around the WMMA loop, 2 = around the decode + LDS store (barrier) phase (hipfire gfx1100 gate/up)
+//   OFF 1 = 32-bit per-lane byte offsets on a uniform base advanced by k0 (SGPR saddr loads) instead of 64-bit pointers
+//   FP  fetch of the next K chunk: 0 = after the 2nd barrier, 1 = after the WMMA loop, 2 = at kk 32
+//   ADB 1 = a-fragment double buffer in source order (load a[i + 1] before the WMMAs of row i)
+// None of them changes a WMMA operand or the k order of any output: bitwise == the shipped twins.
+template <int BM, int BN, int WAVES_M, int GRP = 0, int SP = 0, int OFF = 0, int FP = 0, int ADB = 0>
 __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, const _Float16 *__restrict__ X,
                              float *__restrict__ Y, int ncols, int nrows, int n_tok, int accumulate) {
     constexpr int NTH = 256, BK = 64;
@@ -54,16 +60,22 @@ __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, 
 
     // lane slot s = threadIdx.x + e * NTH: row s / 2, block s % 2 of the chunk (adjacent lanes: one row's 68 bytes)
     const uint8_t *arow[A_SB];
+    uint32_t aoff[A_SB];  // OFF: byte offset from W (a GDN projection matrix is far below 4 GiB)
 #pragma unroll
     for (int e = 0; e < A_SB; ++e) {
         const int s = threadIdx.x + e * NTH;
-        arow[e] = W + (size_t)min(m0 + s / 2, nrows - 1) * row_bytes + (size_t)(s & 1) * 34;
+        const size_t o = (size_t)min(m0 + s / 2, nrows - 1) * row_bytes + (size_t)(s & 1) * 34;
+        arow[e] = W + o;
+        aoff[e] = (uint32_t)o;
     }
     const _Float16 *brow[B_PER];
+    uint32_t boff[B_PER];  // OFF: byte offset from X
 #pragma unroll
     for (int e = 0; e < B_PER; ++e) {
         const int i = threadIdx.x + e * NTH;
-        brow[e] = X + (size_t)min(t0 + i / GPR, n_tok - 1) * ncols + (i % GPR) * 8;
+        const size_t o = (size_t)min(t0 + i / GPR, n_tok - 1) * ncols + (i % GPR) * 8;
+        brow[e] = X + o;
+        boff[e] = (uint32_t)(o * 2);
     }
     uint32_t qw[A_SB][8];
     uint16_t qd[A_SB];
@@ -78,9 +90,27 @@ __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, 
         }                                                                                           \
         _Pragma("unroll") for (int e = 0; e < B_PER; ++e) rb[e] = *(const half8 *)(brow[e] + (k0_)); \
     } while (0)
+    // OFF: the k0 term is uniform (SGPR base), the per-lane part a constant 32-bit offset
+    auto fetch_off = [&](int k0_) {
+        const uint8_t *wk = W + (size_t)(k0_ >> 5) * 34;
+        const uint8_t *xk = (const uint8_t *)(X + k0_);
+#pragma unroll
+        for (int e = 0; e < A_SB; ++e) {
+            const uint8_t *blk = wk + aoff[e];
+            __builtin_memcpy(&qd[e], __builtin_assume_aligned(blk, 2), 2);
+            __builtin_memcpy(qw[e], __builtin_assume_aligned(blk + 2, 2), 32);
+        }
+#pragma unroll
+        for (int e = 0; e < B_PER; ++e) rb[e] = *(const half8 *)(xk + boff[e]);
+    };
+    auto next = [&](int k0_) {
+        if constexpr (OFF) fetch_off(k0_);
+        else GEMMFQ8_FETCH(k0_);
+    };
 
-    GEMMFQ8_FETCH(0);
+    next(0);
     for (int k0 = 0; k0 < ncols; k0 += BK) {
+        if constexpr (SP == 2) __builtin_amdgcn_s_setprio(1);
         half8 ra[A_SB][4];
 #pragma unroll
         for (int e = 0; e < A_SB; ++e) {
@@ -104,9 +134,32 @@ __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, 
             *(half8 *)&Bs[i / GPR][(i % GPR) * 8] = rb[e];
         }
         __syncthreads();
-        if (k0 + BK < ncols) GEMMFQ8_FETCH(k0 + BK);
+        if constexpr (SP == 2) __builtin_amdgcn_s_setprio(0);
+        if constexpr (FP == 0) {
+            if (k0 + BK < ncols) next(k0 + BK);
+        }
+        if constexpr (SP == 1) __builtin_amdgcn_s_setprio(1);
 #pragma unroll
         for (int kk = 0; kk < BK; kk += 16) {
+            if constexpr (FP == 2) {
+                if (kk == 32 && k0 + BK < ncols) next(k0 + BK);
+            }
+            if constexpr (ADB) {
+                half16 b[TN];
+#pragma unroll
+                for (int j = 0; j < TN; ++j)
+                    b[j] = ld_frag16(&Bs[(wn * TN + j) * 16 + lane % 16][kk]);
+                half16 a0 = ld_frag16(&As[(wm * TM) * 16 + lane % 16][kk]), a1 = a0;
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    if (i + 1 < TM) a1 = ld_frag16(&As[(wm * TM + i + 1) * 16 + lane % 16][kk]);
+#pragma unroll
+                    for (int j = 0; j < TN; ++j)
+                        acc[i][j] = WMMA16(a0, b[j], acc[i][j]);
+                    a0 = a1;
+                }
+                continue;
+            }
             half16 a[TM], b[TN];
 #pragma unroll
             for (int i = 0; i < TM; ++i)
@@ -119,6 +172,10 @@ __device__ void gemmfq8_impl(const uint8_t *__restrict__ W, uint64_t row_bytes, 
 #pragma unroll
                 for (int j = 0; j < TN; ++j)
                     acc[i][j] = WMMA16(a[i], b[j], acc[i][j]);
+        }
+        if constexpr (SP == 1) __builtin_amdgcn_s_setprio(0);
+        if constexpr (FP == 1) {
+            if (k0 + BK < ncols) next(k0 + BK);
         }
     }
 #undef GEMMFQ8_FETCH
@@ -154,3 +211,8 @@ extern "C" __global__ void __launch_bounds__(256) gemmfq8_t2_q8_0(const uint8_t 
 // 320 -> 319). Appended LAST: no existing kernel moves.
 extern "C" __global__ void __launch_bounds__(256) gemmfq8_c2g8_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<256, 128, 4, 8>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }
 extern "C" __global__ void __launch_bounds__(256) gemmfq8_t2g8_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<128, 256, 2, 8>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }
+
+// v0252-qwen4-8sfq8 (PLAN V1-169): gemmfq8_c2g8x_q8_0 = gemmfq8_c2g8_q8_0 with the probe winner 'sp2' (SP 2, OFF 0,
+// FP 0, ADB 0; scratch/qwen4_8sfq8/probe/pick_*.txt). Same tile, ABI, grid and WMMA chain: bitwise equal.
+// MatmulKernels::gemmfq8_x, GemmFlags::fq8_x (WHIRL_GDN_FQ8=c2g8x). Appended LAST: no existing kernel moves.
+extern "C" __global__ void __launch_bounds__(256) gemmfq8_c2g8x_q8_0(const uint8_t *W, uint64_t row_bytes, const _Float16 *X, float *Y, int ncols, int nrows, int n_tok, int accumulate) { gemmfq8_impl<256, 128, 4, 8, 2, 0, 0, 0>(W, row_bytes, X, Y, ncols, nrows, n_tok, accumulate); }

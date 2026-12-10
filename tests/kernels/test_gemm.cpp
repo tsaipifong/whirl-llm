@@ -627,13 +627,15 @@ void testGemm(Ctx& c) {
         // v0252-qwen4-gdnproj: entries kGemmFqCfgs.size() .. 2x-1 are the grouped-raster twins gemmfq8_<v>g8_q8_0
         // (MatmulKernels::gemmfq8_grp), same geometry and the same bits as their slot
         const std::size_t nfq = wk::kGemmFqCfgs.size();
-        std::vector<hip::Function> fq8(2 * nfq, nullptr);
+        // v0252-qwen4-8sfq8: entry 2x is gemmfq8_c2g8x_q8_0 (MatmulKernels::gemmfq8_x: the c2 tile, g8 raster, 8sfq8 schedule)
+        std::vector<hip::Function> fq8(2 * nfq + 1, nullptr);
         auto fq8Name = [&](std::size_t fi) {
+            if (fi == 2 * nfq) return std::string("gemmfq8_c2g8x_q8_0");
             return std::string("gemmfq8_") + wk::kGemmFqNames[fi % nfq] + (fi >= nfq ? "g" + std::to_string(wk::kGemmFqGrpG) : std::string()) + "_q8_0";
         };
         for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
             const std::string kn = fq8Name(fi);
-            const hip::Function host = fi < nfq ? c.k.gemmfq8[fi] : c.k.gemmfq8_grp[fi - nfq];
+            const hip::Function host = fi < nfq ? c.k.gemmfq8[fi] : fi < 2 * nfq ? c.k.gemmfq8_grp[fi - nfq] : c.k.gemmfq8_x;
             fq8[fi] = c.fnOpt(kn);
             Result r;
             r.kind = Kind::invariant;
@@ -705,7 +707,7 @@ void testGemm(Ctx& c) {
                     for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
                         const hip::Function f = fq8[fi];
                         if (!f) continue;
-                        const auto& g = wk::kGemmFqCfgs[fi % nfq];
+                        const auto& g = wk::kGemmFqCfgs[fi == 2 * nfq ? 0 : fi % nfq];
                         for (int accumulate = 0; accumulate < 2; ++accumulate) {
                             Buf y(static_cast<std::size_t>(nt) * nr * 4);
                             if (accumulate) y.up(y0); else y.fill(0xff);
