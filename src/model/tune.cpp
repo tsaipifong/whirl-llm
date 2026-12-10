@@ -1149,6 +1149,8 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log) {
             const std::string sfx = device::profile(m.arch).tune_cache_suffix;
             bool has_fq = false;
             for (const auto fn : m.k.gemmfq) has_fq = has_fq || fn != nullptr;
+            // (v0252-qwen4-fastdmx round 2: the dense MXFP4 copies are read by the GEMV range only, never by a tuned prefill
+            // GEMM, so WHIRL_FASTDMX=1 / =0 loads share one table)
             const std::string sel = tuneSelectionSuffix(m.fdq, m.fdq_min, has_fq);
             std::filesystem::create_directories(widen(platform::paths::whirlDir(base)), ec);
             const tune_cache::Plan plan = tune_cache::resolveKeyed(

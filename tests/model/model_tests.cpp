@@ -1632,6 +1632,91 @@ void testFastExpertMx() {
         for (const V& v : {V(), V("1"), V("0")}) check(!nu::fastExpertMx(m, v), "fast expmx: precise / balance never requantize");
 }
 
+// v0252-qwen4-fastdmx (PLAN V1-174): the load decision (fast only; WHIRL_FASTDMX 1 / 0 / the card's default; precise / balance
+// never) and the dense set over the Qwen4-35B-A3B MXFP4 v2-C5 file's tensor list (groups, file type, row length and count as
+// read from the GGUF header, scratch/qwen4_fastdmx/tensor_types.py): exactly the dense Q8_0 matrices convert, 398 tensors.
+void testFastDenseMx() {
+    namespace nu = whirl::numerics;
+    using V = std::optional<std::string>;
+    using GT = gguf::GgmlType;
+    for (const bool def : {false, true}) {
+        check(nu::fastDenseMx(nu::Mode::fast, std::nullopt, def) == def, "fast dmx: unset = the card's default");
+        check(nu::fastDenseMx(nu::Mode::fast, V("x"), def) == def, "fast dmx: another value = the card's default");
+        check(nu::fastDenseMx(nu::Mode::fast, V("1"), def), "fast dmx: WHIRL_FASTDMX=1 on");
+        check(!nu::fastDenseMx(nu::Mode::fast, V("0"), def), "fast dmx: WHIRL_FASTDMX=0 off");
+        for (const nu::Mode m : {nu::Mode::precise, nu::Mode::balance})
+            for (const V& v : {V(), V("1"), V("0")}) check(!nu::fastDenseMx(m, v, def), "fast dmx: precise / balance never requantize");
+    }
+    struct Row {
+        const char* name;  // one tensor of the group (blk.<i>. prefix for the per-layer ones)
+        GT ty;
+        std::uint64_t ne0;
+        std::uint32_t n;  // tensors of the group in the file
+        bool convert;     // the intended set
+    };
+    const Row rows[] = {
+        {"output.weight", GT::q8_0, 2048, 1, false},  // LM head: kept 8-bit
+        {"output_hc_down.weight", GT::q8_0, 8192, 1, true},
+        {"output_hc_norm.weight", GT::f32, 8192, 1, false},
+        {"output_hc_up.weight", GT::q8_0, 256, 1, true},
+        {"token_embd.weight", GT::q8_0, 2048, 1, false},  // embedding: kept 8-bit
+        {"blk.0.attn_qkv_gate.weight", GT::q8_0, 2048, 30, true},
+        {"blk.0.ffn_down_exps.weight", GT::q8_0, 512, 8, false},  // routed experts: WHIRL_FAST_EXPMX
+        {"blk.0.ffn_down_shexp.weight", GT::q8_0, 512, 41, true},
+        {"blk.0.ffn_gate_exps.weight", GT::q8_0, 2048, 10, false},
+        {"blk.0.ffn_gate_inp.weight", GT::f32, 2048, 41, false},
+        {"blk.0.ffn_gate_inp_shexp.weight", GT::f32, 2048, 41, false},
+        {"blk.0.ffn_gate_shexp.weight", GT::q8_0, 2048, 41, true},
+        {"blk.0.ffn_up_exps.weight", GT::q8_0, 2048, 10, false},
+        {"blk.0.ffn_up_shexp.weight", GT::q8_0, 2048, 41, true},
+        {"blk.0.hc_attn_down_inject.weight", GT::q8_0, 8192, 41, true},
+        {"blk.0.hc_attn_norm.weight", GT::f32, 8192, 41, false},
+        {"blk.0.hc_attn_up.weight", GT::q8_0, 256, 41, true},
+        {"blk.0.hc_ffn_down_inject.weight", GT::q8_0, 8192, 41, true},
+        {"blk.0.hc_ffn_norm.weight", GT::f32, 8192, 41, false},
+        {"blk.0.hc_ffn_up.weight", GT::q8_0, 256, 41, true},
+        {"blk.0.ssm_a", GT::f32, 32, 30, false},
+        {"blk.0.ssm_beta_alpha.weight", GT::q8_0, 2048, 30, false},  // fused DeltaNet gate kernels read it directly
+        {"blk.0.ssm_conv1d.weight", GT::f32, 4, 30, false},
+        {"blk.0.ssm_dt.bias", GT::f32, 32, 30, false},
+        {"blk.0.ssm_norm.weight", GT::f32, 128, 30, false},
+        {"blk.0.ssm_out.weight", GT::q8_0, 4096, 30, true},
+        {"blk.20.ple_conv1d.weight", GT::f32, 4, 1, false},
+        {"blk.20.ple_key.weight", GT::q8_0, 2048, 1, true},
+        {"blk.20.ple_norm_conv.weight", GT::f32, 8192, 1, false},
+        {"blk.20.ple_value.weight", GT::q8_0, 2048, 1, true},
+        {"blk.3.attn_k.weight", GT::q8_0, 2048, 11, true},
+        {"blk.3.attn_k_norm.weight", GT::f32, 256, 11, false},
+        {"blk.3.attn_output.weight", GT::q8_0, 4096, 11, true},
+        {"blk.3.attn_q.weight", GT::q8_0, 2048, 11, true},
+        {"blk.3.attn_v.weight", GT::q8_0, 2048, 11, true},
+        {"blk.3.indexer.k_proj.weight", GT::bf16, 2048, 11, false},  // BF16 in this file (uploaded as F32)
+        {"blk.3.indexer.q_proj.weight", GT::bf16, 2048, 11, false},
+        {"blk.3.indexer.q_norm.weight", GT::f32, 128, 11, false},
+        {"blk.5.ffn_down_exps.weight", GT::mxfp4, 512, 33, false},
+        {"blk.40.nextn.eh_proj.weight", GT::q8_0, 4096, 1, true},
+        {"blk.40.nextn.enorm.weight", GT::f32, 2048, 1, false},
+        {"blk.40.nextn.hc_head_down.weight", GT::q8_0, 8192, 1, true},
+        {"blk.40.nextn.hc_head_up.weight", GT::q8_0, 256, 1, true},
+        {"blk.40.nextn.hnorm.weight", GT::f32, 8192, 1, false},
+    };
+    std::uint32_t conv = 0;
+    for (const Row& r : rows) {
+        const q::DenseMx d = q::denseMxDecide(r.name, r.ty, r.ne0, true);
+        check((d == q::DenseMx::convert) == r.convert,
+              std::string("fast dmx: ") + r.name + (r.convert ? " converts" : " stays as in the file") + " (got " + q::denseMxReason(d) + ")");
+        if (d == q::DenseMx::convert) conv += r.n;
+        // without every MXFP4 kernel nothing converts
+        check(q::denseMxDecide(r.name, r.ty, r.ne0, false) != q::DenseMx::convert, std::string("fast dmx: no MXFP4 kernels, ") + r.name + " kept");
+    }
+    check(conv == 398, "fast dmx: C5 file: 398 dense Q8_0 tensors convert (got " + std::to_string(conv) + ")");
+    check(q::denseMxDecide("blk.0.ssm_out.weight", GT::q8_0, 4096 + 32, true) == q::DenseMx::row_len, "fast dmx: a row not a multiple of 256 stays Q8_0");
+    check(q::denseMxDecide("blk.0.attn_q.weight", GT::q8_0, 2048, false) == q::DenseMx::no_kernel, "fast dmx: no MXFP4 kernel -> kept");
+    check(q::denseMxDecide("attn_q.weight", GT::q8_0, 2048, true) == q::DenseMx::not_dense, "fast dmx: only block tensors (and output_hc_*)");
+    check(q::denseMxGroup("blk.12.attn_q.weight") == "attn_q.weight" && q::denseMxGroup("output_hc_up.weight") == "output_hc_up.weight",
+          "fast dmx: log groups");
+}
+
 }  // namespace
 
 // pre-load VRAM estimate (fit check / server auto-shrink)
@@ -2789,7 +2874,8 @@ void testEnvSnapshot() {
                                      "MOEP_MIXED",  // v0252-qwen4-prefill: tune.cpp numericsTarget -> Target::moe_mxfp4_some (unit testMoepDefault)
                                      "HC_TUNE",  // v0252-qwen4-prefill: Model::hcTuneMats (tune of the HC mixer GEMMs; GPU load only)
                                      "PLE_THREADS",  // v0252-qwen4-pleov: Model::load -> ngram::TableSource threads (iso model.ngram fetch_parallel: same bits)
-                                     "FAST_EXPMX"};  // v0252-qwen4-fastmx: Model::load -> numerics::fastExpertMx -> WeightLoader::setExpertMx (unit testFastExpertMx)
+                                     "FAST_EXPMX",  // v0252-qwen4-fastmx: Model::load -> numerics::fastExpertMx -> WeightLoader::setExpertMx (unit testFastExpertMx)
+                                     "FASTDMX"};  // v0252-qwen4-fastdmx: Model::load -> numerics::fastDenseMx -> WeightLoader::setDenseMx (unit testFastDenseMx)
     for (const auto& e : names) {
         const bool in_table = std::find(covered.begin(), covered.end(), e.name) != covered.end();
         const bool in_empty = std::find(empty_names.begin(), empty_names.end(), e.name) != empty_names.end();
@@ -3586,6 +3672,7 @@ void testPlanVsLoadOrTune() {
         {"HC_TUNE", "loader.cpp Model::hcTuneMats: the HC mixer GEMMs in the prefill GEMM tune (v0252-qwen4-prefill); every tune choice computes the same bits, no numerics flag"},
         {"PLE_THREADS", "loader.cpp Model::load -> ngram::TableSource: host threads of a qwen4exp prefill's n-gram row fetch (v0252-qwen4-pleov); same bits, no numerics flag"},
         {"FAST_EXPMX", "loader.cpp Model::load -> numerics::fastExpertMx -> WeightLoader::setExpertMx: fast-mode Q8_0 routed experts loaded as MXFP4 (v0252-qwen4-fastmx); the plan sees MXFP4 experts through Target, no numerics flag"},
+        {"FASTDMX", "loader.cpp Model::load -> numerics::fastDenseMx -> WeightLoader::setDenseMx: fast-mode qwen4exp dense Q8_0 matrices loaded as MXFP4 (v0252-qwen4-fastdmx); the matmul paths see MXFP4 Mats, no numerics flag"},
     };
     for (const auto& e : EnvSnapshot::names()) {
         nu::EnvValues v;
@@ -5466,6 +5553,7 @@ int main(int argc, char** argv) {
     testQwen4Load();  // v0252-qwen4-load
     testQwen4GdnGate();  // v0252-qwen4-gdn
     testQwen4Weights();  // v0252-qwen4-run1
+    testFastDenseMxCopies();  // v0252-qwen4-fastdmx round 2
     testRealFiles();
     testTables();
     testDraftModel();
@@ -5485,6 +5573,7 @@ int main(int argc, char** argv) {
     testMxfp4Repack();
     testQ80ToMxfp4();  // v0252-qwen4-fastmx
     testFastExpertMx();  // v0252-qwen4-fastmx
+    testFastDenseMx();  // v0252-qwen4-fastdmx
     testLockGpuAbandoned();  // arch025-surv
     // PATH-256 P2 (v0.2.5.1 PLAN V1-22): tune5 cache + copy-only import
     testTuneCacheFileText();

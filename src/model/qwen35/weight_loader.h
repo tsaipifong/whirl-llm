@@ -26,8 +26,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace whirl::qwen35 {
 
@@ -44,6 +46,24 @@ public:
 private:
     std::FILE* f_ = nullptr;
 };
+
+// v0252-qwen4-fastdmx (PLAN V1-174): what a fast load with WHIRL_FASTDMX on does with one matrix that goes through
+// WeightLoader::mat(): requantize it to MXFP4 (convert) or keep it as in the file, and why. Pure (name, file type, row
+// length, whether the code object has an MXFP4 kernel for every op that reads a dense matrix), so the tests can run it over
+// a checkpoint's tensor list without a GPU. The dense set: attention q / k / v / o (merged attn_qkv too) and the indexer
+// projections, DeltaNet in / out projections (attn_qkv_gate / attn_qkv / attn_gate / ssm_out), the shared expert (and a dense
+// FFN), the hyper-connection mixers' down / inject / up (trunk, head output_hc_*, MTP nextn.hc_head_*), the PLE key / value
+// and the MTP eh_proj. Kept: token_embd / output (the LM head and the embedding stay 8-bit, as llama.cpp's and ik_llama.cpp's
+// 4-bit mixes keep them at 6-8 bits), ssm_beta_alpha / ssm_beta / ssm_alpha (read directly by the fused DeltaNet gate kernels
+// gdn_ab* / gdn_abconv*, whose MXFP4 twins are not guaranteed in every object; 4 MB), routed experts (WHIRL_FAST_EXPMX).
+enum class DenseMx : std::uint8_t { convert, not_dense, not_q8_0, row_len, no_kernel };
+DenseMx denseMxDecide(const std::string& name, GgmlType ty, std::uint64_t ne0, bool mx_kernels);
+const char* denseMxReason(DenseMx d);
+// "blk.12.attn_q.weight" -> "attn_q.weight" (the per-layer group of the load log line)
+std::string denseMxGroup(const std::string& name);
+// v0252-qwen4-fastdmx round 2: the device bytes the MXFP4 copies of a fast WHIRL_FASTDMX load add (Model::load's fit check):
+// per tensor that denseMxDecide converts, rows x mxShadowRowBytes(ne0) plus one reference exponent byte per row
+std::uint64_t denseMxCopyBytes(std::span<const gguf::TensorInfo> tensors, bool mx_kernels);
 
 class WeightLoader {
 public:
@@ -93,9 +113,28 @@ public:
         double ms = 0;
     };
     const ExpertMxStats& expertMxStats() const { return expmx_stats_; }
+    // v0252-qwen4-fastdmx (PLAN V1-174) round 2: when on, mat() loads a dense Q8_0 matrix (denseMxDecide == convert) as in
+    // the file AND its MXFP4 requant (uploadQ80AsMx) as the matrix's copy Mat::sx / sx_ref (+ the MXFP4 bytes of VRAM); set by Model::load from numerics::fastDenseMx (fast mode, qwen4exp, WHIRL_FASTDMX / the card's
+    // device::Profile::fast_dmx). Off: every tensor as in the file. denseMxStats: converted tensors (as ExpertMxStats) and
+    // per tensor group (denseMxGroup) the converted / kept Q8_0 counts and file bytes, for the one load log line.
+    void setDenseMx(bool on) { dmx_ = on; }
+    struct DenseMxGroup {
+        std::uint32_t n = 0;
+        std::uint64_t bytes = 0;
+        DenseMx why = DenseMx::convert;
+    };
+    struct DenseMxStats {
+        ExpertMxStats conv;
+        std::vector<std::pair<std::string, DenseMxGroup>> groups;  // first-seen order; why == convert: converted
+    };
+    const DenseMxStats& denseMxStats() const { return dmx_stats_; }
+    // the code object has an MXFP4 kernel for every op that reads a dense matrix: one-token GEMV (gemv1, gemvq), the
+    // multi-token verify / draft GEMVs (gemvq_nt 2..16) and the prefill GEMM's dequant (dequant_f16)
+    bool denseMxKernels() const;
     // A Q8_0 tensor requantized on the host to GGUF MXFP4 (kernels::quantizeQ80RowMxfp4, ggml's rounding), then repacked
     // exactly as uploadMx does (kernels::repackMxfp4Row: layout, per-row reference exponent, fold count).
-    DevPtr uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out);
+    // st: nullptr = expertMxStats; count_tensor false: a dense MXFP4 copy (v0252-qwen4-fastdmx round 2), not a tensor of its own
+    DevPtr uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, ExpertMxStats* st = nullptr, bool count_tensor = true);
 
     // ---- the bindings of Model::load, in its upload order
     // token_embd (pinned host memory when embd_on_host and allowed), output (else tied to token_embd), output_norm
@@ -132,6 +171,9 @@ private:
     std::size_t staging_len_;
     bool expmx_ = false;
     ExpertMxStats expmx_stats_;
+    bool dmx_ = false;  // v0252-qwen4-fastdmx
+    DenseMxStats dmx_stats_;
+    void denseMxNote(const std::string& name, const gguf::TensorInfo& t, DenseMx why);
 };
 
 }  // namespace whirl::qwen35

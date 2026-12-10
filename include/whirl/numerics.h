@@ -721,6 +721,11 @@ bool fastKvQ8hMoe(std::uint32_t row, const std::optional<std::string>& env, std:
 // Fast mode only, on unless WHIRL_FAST_EXPMX is "0" (any other value or unset = on); precise / balance never (their weights
 // and plans stay exactly as in the file).
 bool fastExpertMx(Mode mode, const std::optional<std::string>& env);
+// v0252-qwen4-fastdmx (PLAN V1-174): does this load requantize the dense Q8_0 matrices (attention / DeltaNet projections,
+// shared expert, hyper-connection mixers, PLE, MTP eh_proj; WeightLoader::setDenseMx, qwen4exp only) to MXFP4? Fast mode only:
+// WHIRL_FASTDMX "1" on, "0" off, unset / any other value = the card's default (device::Profile::fast_dmx); precise / balance
+// never (their weights and plans stay exactly as in the file).
+bool fastDenseMx(Mode mode, const std::optional<std::string>& env, bool card_default);
 // arch025-N2b-r2: the five flags every load decides (Model::load, before loadOrTune; before N2b loader.cpp:537-540 and
 // :730): fp8_prefill = the item fp8; moe_fp8 = WHIRL_MOE_FP8 (r.env) else the item moefp8; moe_mxw / moe_wide / moe_rbf =
 // WHIRL_MOE_MXW / _WIDE / _RBF else true / false / true. WHIRL_FP8 is not applied here (plan() applies it in loadOrTune, as
