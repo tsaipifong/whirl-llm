@@ -26,8 +26,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace whirl::qwen35 {
 
@@ -44,6 +46,24 @@ public:
 private:
     std::FILE* f_ = nullptr;
 };
+
+// v0252-qwen4-fastdmx (PLAN V1-174): what a fast load with WHIRL_FASTDMX on does with one matrix that goes through
+// WeightLoader::mat(): requantize it to MXFP4 (convert) or keep it as in the file, and why. Pure (name, file type, row
+// length, whether the code object has an MXFP4 kernel for every op that reads a dense matrix), so the tests can run it over
+// a checkpoint's tensor list without a GPU. The dense set: attention q / k / v / o (merged attn_qkv too) and the indexer
+// projections, DeltaNet in / out projections (attn_qkv_gate / attn_qkv / attn_gate / ssm_out), the shared expert (and a dense
+// FFN), the hyper-connection mixers' down / inject / up (trunk, head output_hc_*, MTP nextn.hc_head_*), the PLE key / value
+// and the MTP eh_proj. Kept: token_embd / output (the LM head and the embedding stay 8-bit, as llama.cpp's and ik_llama.cpp's
+// 4-bit mixes keep them at 6-8 bits), ssm_beta_alpha / ssm_beta / ssm_alpha (read directly by the fused DeltaNet gate kernels
+// gdn_ab* / gdn_abconv*, whose MXFP4 twins are not guaranteed in every object; 4 MB), routed experts (WHIRL_FAST_EXPMX).
+enum class DenseMx : std::uint8_t { convert, not_dense, not_q8_0, row_len, no_kernel };
+DenseMx denseMxDecide(const std::string& name, GgmlType ty, std::uint64_t ne0, bool mx_kernels);
+const char* denseMxReason(DenseMx d);
+// "blk.12.attn_q.weight" -> "attn_q.weight" (the per-layer group of the load log line)
+std::string denseMxGroup(const std::string& name);
+// v0252-qwen4-fastdmx round 2: the device bytes the MXFP4 copies of a fast WHIRL_FASTDMX load add (Model::load's fit check):
+// per tensor that denseMxDecide converts, rows x mxShadowRowBytes(ne0) plus one reference exponent byte per row
+std::uint64_t denseMxCopyBytes(std::span<const gguf::TensorInfo> tensors, bool mx_kernels);
 
 class WeightLoader {
 public:
@@ -93,9 +113,44 @@ public:
         double ms = 0;
     };
     const ExpertMxStats& expertMxStats() const { return expmx_stats_; }
+    // v0252-qwen4-fastdmx (PLAN V1-174) round 2: when on, mat() loads a dense Q8_0 matrix (denseMxDecide == convert) as in
+    // the file AND its MXFP4 requant (uploadQ80AsMx) as the matrix's copy Mat::sx / sx_ref (+ the MXFP4 bytes of VRAM); set by Model::load from numerics::fastDenseMx (fast mode, qwen4exp, WHIRL_FASTDMX / the card's
+    // device::Profile::fast_dmx). Off: every tensor as in the file. denseMxStats: converted tensors (as ExpertMxStats) and
+    // per tensor group (denseMxGroup) the converted / kept Q8_0 counts and file bytes, for the one load log line.
+    void setDenseMx(bool on) { dmx_ = on; }
+    struct DenseMxGroup {
+        std::uint32_t n = 0;
+        std::uint64_t bytes = 0;
+        DenseMx why = DenseMx::convert;
+    };
+    struct DenseMxStats {
+        ExpertMxStats conv;
+        std::vector<std::pair<std::string, DenseMxGroup>> groups;  // first-seen order; why == convert: converted
+    };
+    const DenseMxStats& denseMxStats() const { return dmx_stats_; }
+    // the code object has an MXFP4 kernel for every op that reads a dense matrix: one-token GEMV (gemv1, gemvq), the
+    // multi-token verify / draft GEMVs (gemvq_nt 2..16) and the prefill GEMM's dequant (dequant_f16)
+    bool denseMxKernels() const;
     // A Q8_0 tensor requantized on the host to GGUF MXFP4 (kernels::quantizeQ80RowMxfp4, ggml's rounding), then repacked
     // exactly as uploadMx does (kernels::repackMxfp4Row: layout, per-row reference exponent, fold count).
-    DevPtr uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out);
+    // st: nullptr = expertMxStats; count_tensor false: a dense MXFP4 copy (v0252-qwen4-fastdmx round 2), not a tensor of its own
+    DevPtr uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, ExpertMxStats* st = nullptr, bool count_tensor = true);
+    // the same requant into existing device memory: dst (rows x MXFP4 row bytes) and ref_dst (one byte per row)
+    void uploadQ80AsMxTo(const gguf::TensorInfo& t, DevPtr dst, DevPtr ref_dst, ExpertMxStats* st, bool count_tensor);
+    // v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): with setDenseMx on, mat() does not upload a dense matrix's MXFP4 copy; it
+    // gives the Mat placeholder addresses (k_dmx_tag | offset in the copies' block, k_dmx_ref_tag | offset among the reference
+    // bytes; rowView / rowsContiguous work on them unchanged) and lists the tensor. finishDenseMx, called once after the last
+    // weight (Model::load: after the MTP block, before the state / scratch / KV buffers), makes ONE allocation for every copy
+    // (each copy 256-byte aligned, then every copy's reference bytes), requantizes and uploads them back to back, and patches
+    // sx / sx_ref of every Mat of w (forEachMat). So the Q8_0 weights get the same allocations in the same order as with the
+    // switch off and the copies sit after all of them. Throws ModelError("DenseMxCopy") when a listed copy is referred to by
+    // no Mat (a Mat field forEachMat does not know). A no-op when nothing is listed.
+    void finishDenseMx();
+    static constexpr DevPtr k_dmx_tag = DevPtr(1) << 63, k_dmx_ref_tag = DevPtr(1) << 62;
+    static constexpr DevPtr k_dmx_off_mask = (DevPtr(1) << 62) - 1;
+    // the device bytes of the copies' block (0 before finishDenseMx / when off); its base
+    std::uint64_t denseMxBlockBytes() const { return dmx_block_bytes_; }
+    DevPtr denseMxBlock() const { return dmx_block_; }
 
     // ---- the bindings of Model::load, in its upload order
     // token_embd (pinned host memory when embd_on_host and allowed), output (else tied to token_embd), output_norm
@@ -132,6 +187,17 @@ private:
     std::size_t staging_len_;
     bool expmx_ = false;
     ExpertMxStats expmx_stats_;
+    bool dmx_ = false;  // v0252-qwen4-fastdmx
+    DenseMxStats dmx_stats_;
+    // v0252-qwen4-fastdmx2: the copies mat() listed (tensor, offset of its rows / of its reference bytes in the block)
+    struct DmxPending {
+        const gguf::TensorInfo* t;
+        std::uint64_t off, ref_off;
+    };
+    std::vector<DmxPending> dmx_pending_;
+    std::uint64_t dmx_copy_bytes_ = 0, dmx_ref_bytes_ = 0, dmx_block_bytes_ = 0;
+    DevPtr dmx_block_ = 0;
+    void denseMxNote(const std::string& name, const gguf::TensorInfo& t, DenseMx why);
 };
 
 }  // namespace whirl::qwen35

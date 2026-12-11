@@ -140,7 +140,16 @@ void Context::hcNormLaunch(DevPtr res, DevPtr xin, DevPtr inj, DevPtr gamma, u32
     if (gamma != 0) hcb.xn_h = false;
     if (allow_h && gamma != 0 && nf().hc_xnh && k.hc_comb_norm_v4xh != nullptr && xnh_up && n > small_max &&
         !nf().prec_dec && E % 4 == 0 && E <= 2048 && count * 2 <= x16_bytes && (x16 & 7) == 0) {
-        hip::launch(k.hc_comb_norm_v4xh, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, x16, I(E), I(HC), I(op), cfg.eps);
+        // v0252-qwen4-8hcn (PLAN V1-169): hc_comb_norm_v4xt = the same kernel token-major (grid (n): one block per token and its 4
+        // streams, so x is read once instead of up to 4 times from DRAM; bit-identical, kt bench hcn). WHIRL_HC_XNT=0: the (n, hc) grid.
+        if (hcb.xnt_mode < 0) {
+            const auto v = platform::env::get("WHIRL_HC_XNT");
+            hcb.xnt_mode = (v && *v == "0") ? 0 : 1;
+        }
+        if (hcb.xnt_mode > 0 && k.hc_comb_norm_v4xt != nullptr && HC == 4)
+            hip::launch(k.hc_comb_norm_v4xt, D(n), D(256), 0, stream, res, xin, inj, gamma, x16, I(E), I(HC), I(op), cfg.eps);
+        else
+            hip::launch(k.hc_comb_norm_v4xh, D(n, HC), D(256), 0, stream, res, xin, inj, gamma, x16, I(E), I(HC), I(op), cfg.eps);
         x16_src = hcb.xn;
         x16_count = static_cast<u32>(count);
         x16_fp8 = false;

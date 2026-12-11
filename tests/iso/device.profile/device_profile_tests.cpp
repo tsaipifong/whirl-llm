@@ -45,6 +45,10 @@ void testProfiles() {
     CHECK(a.hc_xnh_balance && a.hc_xnh_fast && b.hc_xnh_balance && b.hc_xnh_fast);
     // v0252-qwen4-r97c0 (PLAN V1-169): the device-written QSA prefill rows: gfx1201 balance / fast on, gfx1151 off
     CHECK(a.qsa_pfdev_balance && a.qsa_pfdev_fast && !b.qsa_pfdev_balance && !b.qsa_pfdev_fast);
+    // v0252-qwen4-pleg (PLAN V1-169): the parallel PLE gate kernel: gfx1201 off (no kernel), gfx1151 as screened
+    CHECK(!a.ple_gatep_balance && !a.ple_gatep_fast && b.ple_gatep_balance && b.ple_gatep_fast);
+    // v0252-qwen4-fastdmx (PLAN V1-174): the fast dense Q8_0 -> MXFP4 load: off on both rows until the paired screen decides
+    CHECK(a.fast_dmx && b.fast_dmx);  // v0252-qwen4-fastdmx2: on for both cards (R9700 screen 12-11 05:04, 8060S 03:48)
     // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off
     CHECK(std::string_view(a.hc_dnr_balance) == "2f" && std::string_view(a.hc_dnr_fast) == "0" &&
           std::string_view(b.hc_dnr_balance) == "0" && std::string_view(b.hc_dnr_fast) == "0");  // v0252-strixc2: the balance attn_sx prefill attention on the 8060S only
@@ -77,6 +81,7 @@ void testProfiles() {
     CHECK(a.attn_sxn_kv_max == 0 && b.attn_sxn_kv_max == 40960);
     CHECK(!a.attn_pfx_f16r && !b.attn_pfx_f16r);  // v0252-attnlat: opt-in on both rows (WHIRL_ATTN_PFX=1)
     CHECK(a.gemm_tail && !b.gemm_tail);  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)
+    CHECK(a.dense_fq8 == 0 && b.dense_fq8 == 1);  // v0252-qwen4-8sdfq8: gfx1151 on (screen r3, speed_defaults densefq8-gfx1151); gfx1201 has no gemmfq8
     // v0252-8smoe (A, PLAN V1-95): the 8060S fast moeskip MoE prefill combine = 5 (atomic scatter); the R9700 keeps its rule
     CHECK(a.moep_comb_fast_skip == 0 && b.moep_comb_fast_skip == 5);
     // v0252-8smoe (B, PLAN V1-147): the routing-aware wide moep gate + up tile is opt-in on both cards (v0252-8sopen: screen

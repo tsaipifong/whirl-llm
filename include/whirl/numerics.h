@@ -202,6 +202,9 @@ struct EnvValues {
     // the shapes of ops::GemmFlags::gemmh16_rmax / gemmh16_kmin (round 2: only 2048 x K4096 won), "2" on every gemmh shape (round 1),
     // "0" the 8-wave gemmh_f16 / gemmhh_f16, unset / other = the card's default Target::gemmh16_profile; same bits, every mode)
     Raw gemmh16;
+    // v0252-qwen4-pleg (PLAN V1-169): ple_gatep (WHIRL_PLE_GATEP: "1" forces the parallel PLE gate kernel ple_gate_xp on, "0"
+    // off, unset / other = the card's per-mode default; balance / fast only - precise never, Plan::ignored notes a value)
+    Raw ple_gatep;
     // numerics::noteSwitches (k_numerics_switches, same order): recorded as overrides only
     std::array<Raw, 13> switches{};
 
@@ -210,6 +213,7 @@ struct EnvValues {
         Raw EnvValues::* field;
     };
     static constexpr std::size_t n_fields = 59;  // v0252-qwen4-r97gemmo: + gemmh16 (58 -> 59)  // v0252-qwen4-r97c0: + qsa_pfdev (57 -> 58)  // v0252-qwen4-hcdnrdef: + hc_dnr (56 -> 57)  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 59;  // v0252-qwen4-pleg: + ple_gatep (58 -> 59)  // v0252-qwen4-r97c0: + qsa_pfdev (57 -> 58)  // v0252-qwen4-hcdnrdef: + hc_dnr (56 -> 57)  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -377,6 +381,11 @@ struct Target {
     // v0252-qwen4-r97gemmo: gemmh16_profile = device::Profile::gemmh16 (the card's default of flag gemmh16: the 16-wave
     // f16 prefill GEMM twins, bitwise == gemmh_f16; every mode); ops::chooseGemmF16 also needs the kernels
     bool gemmh16_profile = false;
+    // v0252-qwen4-pleg (PLAN V1-169): k_ple_gatep = the code object has ple_gate_xp; ple_gatep_balance / _fast =
+    // device::Profile::ple_gatep_balance / _fast (the card's per-mode default of flag ple_gatep)
+    bool k_ple_gatep = false;
+    bool ple_gatep_balance = false;
+    bool ple_gatep_fast = false;
 };
 
 // ---- v0252-f2: the fast MoE relaxacc arms (the G3a / G4a screen arms) and the shipped default per GPU.
@@ -553,6 +562,7 @@ struct ItemState {
     X(U, hc_dnr, 0, "")                                          \
     X(B, qsa_pfdev, false, "")                                   \
     X(U, gemmh16, 0, "")
+    X(B, ple_gatep, false, "")
 
 // v0252-w4a4k2 (PLAN V1-144 K2): Flags::w4a4_sim bits (WHIRL_W4A4_SIM): w = the weights re-quantized per 32 to the int4 grid
 // (MatmulKernels::w4s_dq), a = the activations round-tripped per 32 through int4 with step amax / 7, am = the same with the
@@ -720,6 +730,11 @@ bool fastKvQ8hMoe(std::uint32_t row, const std::optional<std::string>& env, std:
 // Fast mode only, on unless WHIRL_FAST_EXPMX is "0" (any other value or unset = on); precise / balance never (their weights
 // and plans stay exactly as in the file).
 bool fastExpertMx(Mode mode, const std::optional<std::string>& env);
+// v0252-qwen4-fastdmx (PLAN V1-174): does this load requantize the dense Q8_0 matrices (attention / DeltaNet projections,
+// shared expert, hyper-connection mixers, PLE, MTP eh_proj; WeightLoader::setDenseMx, qwen4exp only) to MXFP4? Fast mode only:
+// WHIRL_FASTDMX "1" on, "0" off, unset / any other value = the card's default (device::Profile::fast_dmx); precise / balance
+// never (their weights and plans stay exactly as in the file).
+bool fastDenseMx(Mode mode, const std::optional<std::string>& env, bool card_default);
 // arch025-N2b-r2: the five flags every load decides (Model::load, before loadOrTune; before N2b loader.cpp:537-540 and
 // :730): fp8_prefill = the item fp8; moe_fp8 = WHIRL_MOE_FP8 (r.env) else the item moefp8; moe_mxw / moe_wide / moe_rbf =
 // WHIRL_MOE_MXW / _WIDE / _RBF else true / false / true. WHIRL_FP8 is not applied here (plan() applies it in loadOrTune, as

@@ -16,6 +16,8 @@
 //   gdn   gdn_step_norm (one decode row, 48 v heads x 128 x 128 state)
 //   fdq   in-object A/B: dequant_f16_mxfp4 + gemm_c<i>_f16 (the shipped MXFP4 dequant choice) vs gemmfq_<v>_mxfp4 (gfx1151),
 //         B bitwise == A on the full output first, then ABBA pairs; rows --fdq-n, slots --fdq-v (v0251-a3port)
+//   fdq8  in-object A/B: dequant_f16_q8_0 + gemm_c2_f16 vs gemmfq8_<c2g8x|c2|t2>_q8_0 (gfx1151) at the Qwen4 dense Q8_0
+//         prefill shapes, B bitwise == A first, then ABBA pairs + geometric mean; rows --fdq-n, kernels --fdq-v (v0252-qwen4-8sdfq8)
 //   ws4r  in-object A/B: attn_wsplit1 / attn_wsplit2 (_q8) vs attn_ws4r1 / 2 [b] (_q8) (gfx1201 decode / verify
 //         attention, Swift 24 / 4 heads, L 2k..128k, 1 / 2 / 4 rows; v0252-ws4r97)
 //   silu  in-object A/B (v0252-silu, gfx1201): silu_mul_x8h vs silu_mul_x8w / silu_mul_x8w4 on the real Ornith f16 g / u of
@@ -38,12 +40,18 @@
 //   w4a4p W4A4 SPEED PROBE (v0252-w4a4, gfx1151, bench-only entries w4a4p_*): register-rate A/B (f16 vs iu8 / iu4 +- fold),
 //         gemmfq_t2_mxfp4 vs the iu4 GEMMs per Swift dense shape (B checked vs its own CPU reference), the int4 activation
 //         producer, and the projected prefill gain (benchW4a4p, kt_w4a4p.h)
+//   hcn   in-object A/B (v0252-qwen4-8hcn, gfx1151): the Qwen4 prefill HC combine + norm hc_comb_norm_v4xh (grid (n, hc)) vs
+//         hc_comb_norm_v4xt (grid (n), one block per token, x read once); E 2048, hc 4, n 2048 / 8192; A vs the host formulas, B bitwise == A
+//   pleg  in-object A/B (v0252-qwen4-pleg, gfx1151): the Qwen4 prefill PLE gate ple_gate_x (one serial thread per (row,
+//         stream)) vs ple_gate_xp (one 256-thread block per (row, stream), tree sums); E 2048, hc 4, n 2048 / 4096 / 8192
+//         rows; A bitwise == the host pler_gate_x_one (sampled rows), B within the summation-order tolerance of A
 //   headq in-object A/B of the decode / verify output head (v0252-headq, fast WHIRL_HEADQ): the Q6_K head vs its Q4_K copy
 //         (requant_q6k_q4k) at 4 / 5 / 6 rows, each through the entry ops::chooseGemvTile gives it; each side vs its own CPU
 //         reference, then ABBA pairs and a geometric mean with a 95 % interval
 // Weights: --mx (Swift-1.5 27B MXFP4-A) for gemv / gemvh / gemm / anchor, --moemx (Ornith-1.5-35B-A3B MXFP4) for moe;
 // without a model the cells use synthetic MXFP4 blocks of the same shapes (cell names start with "synthetic.").
 
+#include "../../kernels/shared/hc_rows.h"  // v0252-qwen4-8hcn: family hcn host reference (hcr_comb_w / hcr_comb)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -60,6 +68,7 @@
 #include "kt_bench.h"
 #include "kt_dq4s.h"  // v0252-8sq5: family dq4s cell table, geometric-mean judge line
 #include "kt_ws4s.h"  // v0252-8sws: family ws4s cell table (attn_ws4 / attn_ws4g split count)
+#include "../../kernels/shared/ple_rows.h"  // v0252-qwen4-pleg: family pleg host reference (pler_gate_x_one)
 #include "kt_w4a4p.h"  // v0252-w4a4: family w4a4p (W4A4 speed probe: int4 packing, references, shapes, projection)
 #include "kt_ggemv_widths.h"
 #include "whirl/device_profile.h"  // v0252-headq: the card's gemv_r row (family headq)
@@ -1431,6 +1440,152 @@ void benchFdq(Env& e) {
                     for (int t = 0; t < ct && t < n; ++t)
                         got.insert(got.end(), all.begin() + static_cast<std::ptrdiff_t>(t) * nrows,
                                    all.begin() + static_cast<std::ptrdiff_t>(t) * nrows + cr);
+                    return got;
+                };
+                k.verify = [&m, &xh, cr, ct, ncols, n](const std::vector<float>& got) {
+                    const int tt = std::min(ct, n);
+                    std::vector<float> wf(static_cast<std::size_t>(cr) * ncols);
+                    std::vector<std::uint16_t> wh(static_cast<std::size_t>(ncols));
+                    for (int r = 0; r < cr; ++r) {
+                        ref::dequantRowF16(m.type, m.data.data() + static_cast<std::size_t>(r) * m.row_bytes, ncols, wh.data());
+                        for (int q = 0; q < ncols; ++q) wf[static_cast<std::size_t>(r) * ncols + q] = h2f(wh[static_cast<std::size_t>(q)]);
+                    }
+                    std::vector<float> xf(static_cast<std::size_t>(tt) * ncols);
+                    for (std::size_t i = 0; i < xf.size(); ++i) xf[i] = h2f(xh[i]);
+                    std::vector<double> ry, rs;
+                    ref::gemvF64(wf, cr, ncols, xf.data(), tt, ncols, ry, rs);
+                    return cmpTol("vs CPU (" + std::to_string(cr) + " rows x " + std::to_string(tt) + " tokens)", got, ry, rs, 1e-4, 1e-6);
+                };
+                k.bitwise_b = [&c, &k, &y, n, nrows]() -> std::pair<std::size_t, std::size_t> {
+                    const std::size_t cnt = static_cast<std::size_t>(n) * nrows;
+                    y.fill(0xff);
+                    k.call(k.fa, 0);
+                    c.sync();
+                    const std::vector<float> ya = y.down<float>(cnt);
+                    y.fill(0x7f);  // a different fill: an output B never writes cannot match A by accident
+                    k.call_b(0);
+                    c.sync();
+                    const std::vector<float> yb = y.down<float>(cnt);
+                    std::size_t bad = 0;
+                    for (std::size_t i = 0; i < cnt; ++i) bad += std::memcmp(&ya[i], &yb[i], 4) != 0;
+                    return {cnt, bad};
+                };
+                runCell(e, k);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fdq8 (v0252-qwen4-8sdfq8 round 2, PLAN V1-174)
+// In-object A/B per dense Q8_0 prefill shape that GemmFlags::fq8_dense (WHIRL_DENSE_FQ8) can route on the 8060S: A = the
+// shipped dequant choice, dequant_f16_q8_0 into an f16 scratch then gemm_c2_f16 (RGP 876b: every one of these 121 calls is
+// c2); B = gemmfq8_<v>_q8_0 on the raw Q8_0 weights (c2g8x = the WHIRL_DENSE_FQ8=1 kernel, c2, t2). B must be bitwise == A
+// on the full output first (the kernel identity), then ABBA pairs in one process (Bench::runAB) with the geometric mean
+// of the paired ratios and its 95 % interval. Shapes (Qwen4-35B-A3B, synthetic Q8_0 blocks: the time does not depend on
+// the values): HC down_inject 260 x K 8192, shared-expert gate / up and attention k / v 512 x K 2048, shared-expert down
+// 2048 x K 512. Rows --fdq-n (default 2048 4096 8192: a 2k prompt, the 8k forward at WHIRL_PREFILL_CHUNK 4096, one 8k
+// forward), kernels --fdq-v (c2g8x, c2, t2; default all three).
+void benchFdq8(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "fdq8";
+    if (c.mod.arch() != hip::Arch::gfx1151) {
+        c.rep.skip("fdq8", "bench fdq8", "gemmfq8 exists only in the gfx1151 code object");
+        return;
+    }
+    const int ti = static_cast<int>(QType::q8_0);
+    const hip::Function dq = c.k.dequant_f16[ti];
+    // round 3: --fdq-a picks A's gemm config (the shape's tuned dequant choice; RGP: HC down at 1024 rows takes c7)
+    const int acfg = e.o.fdq_a;
+    if (acfg < 0 || static_cast<std::size_t>(acfg) >= wk::kGemmCfgs.size()) {
+        Result r;
+        r.name = "bench fdq8: --fdq-a " + std::to_string(acfg) + " is not a kGemmCfgs index";
+        r.pass = false;
+        c.rep.add(r);
+        return;
+    }
+    const hip::Function ga = c.k.gemmc[static_cast<std::size_t>(acfg)][static_cast<int>(QType::f16)];
+    if (!dq || !ga) {
+        c.rep.skip("fdq8", "bench fdq8", "no dequant_f16_q8_0 / gemm_c" + std::to_string(acfg) + "_f16 in this code object");
+        return;
+    }
+    struct Fq8B {
+        std::string v;
+        wk::GemmCfg g;
+    };
+    const Fq8B all_b[] = {{"c2g8x", wk::kGemmFqCfgs[0]}, {"c2", wk::kGemmFqCfgs[0]}, {"t2", wk::kGemmFqCfgs[1]}};
+    std::vector<Fq8B> bs;
+    for (const Fq8B& b : all_b)
+        if (e.o.fdq_v.empty() || std::find(e.o.fdq_v.begin(), e.o.fdq_v.end(), b.v) != e.o.fdq_v.end()) bs.push_back(b);
+    for (const std::string& v : e.o.fdq_v) {
+        bool known = false;
+        for (const Fq8B& b : all_b) known = known || b.v == v;
+        if (!known) {
+            Result r;
+            r.name = "bench fdq8: --fdq-v " + v + " is not one of c2g8x / c2 / t2";
+            r.pass = false;
+            c.rep.add(r);
+        }
+    }
+    struct Shape {
+        const char* label;
+        int nrows, ncols;
+    };
+    const Shape shapes[] = {{"hc_down_inject", 260, 8192}, {"shexp_gu_attn_kv", 512, 2048}, {"shexp_down", 2048, 512}};
+    const std::vector<int> ns = !e.o.fdq_n.empty() ? e.o.fdq_n : std::vector<int>{2048, 4096, 8192};
+    const auto& ac = wk::kGemmCfgs[static_cast<std::size_t>(acfg)];
+    const std::string a_name = "dequant_f16_q8_0+gemm_c" + std::to_string(acfg) + "_f16";
+    for (const Shape& sh : shapes) {
+        const int nrows = sh.nrows, ncols = sh.ncols;
+        const HostMat m = randomMat(c, QType::q8_0, nrows, ncols);
+        const DevCopies wc = upload(e, m.data);
+        const std::uint64_t rb = m.row_bytes;
+        auto w16 = std::make_shared<Buf>(static_cast<std::size_t>(nrows) * ncols * 2);
+        const std::uint64_t groups = static_cast<std::uint64_t>(ncols / 8) * nrows;
+        const int cr = std::min(nrows, 64), ct = 8;
+        for (const int n : ns) {
+            if (n < 1) continue;
+            const std::vector<float> x = c.randn(static_cast<std::size_t>(n) * ncols);
+            std::vector<std::uint16_t> xh(x.size());
+            for (std::size_t i = 0; i < x.size(); ++i) xh[i] = f2h(x[i]);
+            Buf x16(xh), y(static_cast<std::size_t>(n) * nrows * 4);
+            for (const Fq8B& sb : bs) {
+                const std::string bname = "gemmfq8_" + sb.v + "_q8_0";
+                const hip::Function fb = c.fnOpt(bname);
+                if (!fb) {
+                    Result r;
+                    r.name = "bench fdq8: " + bname + " not in this code object";
+                    r.pass = false;  // a missing B is a failure, never a silent skip (the family exists to time it)
+                    c.rep.add(r);
+                    continue;
+                }
+                const wk::GemmCfg g = sb.g;
+                Cell k;
+                k.ci = e.info("fdq8", a_name, std::string(sh.label) + ".n" + std::to_string(n) + "." + sb.v, shapeStr(nrows, ncols));
+                k.ci.settings = e.settings(static_cast<std::uint64_t>(wc.n()) * m.data.size(), wc.n());
+                k.ci.flops = 2.0 * n * nrows * ncols;
+                k.kernel = a_name;
+                k.kernel_b = bname;
+                k.geo = true;
+                k.fa = ga;
+                k.call = [&c, &wc, &x16, &y, w16, dq, ac, groups, rb, ncols, nrows, n](hip::Function f, std::uint64_t r) {
+                    hip::launch(dq, {static_cast<unsigned>(std::min<std::uint64_t>((groups + 255) / 256, 65535)), 1, 1}, {256, 1, 1}, 0, c.s, wc.at(r),
+                                rb, w16->p(), ncols, nrows);
+                    hip::launch(f, {cdiv(n, ac.bn), cdiv(nrows, ac.bm), 1}, {static_cast<unsigned>(ac.nth), 1, 1}, 0, c.s, w16->p(),
+                                static_cast<std::uint64_t>(ncols) * 2, x16.p(), y.p(), ncols, nrows, n, 0);
+                };
+                k.call_b = [&c, &wc, &x16, &y, fb, g, rb, ncols, nrows, n](std::uint64_t r) {
+                    hip::launch(fb, {cdiv(n, g.bn), cdiv(nrows, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, wc.at(r), rb, x16.p(), y.p(),
+                                ncols, nrows, n, 0);
+                };
+                k.run = [&c, &k, &y, n, nrows, cr, ct](hip::Function f) {
+                    y.fill(0xff);
+                    k.call(f, 0);
+                    c.sync();
+                    const auto yall = y.down<float>(static_cast<std::size_t>(n) * nrows);
+                    std::vector<float> got;
+                    for (int t = 0; t < ct && t < n; ++t)
+                        got.insert(got.end(), yall.begin() + static_cast<std::ptrdiff_t>(t) * nrows,
+                                   yall.begin() + static_cast<std::ptrdiff_t>(t) * nrows + cr);
                     return got;
                 };
                 k.verify = [&m, &xh, cr, ct, ncols, n](const std::vector<float>& got) {
@@ -3286,9 +3441,243 @@ void benchHeadq(Env& e) {
     }
 }
 
+// ---------------------------------------------------------------- pleg (v0252-qwen4-pleg)
+void benchPleg(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "pleg";
+    if (!c.k.ple_gate_x || !c.k.ple_gate_xp) {
+        c.rep.skip("pleg", "bench ple_gate_xp", "kernel not in this code object");
+        return;
+    }
+    const int E = 2048, HC = 4, W = E * HC;
+    const float eps = 1e-6f, inv = 1.0f / std::sqrt(static_cast<float>(E));
+    std::mt19937 rng(20261210u);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    auto fill = [&](std::size_t n, float sc, float off) {
+        std::vector<float> v(n);
+        for (float& x : v) x = off + sc * u(rng);
+        return v;
+    };
+    const std::vector<float> nk = fill(W, 0.5f, 1.0f), nq = fill(W, 0.5f, 1.0f), nc = fill(W, 0.5f, 1.0f);
+    auto dnk = std::make_shared<Buf>(nk), dnq = std::make_shared<Buf>(nq), dnc = std::make_shared<Buf>(nc);
+    for (const int n : {2048, 4096, 8192}) {
+        const std::vector<float> key = fill(static_cast<std::size_t>(n) * W, 3.0f, 0.0f), res = fill(static_cast<std::size_t>(n) * W, 4.0f, 0.0f),
+                                 val = fill(static_cast<std::size_t>(n) * E, 2.0f, 0.0f);
+        auto dkey0 = std::make_shared<Buf>(key), dres = std::make_shared<Buf>(res), dval = std::make_shared<Buf>(val);
+        auto ka = std::make_shared<Buf>(key), kb = std::make_shared<Buf>(key);
+        auto ga = std::make_shared<Buf>(static_cast<std::size_t>(n) * HC * 4), gb = std::make_shared<Buf>(static_cast<std::size_t>(n) * HC * 4);
+        Cell k;
+        k.ci = e.info("pleg", "ple_gate_x", "qwen4.E2048.hc4.n" + std::to_string(n), "n" + std::to_string(n) + "_hc4_E2048");
+        k.ci.settings = e.settings(dkey0->bytes() + dres->bytes() + dval->bytes(), 1);
+        k.kernel = k.ci.kernel;
+        k.fa = c.k.ple_gate_x;
+        auto launchA = [&c, ka, dval, dres, dnk, dnq, dnc, ga, n, E, HC, eps, inv](hip::Function fn) {
+            int ni = n, ei = E, hi = HC;
+            float ep = eps, iv = inv;
+            hip::launch(fn, {cdiv(static_cast<std::uint64_t>(n) * HC, 64), 1, 1}, {64, 1, 1}, 0, c.s, ka->p(), dval->p(), dres->p(), dnk->p(), dnq->p(),
+                        dnc->p(), ga->p(), ni, ei, hi, ep, iv);
+        };
+        auto launchB = [&c, kb, dval, dres, dnk, dnq, dnc, gb, n, E, HC, eps, inv](hip::Function fn) {
+            int ni = n, ei = E, hi = HC;
+            float ep = eps, iv = inv;
+            hip::launch(fn, {static_cast<unsigned>(n * HC), 1, 1}, {256, 1, 1}, 0, c.s, kb->p(), dval->p(), dres->p(), dnk->p(), dnq->p(), dnc->p(),
+                        gb->p(), ni, ei, hi, ep, iv);
+        };
+        k.call = [launchA](hip::Function fn, std::uint64_t) { launchA(fn); };  // in place: later calls read the previous x (timing only)
+        k.run = [&c, ka, ga, key, launchA, n, W, HC](hip::Function fn) {
+            ka->up(key);
+            launchA(fn);
+            c.sync();
+            std::vector<float> o = ga->down<float>(static_cast<std::size_t>(n) * HC);
+            const std::vector<float> x = ka->down<float>(static_cast<std::size_t>(n) * W);
+            o.insert(o.end(), x.begin(), x.end());
+            return o;
+        };
+        k.verify = [key, res, val, nk, nq, nc, n, E, HC, W, eps, inv](const std::vector<float>& got) {
+            // A = ple_gate_x: bitwise the host pler_gate_x_one on every 97th (row, stream)
+            Result r;
+            r.kind = Kind::invariant;
+            std::size_t bad = 0, cnt = 0;
+            std::vector<float> kx(key);
+            std::vector<float> g(static_cast<std::size_t>(n) * HC);
+            for (int idx = 0; idx < n * HC; idx += 97) {
+                pler_gate_x_one(idx, kx.data(), val.data(), res.data(), nk.data(), nq.data(), nc.data(), g.data(), E, HC, eps, inv);
+                ++cnt;
+                bad += std::memcmp(&g[static_cast<std::size_t>(idx)], &got[static_cast<std::size_t>(idx)], 4) != 0;
+                const std::size_t xo = static_cast<std::size_t>(n) * HC + static_cast<std::size_t>(idx) * E;
+                bad += std::memcmp(kx.data() + static_cast<std::size_t>(idx) * E, got.data() + xo, static_cast<std::size_t>(E) * 4) != 0;
+            }
+            (void)W;
+            r.n = cnt;
+            r.mismatches = bad;
+            r.pass = bad == 0;
+            r.name = "A bitwise == host pler_gate_x_one (every 97th row-stream)";
+            return r;
+        };
+        k.kernel_b = "ple_gate_xp";
+        const hip::Function fb = c.k.ple_gate_xp;
+        k.call_b = [launchB, fb](std::uint64_t) { launchB(fb); };
+        k.b_rule = "within the summation-order tolerance (gate rel 1e-4, x 1e-4 of the row max) of";
+        k.bitwise_b = [&c, ka, kb, ga, gb, key, launchA, launchB, fb, &k, n, E, HC, W]() -> std::pair<std::size_t, std::size_t> {
+            ka->up(key);
+            kb->up(key);
+            launchA(k.fa);
+            launchB(fb);
+            c.sync();
+            const auto g1 = ga->down<float>(static_cast<std::size_t>(n) * HC), g2 = gb->down<float>(static_cast<std::size_t>(n) * HC);
+            const auto x1 = ka->down<float>(static_cast<std::size_t>(n) * W), x2 = kb->down<float>(static_cast<std::size_t>(n) * W);
+            std::size_t bad = 0;
+            double gmax = 0.0, xmax = 0.0;
+            for (int idx = 0; idx < n * HC; ++idx) {
+                const double a = g1[static_cast<std::size_t>(idx)], b = g2[static_cast<std::size_t>(idx)];
+                const double ge = std::fabs(a - b) / std::max(1e-30, std::fabs(a));
+                gmax = std::max(gmax, ge);
+                double mx = 0.0, d = 0.0;
+                for (int i = 0; i < E; ++i) {
+                    const std::size_t o = static_cast<std::size_t>(idx) * E + static_cast<std::size_t>(i);
+                    mx = std::max(mx, std::fabs(static_cast<double>(x1[o])));
+                    d = std::max(d, std::fabs(static_cast<double>(x1[o]) - x2[o]));
+                }
+                const double xe = d / std::max(mx, 1e-30);
+                xmax = std::max(xmax, xe);
+                bad += (ge > 1e-4 || xe > 1e-4 || !std::isfinite(b)) ? 1 : 0;
+            }
+            std::printf("   pleg n %d: B vs A max gate rel %.3g, max x rel %.3g\n", n, gmax, xmax);
+            return {static_cast<std::size_t>(n) * HC, bad};
+        };
+        runCell(e, k);
+    }
+}
+
+
+// ---------------------------------------------------------------- hcn (v0252-qwen4-8hcn)
+void benchHcn(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "hcn";
+    if (!c.k.hc_comb_norm_v4xh || !c.k.hc_comb_norm_v4xt) {
+        c.rep.skip("hcn", "bench hc_comb_norm_v4xt", "kernel not in this code object");
+        return;
+    }
+    const int E = 2048, HC = 4, W = E * HC, op = 1;
+    const float eps = 1e-6f;
+    std::mt19937 rng(20261210u);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    auto fill = [&](std::size_t n, float sc, float off) {
+        std::vector<float> v(n);
+        for (float& x : v) x = off + sc * u(rng);
+        return v;
+    };
+    const std::vector<float> gam = fill(W, 0.5f, 1.0f);
+    auto dg = std::make_shared<Buf>(gam);
+    for (const int n : {2048, 8192}) {
+        const std::vector<float> res = fill(static_cast<std::size_t>(n) * W, 4.0f, 0.0f), x = fill(static_cast<std::size_t>(n) * E, 2.0f, 0.0f),
+                                 inj = fill(static_cast<std::size_t>(n) * HC, 2.0f, 0.0f);
+        auto dx = std::make_shared<Buf>(x), dinj = std::make_shared<Buf>(inj);
+        auto ra = std::make_shared<Buf>(res), rb = std::make_shared<Buf>(res);
+        auto ha = std::make_shared<Buf>(static_cast<std::size_t>(n) * W * 2), hb = std::make_shared<Buf>(static_cast<std::size_t>(n) * W * 2);
+        Cell k;
+        const std::string cell = "qwen4.E2048.hc4.n" + std::to_string(n);
+        k.ci = e.info("hcn", "hc_comb_norm_v4xh", cell, "n" + std::to_string(n) + "_hc4_E2048");
+        k.ci.settings = e.settings(ra->bytes() + dx->bytes() + ha->bytes(), 1);
+        k.kernel = k.ci.kernel;
+        k.fa = c.k.hc_comb_norm_v4xh;
+        auto launchA = [&c, ra, dx, dinj, dg, ha, n, E, HC, op, eps](hip::Function fn) {
+            int ei = E, hi = HC, oi = op;
+            float ep = eps;
+            hip::launch(fn, {static_cast<unsigned>(n), static_cast<unsigned>(HC), 1}, {256, 1, 1}, 0, c.s, ra->p(), dx->p(), dinj->p(), dg->p(), ha->p(),
+                        ei, hi, oi, ep);
+        };
+        auto launchB = [&c, rb, dx, dinj, dg, hb, n, E, HC, op, eps](hip::Function fn) {
+            int ei = E, hi = HC, oi = op;
+            float ep = eps;
+            hip::launch(fn, {static_cast<unsigned>(n), 1, 1}, {256, 1, 1}, 0, c.s, rb->p(), dx->p(), dinj->p(), dg->p(), hb->p(), ei, hi, oi, ep);
+        };
+        k.call = [launchA](hip::Function fn, std::uint64_t) { launchA(fn); };  // in place: later calls combine into the previous res (timing only)
+        k.run = [&c, ra, ha, res, launchA, n, W](hip::Function fn) {
+            ra->up(res);
+            launchA(fn);
+            c.sync();
+            std::vector<float> o = ra->down<float>(static_cast<std::size_t>(n) * W);
+            const std::vector<std::uint16_t> h = ha->down<std::uint16_t>(static_cast<std::size_t>(n) * W);
+            o.reserve(o.size() + h.size());
+            for (const std::uint16_t v : h) o.push_back(h2f(v));
+            return o;
+        };
+        k.verify = [res, x, inj, gam, n, E, HC, W, eps](const std::vector<float>& got) {
+            // A = hc_comb_norm_v4xh vs the host formulas (kernels/shared/hc_rows.h, double norm) on every 37th (row, stream), as a
+            // tolerance: the host expf / no FMA contraction differ from the device in the last bits of res (8hcn fix1: the first
+            // version asked res bitwise and failed every row, max|d| 0 because it never set max_err), and the norm sums in another
+            // order. Bounds: res 1e-5 of the row max, xh 1e-3 of the row max (f16 rounding 4.9e-4 + the sum order); max_err =
+            // worst |err| / bound over both. The real check of this family is B bitwise == A (bitwise_b).
+            Result r;
+            r.kind = Kind::tol;
+            std::size_t bad = 0, cnt = 0;
+            double worst = 0.0, rmax = 0.0, hmax = 0.0;
+            for (int idx = 0; idx < n * HC; idx += 37) {
+                const int t = idx / HC, s = idx % HC;
+                const std::size_t row = static_cast<std::size_t>(idx) * E;
+                const float w = hcr_comb_w(inj[static_cast<std::size_t>(idx)]);
+                double ss = 0.0, mr = 0.0;
+                std::vector<double> rr(static_cast<std::size_t>(E));
+                for (int i = 0; i < E; ++i) {
+                    const std::size_t ii = static_cast<std::size_t>(i);
+                    rr[ii] = static_cast<double>(res[row + ii]) + static_cast<double>(x[static_cast<std::size_t>(t) * E + ii]) * w;
+                    ss += rr[ii] * rr[ii];
+                    mr = std::max(mr, std::fabs(rr[ii]));
+                }
+                const double sc = 1.0 / std::sqrt(ss / E + eps);
+                double dr = 0.0, dh = 0.0, mh = 0.0;
+                for (int i = 0; i < E; ++i) {
+                    const std::size_t ii = static_cast<std::size_t>(i);
+                    const double ref = rr[ii] * sc * gam[static_cast<std::size_t>(s) * E + ii];
+                    mh = std::max(mh, std::fabs(ref));
+                    const double gr = got[row + ii], gh = got[static_cast<std::size_t>(n) * W + row + ii];
+                    dr = std::max(dr, std::isfinite(gr) ? std::fabs(gr - rr[ii]) : 1e30);
+                    dh = std::max(dh, std::isfinite(gh) ? std::fabs(gh - ref) : 1e30);
+                }
+                const double er = dr / (1e-5 * std::max(mr, 1e-30)), eh = dh / (1e-3 * std::max(mh, 1e-30));
+                rmax = std::max(rmax, dr / std::max(mr, 1e-30));
+                hmax = std::max(hmax, dh / std::max(mh, 1e-30));
+                worst = std::max(worst, std::max(er, eh));
+                bad += (er > 1.0 || eh > 1.0) ? 1 : 0;
+                ++cnt;
+            }
+            r.n = cnt;
+            r.mismatches = bad;
+            r.max_err = worst;
+            r.metric = worst;
+            r.pass = bad == 0;
+            char nb[160];
+            std::snprintf(nb, sizeof(nb), "res max rel %.3g (bound 1e-5), xh max rel %.3g (bound 1e-3)", rmax, hmax);
+            r.note = nb;
+            std::printf("   hcn n %d: A vs host: %s\n", n, nb);
+            r.name = "A res within 1e-5, xh within 1e-3 of the row max of the host formulas (every 37th row-stream)";
+            return r;
+        };
+        k.kernel_b = "hc_comb_norm_v4xt";
+        const hip::Function fb = c.k.hc_comb_norm_v4xt;
+        k.call_b = [launchB, fb](std::uint64_t) { launchB(fb); };
+        k.b_rule = "bitwise (res and the f16 xn) ==";
+        k.bitwise_b = [&c, ra, rb, ha, hb, res, launchA, launchB, fb, &k, n, W]() -> std::pair<std::size_t, std::size_t> {
+            ra->up(res);
+            rb->up(res);
+            launchA(k.fa);
+            launchB(fb);
+            c.sync();
+            const auto r1 = ra->down<std::uint32_t>(static_cast<std::size_t>(n) * W), r2 = rb->down<std::uint32_t>(static_cast<std::size_t>(n) * W);
+            const auto h1 = ha->down<std::uint16_t>(static_cast<std::size_t>(n) * W), h2 = hb->down<std::uint16_t>(static_cast<std::size_t>(n) * W);
+            std::size_t bad = 0;
+            for (std::size_t i = 0; i < r1.size(); ++i) bad += (r1[i] != r2[i]) + (h1[i] != h2[i]);
+            std::printf("   hcn n %d: B vs A differing values %zu of %zu (res + xh)\n", n, bad, r1.size() * 2);
+            return {r1.size() * 2, bad};
+        };
+        runCell(e, k);
+    }
+}
+
 }  // namespace
 
-const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq"};
+const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq", "pleg", "hcn", "fdq8"};
 
 bool benchFamilyKnown(const std::string& f) {
     for (const char* n : kBenchFamilies)
@@ -3341,7 +3730,7 @@ void runBench(Ctx& c, const BenchOpts& o) {
     const F fams[] = {{"gemv", benchGemv}, {"gemvh", benchGemvh}, {"gemm", benchGemm}, {"attn", benchAttnDecode}, {"moe", benchMoe}, {"gdn", benchGdn},
                       {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}, {"silu", benchSilu}, {"lsplit", benchLsplit},
                       {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s}, {"w4a4p", benchW4a4p}, {"w4q", benchW4q},
-                      {"headq", benchHeadq}};
+                      {"headq", benchHeadq}, {"pleg", benchPleg}, {"hcn", benchHcn}, {"fdq8", benchFdq8}};
     for (const F& f : fams) {
         if (!o.families.count(f.name)) continue;
         std::printf("== bench %s\n", f.name);

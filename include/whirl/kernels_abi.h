@@ -720,6 +720,12 @@ struct MatmulKernels {
     PerType<F> gemv4{}, gemv8{};  // gemv_<T>_4 / _8 (f32 / f16 only): n = 2..16 bitwise == gemv1 per token
     // gemvh_<T> / gemvh2_<T>: precise decode / verify matmul, f16 x, n <= 16 / 32, bitwise == gemm_c* (gfx1201)
     PerType<F> gemvh{}, gemvh2{};
+    // v0252-qwen4-r97dec (optional, gfx1201 code object only, q8_0): gemvhw_<T> / gemvhw2_<T>, the same ABI and bits as
+    // gemvh_<T> / gemvh2_<T>, block kGemvhwThreads, grid one block per 16 rows (ops::chooseGemmF16, GemmFlags::gemvhw_max_tiles)
+    PerType<F> gemvhw{}, gemvhw2{};
+    // v0252-qwen4-gemvq (optional, both code objects): gemvqw<v>_q8_0 (v 1..8, kernels/shared/gemv_qw.h), the one-token
+    // gemvq_q8_0 ABI (GvArgs) with kGemvqwRows[v] rows and kGemvqwThreads[v] threads per block; [0] unused
+    std::array<F, 9> gemvqw{};
     // v0252-c3port (feat026-moedec L1; optional, gfx1201 code object only): gemvhf_<T> / gemvhf2_<T> = gemvh_<T> /
     // gemvh2_<T> on f32 x, each element rounded to f16 in the B load exactly as f32_to_f16 does (no conversion launch);
     // no f16 entry (f16 weights keep f32_to_f16 + gemvh). Chosen by ops::gemvhF32 (WHIRL_GEMVH_F32)
@@ -968,6 +974,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-pledev, both sets, kernels/shared/ple_rows_kernels.h): the qwen4exp PLE injection of a prefill on the
     // device (Context::pleBlock, default on, WHIRL_PLE_DEV=0 = host; forward/ple.cpp; null: the host path)
     F ple_gate_x{}, ple_conv_inject{};
+    // optional (v0252-qwen4-pleg, gfx1151 object only, kernels/gfx1151/ple_rows.hip): ple_gate_x with one 256-thread block per
+    // (row, stream) and tree sums (balance / fast prefill, numerics flag ple_gatep; null: ple_gate_x)
+    F ple_gate_xp{};
     // optional (v0252-qwen4-hcfuse, both sets, kernels/gfx1151/gemm_hcdn.hip + kernels/gemm_hcdn.hip): the HC down GEMM of a balance /
     // fast prefill as split-K partials read from f32 xn and hc_lo over the partials (forward/hc.cpp; null: the tuned GEMM); and
     // (kernels/shared/hc_rows2_kernels.h) hc_comb_norm with float4 accesses (other sum-of-squares order: balance / fast prefill only)
@@ -983,6 +992,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-xnh8s, gfx1151 only, kernels/gfx1151/gemm_hcuph.hip; WHIRL_HC_XNH=1): hc_up_gm_q8_0 reading the f16 xn
     // (the gfx1151 hc_comb_norm_v4xh is kernels/gfx1151/hc_rows2h.hip; null: off)
     F hc_up_gm_q8_0h{};
+    // optional (v0252-qwen4-8hcn, gfx1151 only, kernels/gfx1151/hc_rows2t.hip): hc_comb_norm_v4xt, hc_comb_norm_v4xh token-major (one
+    // block per token, its x row read once; same bits; WHIRL_HC_XNT, default on when present; null: hc_comb_norm_v4xh)
+    F hc_comb_norm_v4xt{};
     // optional (v0252-qwen4-r97hcdn / -r97hcgap, gfx1201 only, kernels/gemm_hcdnr.hip): the HC down GEMM of a balance / fast prefill as
     // a split-K twin of gemmhq_q8_0 (K slice per blockIdx.z, partial sums added by hc_lo_ps), 128 / 64 rows per block (WHIRL_HC_DNR;
     // null: off). r97hcgap: in the forward the down GEMM reads x16 from DRAM (cold after the norm), and S x more workgroups hide it;
@@ -1054,4 +1066,17 @@ inline unsigned gemvhCap() {
     return cap;
 }
 inline unsigned gemvhGrid(unsigned nrows) { return gemvhGridCap(nrows, gemvhCap()); }
+// v0252-qwen4-r97dec: gemvhw_<T> block size (kernels/gemv_hw.hip WHIRL_GVHW_NW x 32) and WHIRL_GEMVHW (-1 unset, 0 off,
+// n > 0 = the tile limit), read once at the first call through platform::env::get (src/kernels_host/kernels_abi.cpp)
+inline constexpr unsigned kGemvhwThreads = 256;
+int gemvhwEnv();
+// v0252-qwen4-gemvq: gemvqw<v>_q8_0 geometry (kernels/shared/gemv_qw.h) and WHIRL_GEMVQW (<big>:<small>:<rows>; "0" = all
+// zero; unset = has false), read once through platform::env::get (src/kernels_host/kernels_abi.cpp)
+inline constexpr std::array<unsigned, 9> kGemvqwRows = {0, 8, 8, 8, 2, 1, 1, 1, 1};
+inline constexpr std::array<unsigned, 9> kGemvqwThreads = {0, 256, 256, 256, 256, 256, 128, 256, 128};
+struct GemvqwSel {
+    bool has = false;
+    unsigned big = 0, small = 0, rows = 0;
+};
+GemvqwSel gemvqwEnv();
 }  // namespace whirl::kernels

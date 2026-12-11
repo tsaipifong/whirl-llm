@@ -73,7 +73,14 @@ void Context::gemvLaunch(std::span<const Mat> ws, DevPtr xin, std::span<const De
 void Context::gemvKernels(std::span<const Mat> ws, std::span<const DevPtr> ys, u32 n, i32 acc, DevPtr xqp, DevPtr xdp) {
     ops::MatShape sh[3];
     for (std::size_t si = 0; si < ws.size(); ++si) sh[si] = matShape(ws[si]);
-    const ops::GemvTune tn{&gemv_r, &gemv_w, &gemv_w_head, nf().gv_nmax, &gemv_k};  // gemv_k: v0251-a6port
+    ops::GemvTune tn{&gemv_r, &gemv_w, &gemv_w_head, nf().gv_nmax, &gemv_k};  // gemv_k: v0251-a6port
+    {  // v0252-qwen4-gemvq: WHIRL_GEMVQW over the device profile
+        const kernels::GemvqwSel e = kernels::gemvqwEnv();
+        const device::Profile& pr = device::profile(arch);
+        tn.qw_big = static_cast<std::uint8_t>(e.has ? e.big : pr.gemvqw_big);
+        tn.qw_small = static_cast<std::uint8_t>(e.has ? e.small : pr.gemvqw_small);
+        tn.qw_rows = e.has ? e.rows : pr.gemvqw_rows;
+    }
     const ops::GemvPlan p = ops::chooseGemvTile(sh, ws.size(), n, k, tn);
     const i32 ncols = I(ws[0].ncols);
     if (p.grouped) {
@@ -101,6 +108,21 @@ void Context::gemvKernels(std::span<const Mat> ws, std::span<const DevPtr> ys, u
 // Matmuls (no accumulate) of ws on the same input into ys. On the int8 GEMV
 // path the matrices of one type run as one grouped launch (bitwise the same).
 void Context::matmulGroup(std::span<const Mat> ws, DevPtr xin, std::span<const DevPtr> ys, u32 n) {
+    // v0252-qwen4-fastdmx round 2: in the GEMV range a matrix with an MXFP4 copy runs on the copy (weights.h useShadow); the
+    // group is formed over what actually runs, so the copies group as MXFP4 matrices (as round 1's in-place requant did)
+    if (ws.size() <= 3 && !nf().prec_dec) {
+        Mat sw[3];
+        bool any = false;
+        for (std::size_t i = 0; i < ws.size(); ++i) {
+            const bool sh = useShadow(ws[i], n, gvMax());
+            sw[i] = sh ? shadowView(ws[i]) : ws[i];
+            any = any || sh;
+        }
+        if (any) {
+            matmulGroup(std::span<const Mat>(sw, ws.size()), xin, ys, n);
+            return;
+        }
+    }
     const bool ok = nf().gv_group && k.gv_grp && n <= gvMax() && !nf().float_gemv && ops::preciseAllows(ops::BitClass::q8_row, nf().prec_dec, n, gvMax());
     if (!ok && nf().gemvh_grp && matmulGroupGemvh(ws, xin, ys, n)) return;
     // v0252-w4a4p round 2: the matrices below share one input (WHIRL_W4A4=3 packs it once for the LUT form); no input packed
@@ -181,6 +203,12 @@ bool Context::matmulGroupGemvh(std::span<const Mat> ws, DevPtr xin, std::span<co
 
 // y[t][:] (+)= W x[t][:] for n tokens: GEMV for small n, tiled GEMM otherwise.
 void Context::matmul(const Mat& w, DevPtr xin, DevPtr y, u32 n, bool accumulate) {
+    // v0252-qwen4-fastdmx round 2 (PLAN V1-174): a dense Q8_0 matrix with an MXFP4 copy (fast WHIRL_FASTDMX loads) runs the
+    // GEMV range (n <= gvMax(): one-token decode, MTP verify / draft) on the copy; every larger n (prefill) on the Q8_0
+    if (useShadow(w, n, gvMax()) && !nf().prec_dec) {
+        matmul(shadowView(w), xin, y, n, accumulate);
+        return;
+    }
     const i32 acc = accumulate ? 1 : 0;
     const i32 ncols = I(w.ncols);
     const i32 nrows = I(w.nrows);
@@ -531,6 +559,8 @@ ops::GemmFlags Context::gemmFlags() const {
     f.prec_gemvh = prec_gemvh;
     f.prec_gs = prec_gs;
     f.gemvh_cap = device::profile(arch).gemvh_grid_by_rows ? kernels::gemvhCap() : 0;
+    // v0252-qwen4-r97dec: the multi-wave gemvh tile limit (WHIRL_GEMVHW overrides the profile)
+    f.gemvhw_max_tiles = kernels::gemvhwEnv() >= 0 ? static_cast<std::uint32_t>(kernels::gemvhwEnv()) : device::profile(arch).gemvhw_max_tiles;
     f.gemms_tie_larger_bm = device::profile(arch).gemms_tie_larger_bm;
     // v0251-a3port: the gemmfq slot, WHIRL_FDQ8S when set (Model::load -> fdq >= 0), else the device default
     f.fdq = fdq >= 0 ? fdq : static_cast<int>(device::profile(arch).fdq_default);
@@ -546,6 +576,9 @@ ops::GemmFlags Context::gemmFlags() const {
     f.fq8 = fq8_slot;  // v0252-qwen4-gdnpf: set only around gdnLayer's projections
     f.fq8_grp = fq8_slot != 0 && gdn_fq8_mode >= 3;  // v0252-qwen4-gdnproj: modes 3 / 4 = the g8 twins
     f.fq8_x = fq8_slot != 0 && gdn_fq8_mode == 5;    // v0252-qwen4-8sfq8: mode 5 = c2g8 with the 8sfq8 schedule
+    // v0252-qwen4-8sdfq8: the dense Q8_0 dequant plans on gemmfq8, WHIRL_DENSE_FQ8 when set (Model::load -> dense_fq8 >= 0), else
+    // the device default (off everywhere until the screen)
+    f.fq8_dense = dense_fq8 >= 0 ? dense_fq8 : static_cast<int>(device::profile(arch).dense_fq8);
     return f;
 }
 

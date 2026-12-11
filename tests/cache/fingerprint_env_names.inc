@@ -68,9 +68,11 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_GEMMH",  // src/common/numerics.cpp
     "WHIRL_GEMMHQ",  // src/common/numerics.cpp
     "WHIRL_GEMM_TAIL",  // src/config/env_snapshot.cpp (v0252-pp2k2: GEMM token-tail split; bitwise-equal, hashed like FDQ8S / GEMMH)
+    "WHIRL_GEMVHW",  // src/kernels_host/kernels_abi.cpp (v0252-qwen4-r97dec: multi-wave gemvh tile limit, same bits)
     "WHIRL_GEMVH_F32",  // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits)
     "WHIRL_GEMVH_GRP",  // src/common/numerics.cpp (v0252-8sdec: grouped gemvh launch, same bits)
     "WHIRL_GEMVH_WAVES",  // src/kernels_host/kernels_abi.cpp
+    "WHIRL_GEMVQW",  // src/kernels_host/kernels_abi.cpp (v0252-qwen4-gemvq: one-token Q8_0 int8 GEMV variant; gqu / gqw same bits, gqk balance / fast order)
     "WHIRL_GEMVX_VARIANT",  // src/kernels_host/kernels_abi.cpp
     "WHIRL_GEMV_BITWISE_FLOAT",  // src/config/env_snapshot.cpp
     "WHIRL_GEMV_K",  // src/config/env_snapshot.cpp (v0251-a6port)
@@ -110,6 +112,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_MOER_Q8",  // src/model/qwen35/forward/ffn.cpp (v0252-qwen4-shared c1: gfx1201 gemmr Q8_0 twins for Q8_0 expert layers; same values)
     "WHIRL_MOEP_Q8",  // src/model/qwen35/forward/ffn.cpp (v0252-qwen4-prefill c5: moep for Q8_0 expert layers, opt-in; balance COMB changes bits)
     "WHIRL_FAST_EXPMX",  // src/config/env_snapshot.cpp (v0252-qwen4-fastmx: fast Q8_0 routed experts requantized to MXFP4 at load, other bits; fast only)
+    "WHIRL_FASTDMX",  // src/config/env_snapshot.cpp (v0252-qwen4-fastdmx: fast qwen4exp dense Q8_0 matrices requantized to MXFP4 at load, other bits; fast only)
     "WHIRL_MOEP_MIXED",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c1: moep plan for mixed Q8_0 / MXFP4 expert files; balance COMB changes bits)
     "WHIRL_MOE_RFUSE",  // src/common/numerics.cpp (feat026-router, v0251-a11port)
     "WHIRL_MOE_FUSE",   // src/common/numerics.cpp (feat026-moedec, v0252-c3port: other kernels, same bits; hashed as MOE_RFUSE)
@@ -145,9 +148,11 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_Q4MTP_KVONLY",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-mtppf: the MTP KV-only pass, same MTP KV bits; hashed to be safe)
     "WHIRL_HC_TUNE",  // src/config/env_snapshot.cpp (v0252-qwen4-prefill c2: HC mixer GEMMs in the prefill tune; same bits, hashed to be safe)
     "WHIRL_HC_UPGM",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c4: up GEMM + gate-mean epilogue; same bits, hashed to be safe)
+    "WHIRL_DENSE_FQ8",  // src/config/env_snapshot.cpp (v0252-qwen4-8sdfq8: fused-dequant Q8_0 GEMM for the dense Q8_0 dequant plans; same bits, hashed like GDN_FQ8)
     "WHIRL_GDN_FQ8",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf: fused-dequant Q8_0 GEMM for the DeltaNet projections; same bits, hashed to be safe)
     "WHIRL_GDN_PREP16",  // src/model/qwen35/forward/gdn.cpp (v0252-qwen4-gdnpf c2: gdn_chunk_prep_s16 for the precise f32 chunk prep; same bits, hashed to be safe)
     "WHIRL_HC_XH",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-prefill c3: f16 norm copy, opt-in; same bits, hashed to be safe)
+    "WHIRL_HC_XNT",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-8hcn: token-major f16-xn norm, default on; same bits, hashed to be safe)
     "WHIRL_HC_DNK",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse: split-K HC down GEMM of a balance / fast prefill; other sum order, other bits)
     "WHIRL_HC_DNR",  // src/common/numerics.cpp (v0252-qwen4-r97hcdn / -r97hcgap / -hcdnrdef: plan flag hc_dnr, split-K gemmh twin for the HC down GEMM of a gfx1201 balance / fast prefill, default gfx1201 balance "2f"; other sum order, other bits, in bitsKey)
     "WHIRL_HC_CNV",  // src/model/qwen35/forward/hc.cpp (v0252-qwen4-hcfuse c3: float4 combine + grouped norm of a balance / fast prefill, default on gfx1151; other sum order, other bits)
@@ -162,6 +167,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_QSA_SCORE8",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: 8-row indexer score tiles, the same scores; hashed to be safe)
     "WHIRL_QSA_SPARSE",  // src/config/env_snapshot.cpp (v0252-qwen4-sparse: qwen4exp block-sparse QSA past 2051 tokens, other attention and indexer-cache contents)
     "WHIRL_GEMMH16",  // src/common/numerics.cpp (v0252-qwen4-r97gemmo: plan flag gemmh16, the 16-wave gemmh twins; same bits, hashed to be safe)
+    "WHIRL_PLE_GATEP",  // src/common/numerics.cpp + src/model/qwen35/forward/ple.cpp (v0252-qwen4-pleg: plan flag ple_gatep, parallel PLE gate kernel of a balance / fast prefill, gfx1151 only; other gate / norm bits, in bitsKey)
     "WHIRL_QSA_PFDEV",  // src/common/numerics.cpp + src/model/qwen35/forward/qsa.cpp (v0252-qwen4-r97c0: plan flag qsa_pfdev, device-written QSA prefill cache rows in balance / fast, default gfx1201 on; other pooled-key bits, in bitsKey)
     "WHIRL_QSA_CHUNK",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: rows per QSA score / top-k launch; same bits, hashed to be safe)
     "WHIRL_QSA_TOPK",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: radix top-k, the same selection; hashed to be safe)

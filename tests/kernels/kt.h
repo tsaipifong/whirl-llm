@@ -224,6 +224,8 @@ void testAttnKgLong(Ctx& c);
 void testGemvh(Ctx& c);   // "gemvh": bitwise sweep of precise-decode gemvh/gemvh2
 void testGemvhg(Ctx& c);  // "gemvhg": grouped gemvhg == gemvh per matrix (v0252-8sdec, gfx1151)
 void benchGemvh(Ctx& c);  // "gemvhbench": timing only
+void testGemvqw(Ctx& c);   // "gemvqw": gemvqw<v>_q8_0 vs gemvq_q8_0 (v0252-qwen4-gemvq)
+void benchGemvqw(Ctx& c);  // "gemvqwbench": timing only
 void testGemvhv(Ctx& c);  // "gemvhv": bitwise sweep of gfx1201 gemvh candidates from WHIRL_KT_GEMVH_HSACO (on request)
 void benchAttn(Ctx& c);  // "attnbench": timing only, run with --only attnbench
 void testAttnWs4(Ctx& c);   // "ws4": gfx1151 attn_ws4 bitwise == attn_wsplit1

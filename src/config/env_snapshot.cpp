@@ -92,6 +92,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"ATTN_SXN", &S::attn_sxn},    // v0252-attnsx
     {"DQ_FULL", &S::dq_full},  // v0252-kvlong2 (WHIRL_DQ_FULL)
     {"GEMM_TAIL", &S::gemm_tail},  // v0252-pp2k2
+    {"DENSE_FQ8", &S::dense_fq8},  // v0252-qwen4-8sdfq8
     {"MOEP_GUW", &S::moep_guw},  // v0252-8smoe
     {"MOEP_DHS", &S::moep_dhs},  // v0252-8smoe2 (C)
     {"MOEP_DNA", &S::moep_dna},  // v0252-8smoe2 (D)
@@ -106,10 +107,12 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"HC_TUNE", &S::hc_tune},  // v0252-qwen4-prefill (loader.cpp Model::hcTuneMats: the HC mixer GEMMs tuned)
     {"PLE_THREADS", &S::ple_threads},  // v0252-qwen4-pleov (loader.cpp Model::load: host threads of the n-gram row fetch)
     {"FAST_EXPMX", &S::fast_expmx},  // v0252-qwen4-fastmx (loader.cpp Model::load: fast Q8_0 experts -> MXFP4 at load)
+    {"FASTDMX", &S::fastdmx},  // v0252-qwen4-fastdmx (loader.cpp Model::load: fast qwen4exp dense Q8_0 -> MXFP4 at load)
     {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (numerics loadFlags: HC f16-xn prefill norm, per-card per-mode default)
     {"HC_DNR", &S::hc_dnr},  // v0252-qwen4-hcdnrdef (numerics loadFlags: HC down split-K of a prefill mixer, per-card per-mode default)
     {"QSA_PFDEV", &S::qsa_pfdev},  // v0252-qwen4-r97c0 (numerics loadFlags: device-written QSA prefill rows, per-card per-mode default)
     {"GEMMH16", &S::gemmh16},  // v0252-qwen4-r97gemmo (numerics loadFlags: 16-wave gemmh twins, per-card default, same bits)
+    {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (numerics loadFlags: parallel PLE gate kernel of a prefill, per-card per-mode default)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

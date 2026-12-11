@@ -27,17 +27,6 @@ using u32 = std::uint32_t;
 
 constexpr std::size_t ti(GgmlType t) { return static_cast<std::size_t>(t); }
 
-// v0252-qwen4-run1: rows [r0, r0 + n) of a bound matrix, for the parts of a merged qwen4exp tensor (one upload; upstream
-// views the same row ranges of the one GEMM output, llama.cpp b12969 src/models/qwen4exp.cpp:687-697, 1120-1128). An
-// MXFP4 matrix's per-row reference exponents move with the rows.
-Mat rowView(const Mat& m, u32 r0, u32 n) {
-    Mat r = m;
-    r.ptr = m.ptr + static_cast<u64>(r0) * m.row_bytes;
-    if (m.ref != 0) r.ref = m.ref + r0;
-    r.nrows = n;
-    return r;
-}
-
 }  // namespace
 
 Reader::Reader(const std::string& path) {
@@ -138,7 +127,17 @@ DevPtr WeightLoader::uploadMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
 // v0252-qwen4-fastmx (PLAN V1-169): staging-sized chunks of Q8_0 rows, each row requantized to GGUF MXFP4 blocks and
 // repacked into the WHIRL layout on hardware_concurrency() / 2 host threads (as ik_llama.cpp's llm_requantize_output_tensor),
 // then uploaded. The device side is exactly what uploadMx gives for an MXFP4 file tensor with these blocks.
-DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
+DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out, ExpertMxStats* st, bool count_tensor) {
+    const u64 ncols = t.ne[0];
+    if (ncols % 256 != 0 || ncols > 0x7FFFFFFF) throw ModelError("UnsupportedTensorType", std::string(t.name) + ": requant to MXFP4 needs rows of 256k values");
+    const DevPtr dst = dev_.alloc(ncols / 32 * 17 * t.rows());
+    const DevPtr ref_dev = dev_.alloc(t.rows());  // the per-row reference exponents (as uploadMx)
+    uploadQ80AsMxTo(t, dst, ref_dev, st, count_tensor);
+    *ref_out = ref_dev;
+    return dst;
+}
+
+void WeightLoader::uploadQ80AsMxTo(const gguf::TensorInfo& t, DevPtr dst, DevPtr ref_dev, ExpertMxStats* st, bool count_tensor) {
     const auto t0 = std::chrono::steady_clock::now();
     const u64 ncols = t.ne[0];
     if (ncols % 256 != 0 || ncols > 0x7FFFFFFF) throw ModelError("UnsupportedTensorType", std::string(t.name) + ": requant to MXFP4 needs rows of 256k values");
@@ -146,7 +145,6 @@ DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
     const u64 rb = ncols / 32 * 17;  // MXFP4 row bytes (file and WHIRL layout alike)
     const u64 nrows = t.rows();
     const u64 nbytes = rb * nrows;
-    const DevPtr dst = dev_.alloc(nbytes);
     std::vector<std::uint8_t> refs(static_cast<std::size_t>(nrows));
     const u64 rows_per = std::max<u64>(1, staging_len_ / src_rb);
     std::vector<std::uint8_t> out(static_cast<std::size_t>(rows_per * rb));
@@ -171,18 +169,125 @@ DevPtr WeightLoader::uploadQ80AsMx(const gguf::TensorInfo& t, DevPtr* ref_out) {
         dev_.upload(dst + r0 * rb, out.data(), static_cast<std::size_t>(nr * rb));
         r0 += nr;
     }
-    const DevPtr rdev = dev_.alloc(nrows);
-    dev_.upload(rdev, refs.data(), refs.size());
-    *ref_out = rdev;
+    dev_.upload(ref_dev, refs.data(), refs.size());
     for (const u64 l : lossy_th) w_.mx_fold_lossy += l;
     stats_.bytes += t.nbytes();
-    stats_.tensors += 1;
+    if (count_tensor) stats_.tensors += 1;  // (a dense copy: the tensor is counted by its Q8_0 upload)
     w_.type_bytes[ti(GgmlType::mxfp4) % n_types] += nbytes;
-    expmx_stats_.tensors += 1;
-    expmx_stats_.src_bytes += t.nbytes();
-    expmx_stats_.mx_bytes += nbytes;
-    expmx_stats_.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return dst;
+    ExpertMxStats& xs = st != nullptr ? *st : expmx_stats_;
+    xs.tensors += 1;
+    xs.src_bytes += t.nbytes();
+    xs.mx_bytes += nbytes;
+    xs.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): see weight_loader.h. Layout of the one block: every copy at a 256-byte aligned
+// offset in mat() order, then every copy's reference bytes (each at a 256-byte aligned offset too).
+void WeightLoader::finishDenseMx() {
+    if (dmx_pending_.empty()) return;
+    const u64 ref_base = (dmx_copy_bytes_ + 255) & ~u64(255);
+    dmx_block_bytes_ = ref_base + dmx_ref_bytes_;
+    dmx_block_ = dev_.alloc(dmx_block_bytes_);
+    for (const DmxPending& p : dmx_pending_) uploadQ80AsMxTo(*p.t, dmx_block_ + p.off, dmx_block_ + ref_base + p.ref_off, &dmx_stats_.conv, false);
+    // patch every placeholder; a listed copy must be referred to by the Mat mat() returned (its first row)
+    std::vector<std::uint8_t> seen(dmx_pending_.size(), 0);
+    std::uint64_t bad = 0;
+    forEachMat(w_, [&](Mat& m) {
+        if (m.sx == 0) return;
+        if ((m.sx & k_dmx_tag) == 0 || (m.sx_ref & k_dmx_ref_tag) == 0) {
+            bad += 1;
+            return;
+        }
+        const u64 off = m.sx & k_dmx_off_mask, roff = m.sx_ref & k_dmx_off_mask;
+        if (off >= dmx_copy_bytes_ || roff >= dmx_ref_bytes_) {
+            bad += 1;
+            return;
+        }
+        m.sx = dmx_block_ + off;
+        m.sx_ref = dmx_block_ + ref_base + roff;
+        for (std::size_t i = 0; i < dmx_pending_.size(); ++i)
+            if (dmx_pending_[i].off <= off && off < dmx_pending_[i].off + dmx_pending_[i].t->rows() * mxShadowRowBytes(static_cast<u32>(dmx_pending_[i].t->ne[0])))
+                seen[i] = 1;
+    });
+    if (bad != 0) throw ModelError("DenseMxCopy", std::to_string(bad) + " matrices with an MXFP4 copy address outside the copies' block");
+    for (std::size_t i = 0; i < dmx_pending_.size(); ++i)
+        if (seen[i] == 0) throw ModelError("DenseMxCopy", std::string(dmx_pending_[i].t->name) + ": MXFP4 copy bound to no matrix (forEachMat)");
+    dmx_pending_.clear();
+}
+
+// v0252-qwen4-fastdmx (PLAN V1-174): the dense set (weight_loader.h DenseMx). Suffixes after "blk.<i>." (or the whole name
+// for the head mixer output_hc_*); anything else - token_embd, output, routed experts, the DeltaNet beta / alpha gates,
+// vectors - is not dense.
+std::string denseMxGroup(const std::string& name) {
+    if (name.rfind("blk.", 0) == 0) {
+        const std::size_t dot = name.find('.', 4);
+        if (dot != std::string::npos) return name.substr(dot + 1);
+    }
+    return name;
+}
+
+DenseMx denseMxDecide(const std::string& name, GgmlType ty, u64 ne0, bool mx_kernels) {
+    static const char* const k_dense[] = {
+        // attention (QSA layers) and the indexer projections
+        "attn_qkv.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "indexer.q_proj.weight",
+        "indexer.k_proj.weight",
+        // DeltaNet in / out projections (attn_qkv.weight above is its unmerged qkv too)
+        "attn_qkv_gate.weight", "attn_gate.weight", "ssm_out.weight",
+        // shared expert, dense FFN
+        "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        // hyper-connection mixers (trunk, MTP head) and the head mixer
+        "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_up.weight", "hc_ffn_down_inject.weight",
+        "hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight", "nextn.hc_head_down.weight", "nextn.hc_head_up.weight",
+        "output_hc_down.weight", "output_hc_up.weight",
+        // PLE projections, MTP eh_proj
+        "ple_key.weight", "ple_value.weight", "nextn.eh_proj.weight"};
+    const std::string g = denseMxGroup(name);
+    const bool blk = name.rfind("blk.", 0) == 0;
+    bool dense = false;
+    for (const char* d : k_dense) dense = dense || (g == d && (blk || g.rfind("output_hc_", 0) == 0));
+    if (!dense) return DenseMx::not_dense;
+    if (ty != GgmlType::q8_0) return DenseMx::not_q8_0;
+    if (ne0 == 0 || ne0 % 256 != 0 || ne0 > 0x7FFFFFFF) return DenseMx::row_len;
+    if (!mx_kernels) return DenseMx::no_kernel;
+    return DenseMx::convert;
+}
+
+std::uint64_t denseMxCopyBytes(std::span<const gguf::TensorInfo> tensors, bool mx_kernels) {
+    std::uint64_t b = 0;
+    for (const gguf::TensorInfo& t : tensors)
+        if (denseMxDecide(std::string(t.name), t.type, t.ne[0], mx_kernels) == DenseMx::convert)
+            b += t.rows() * (mxShadowRowBytes(static_cast<std::uint32_t>(t.ne[0])) + 1);
+    return b;
+}
+
+const char* denseMxReason(DenseMx d) {
+    switch (d) {
+        case DenseMx::convert: return "converted";
+        case DenseMx::not_dense: return "not in the dense set";
+        case DenseMx::not_q8_0: return "not Q8_0";
+        case DenseMx::row_len: return "row not a multiple of 256";
+        case DenseMx::no_kernel: return "no MXFP4 kernel for every op";
+    }
+    return "?";
+}
+
+bool WeightLoader::denseMxKernels() const {
+    const std::size_t mx = ti(GgmlType::mxfp4) % n_types;
+    if (k_.gemv1[mx] == nullptr || k_.gemvq[mx] == nullptr || k_.dequant_f16[mx] == nullptr) return false;
+    for (const auto& nt : k_.gemvq_nt)
+        if (nt[mx] == nullptr) return false;
+    return true;
+}
+
+void WeightLoader::denseMxNote(const std::string& name, const gguf::TensorInfo& t, DenseMx why) {
+    const std::string g = denseMxGroup(name) + (why == DenseMx::convert ? "" : std::string(" (") + denseMxReason(why) + ")");
+    for (auto& [k, v] : dmx_stats_.groups)
+        if (k == g) {
+            v.n += 1;
+            v.bytes += t.nbytes();
+            return;
+        }
+    dmx_stats_.groups.push_back({g, DenseMxGroup{1, t.nbytes(), why}});
 }
 
 // v0252-qwen4-qsa (PLAN V1-159): a BF16 tensor goes to the device as F32 (whirl/bf16.h: the 16 bits shifted up, exact for
@@ -223,6 +328,16 @@ Mat WeightLoader::mat(const std::string& name) {
         r.ptr = uploadBf16(*t);
         return r;
     }
+    // v0252-qwen4-fastdmx (PLAN V1-174) round 2: a fast qwen4exp load with WHIRL_FASTDMX on keeps every dense Q8_0 matrix as
+    // in the file (the prefill GEMMs read it) and adds its MXFP4 requant as Mat::sx / sx_ref, read by the GEMV range only
+    // (Context::matmul / matmulGroup, useShadow). rowView moves the copy with the rows of a merged tensor. Round 3
+    // (v0252-qwen4-fastdmx2): the copy is uploaded later, after every weight, by finishDenseMx (weight_loader.h). Every other Q8_0
+    // tensor that comes here is listed as without a copy, with the reason, in the load log line.
+    DenseMx dmx = DenseMx::not_dense;
+    if (dmx_ && t->type == GgmlType::q8_0) {
+        dmx = denseMxDecide(name, t->type, t->ne[0], denseMxKernels());
+        if (dmx != DenseMx::not_dense || name.find("_exps.") == std::string::npos) denseMxNote(name, *t, dmx);  // (experts: WHIRL_FAST_EXPMX)
+    }
     if (k_.gemv1[ti(t->type) % n_types] == nullptr)
         throw ModelError("UnsupportedTensorType", name + ": no kernel for type " + gguf::typeName(t->type));
     Mat r;
@@ -234,6 +349,15 @@ Mat WeightLoader::mat(const std::string& name) {
         r.ptr = uploadMx(*t, &r.ref);
     } else {
         r.ptr = upload(*t);
+    }
+    if (dmx == DenseMx::convert) {
+        // v0252-qwen4-fastdmx2: listed, uploaded by finishDenseMx after every other weight (placeholder addresses until then)
+        dmx_pending_.push_back({t, dmx_copy_bytes_, dmx_ref_bytes_});
+        r.sx = k_dmx_tag | dmx_copy_bytes_;
+        r.sx_ref = k_dmx_ref_tag | dmx_ref_bytes_;
+        dmx_copy_bytes_ += (t->rows() * mxShadowRowBytes(r.ncols) + 255) & ~u64(255);
+        dmx_ref_bytes_ += (t->rows() + 255) & ~u64(255);
+        w_.dense_mx_shadows += 1;
     }
     return r;
 }
@@ -327,6 +451,7 @@ void WeightLoader::embeddings(bool embd_on_host) {
     // (MXFP4 is repacked at load, so it cannot be read straight into host memory)
     if (embd_on_host && f_.tensor("output.weight") != nullptr && emb->type != GgmlType::mxfp4) {
         w_.tok_embd = matHost("token_embd.weight", &w_.embd_host);
+        if (dmx_ && emb->type == GgmlType::q8_0) denseMxNote("token_embd.weight", *emb, DenseMx::not_dense);  // v0252-qwen4-fastdmx
     } else {
         w_.tok_embd = mat("token_embd.weight");
     }

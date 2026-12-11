@@ -211,6 +211,9 @@ public:
     // v0252-pp2k2 (F1 GEMM tail split): WHIRL_GEMM_TAIL of the load's snapshot (config::gemmTailEnv, set by Model::load);
     // gemmFlags reads it. -1 = the device default (device::Profile::gemm_tail), 0 = off, 1 = on
     int gemm_tail = -1;
+    // v0252-qwen4-8sdfq8 (PLAN V1-174): WHIRL_DENSE_FQ8 of the load's snapshot (ops::denseFq8Mode, set by Model::load); gemmFlags
+    // reads it. -1 = the device default (device::Profile::dense_fq8), 0 = off, 1..5 = a gdnFq8Mode kernel for ops::GemmFlags::fq8_dense
+    int dense_fq8 = -1;
     // precise decode: the kernels every weight type of this model needs; "" = all present
     std::string precMissing() const;
 
@@ -686,6 +689,9 @@ protected:
         // paired screen 2026-12-07 was open, precise +0.57 % +- 0.72, balance +0.47 % +- 1.66): a prefill norm (rows >
         // small_max) then also writes its f16 copy into x16 (hc_comb_norm_h), registered as x16_src = xn for the down GEMM
         std::int8_t xh_mode = -1;
+        // v0252-qwen4-8hcn (PLAN V1-169): -1 read WHIRL_HC_XNT at the first f16-xn prefill norm ("0" = hc_comb_norm_v4xh, else
+        // hc_comb_norm_v4xt when the code object has it and hc == 4: one block per token, x read once, same bits)
+        std::int8_t xnt_mode = -1;
         // v0252-qwen4-prefill c4: -1 read WHIRL_HC_UPGM at the first prefill mixer ("0" = off): the up GEMM and hc_gate_mean as
         // one kernel (hc_up_gm_q8_0) on a prefill (rows > 64, Q8_0 up, hc 4)
         std::int8_t upgm_mode = -1;

@@ -938,6 +938,10 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.qsa_pfdev_balance = prof.qsa_pfdev_balance;
     t.qsa_pfdev_fast = prof.qsa_pfdev_fast;
     t.gemmh16_profile = prof.gemmh16;  // v0252-qwen4-r97gemmo: the 16-wave gemmh twins (flag gemmh16)
+    // v0252-qwen4-pleg (PLAN V1-169): the parallel PLE gate kernel (flag ple_gatep): the code object has ple_gate_xp (gfx1151)
+    t.k_ple_gatep = m.k.ple_gate_xp != nullptr;
+    t.ple_gatep_balance = prof.ple_gatep_balance;
+    t.ple_gatep_fast = prof.ple_gatep_fast;
     t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
     // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
     // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)
@@ -1146,6 +1150,8 @@ void loadOrTuneImpl(Model& m, const std::string& model_path, std::string& log) {
             const std::string sfx = device::profile(m.arch).tune_cache_suffix;
             bool has_fq = false;
             for (const auto fn : m.k.gemmfq) has_fq = has_fq || fn != nullptr;
+            // (v0252-qwen4-fastdmx round 2: the dense MXFP4 copies are read by the GEMV range only, never by a tuned prefill
+            // GEMM, so WHIRL_FASTDMX=1 / =0 loads share one table)
             const std::string sel = tuneSelectionSuffix(m.fdq, m.fdq_min, has_fq);
             std::filesystem::create_directories(widen(platform::paths::whirlDir(base)), ec);
             const tune_cache::Plan plan = tune_cache::resolveKeyed(

@@ -82,6 +82,9 @@ void testGemvh(Ctx& c) {
                         }
                         if (nt <= 16 && c.k.gemvh[ti]) chk(run(c.k.gemvh[ti], 16, 1 << 20, 32, false), "gemvh");
                         if (c.k.gemvh2[ti]) chk(run(c.k.gemvh2[ti], 16, 1 << 20, 32, false), "gemvh2");
+                        // v0252-qwen4-r97dec: the multi-wave twins (gfx1201 object, q8_0), one block of kGemvhwThreads per tile
+                        if (nt <= 16 && c.k.gemvhw[ti]) chk(run(c.k.gemvhw[ti], 16, 1 << 20, static_cast<int>(wk::kGemvhwThreads), false), "gemvhw");
+                        if (c.k.gemvhw2[ti]) chk(run(c.k.gemvhw2[ti], 16, 1 << 20, static_cast<int>(wk::kGemvhwThreads), false), "gemvhw2");
                         // gfx1151: the blocks loop over row tiles, so a grid of 1/2 / 1/3 of the tiles (and one block) must give the same bits
                         if (c.mod.arch() == hip::Arch::gfx1151) {
                             for (int div : {2, 3, 1 << 20}) {
@@ -99,7 +102,10 @@ void testGemvh(Ctx& c) {
             struct PS {
                 int nrows, ncols;
             };
-            for (const PS ps : {PS{17408, 5120}, PS{5120, 17408}, PS{4099, 17408}}) {
+            // v0252-qwen4-r97dec: + the Qwen4-35B-A3B Q8_0 shapes (hc down 260 x 8192, hc up 8192 x 256, attn k 512 x 2048,
+            // ssm_beta_alpha 64 x 2048, ssm_out 2048 x 4096)
+            for (const PS ps : {PS{17408, 5120}, PS{5120, 17408}, PS{4099, 17408}, PS{260, 8192}, PS{8192, 256}, PS{512, 2048}, PS{64, 2048},
+                                PS{2048, 4096}}) {
                 const HostMat m = randomMat(c, t, ps.nrows, ps.ncols);
                 Buf w(m.data);
                 Buf x16 = makeX16(c, 32, ps.ncols);
@@ -130,6 +136,17 @@ void testGemvh(Ctx& c) {
                                 const hip::Function f = which == 0 ? c.k.gemvh[ti] : c.k.gemvh2[ti];
                                 if (!f || (which == 0 && nt > 16)) continue;
                                 const std::vector<float> y = run(f, hip::Dim3{g, 1, 1}, 32);
+                                // v0252-qwen4-r97dec: the multi-wave twin at one block per tile
+                                const hip::Function fw = which == 0 ? c.k.gemvhw[ti] : c.k.gemvhw2[ti];
+                                if (fw && g == tiles) {
+                                    ++checked;
+                                    if (std::memcmp(run(fw, hip::Dim3{tiles, 1, 1}, static_cast<int>(wk::kGemvhwThreads)).data(), ref.data(), ref.size() * 4) != 0) {
+                                        ++bad;
+                                        if (first_bad.empty())
+                                            first_bad = std::string(which == 0 ? "gemvhw " : "gemvhw2 ") + "ncols " + std::to_string(ps.ncols) + " nrows " +
+                                                        std::to_string(ps.nrows) + " n " + std::to_string(nt) + " acc " + std::to_string(acc);
+                                    }
+                                }
                                 ++checked;
                                 if (std::memcmp(y.data(), ref.data(), ref.size() * 4) != 0) {
                                     ++bad;

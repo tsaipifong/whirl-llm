@@ -58,6 +58,8 @@ int usage() {
         "          [--rot-mb N] [--rot-cap-mb N] [--moe-layers N] [--no-anchor]: kernel timing (kt::Bench) instead of tests\n"
         "          fdq: in-object A/B (ABBA) of the shipped dequant_f16_mxfp4 + gemm_c<i>_f16 pair vs gemmfq_<v>_mxfp4\n"
         "          [--fdq-n ROWS,...] (default 1024,1280,2048,4096) [--fdq-v c2,t2] (gfx1151 code object)\n"
+"          fdq8: the same options (default rows 2048,4096,8192; --fdq-v c2g8x,c2,t2): Q8_0 dense shapes (gfx1151)\n"
+"          [--fdq-a CFG]: fdq8 A = dequant + gemm_c<CFG>_f16 (default 2; the shape's tuned choice, e.g. 7 for HC down at 1024 rows)\n"
         "          [--bench-nt 5,6]: ggemv widths, a subset of the gemvk table (--list-bench-nt prints it and exits 0)\n"
         "          [--bench-v 7,10]: ggemv: only these gemvk variants (1..10) next to the production kernel\n"
         "          w4a4p: W4A4 speed probe (gfx1151; env WHIRL_KT_W4A4P_*, bench_kernels.cpp; --list-bench-w4a4p prints its cells)\n"
@@ -104,7 +106,7 @@ int main(int argc, char** argv) {
                 std::string f;
                 while (std::getline(ss, f, ',')) {
                     if (!kt::benchFamilyKnown(f)) {
-                        std::printf("whirl-kernel-test: --bench: no timing family named \"%s\" (gemv gemvh gemm attn moe gdn fdq ggemv ws4r silu lsplit argmax)\n",
+                        std::printf("whirl-kernel-test: --bench: no timing family named \"%s\" (gemv gemvh gemm attn moe gdn fdq fdq8 ggemv ws4r silu lsplit argmax)\n",
                                     f.c_str());
                         return usage();
                     }
@@ -118,6 +120,7 @@ int main(int argc, char** argv) {
             else if (a == "--rot-cap-mb") bo.rot_cap = std::stoull(next()) << 20;
             else if (a == "--moe-layers") bo.moe_layers = std::stoi(next());
             else if (a == "--no-anchor") bo.no_anchor = true;
+            else if (a == "--fdq-a") bo.fdq_a = std::stoi(next());
             else if (a == "--fdq-n" || a == "--fdq-v") {
                 std::stringstream ss(next());
                 std::string f;
@@ -177,7 +180,7 @@ int main(int argc, char** argv) {
     }
     const char* fam_names[] = {"quant", "gemv", "gemm", "attn", "attndq4", "gdn", "moe", "moemx", "moef", "moefuse", "silu", "moeskip", "misc", "attnbench",
                                "gemvh", "gemvhg", "gemvhbench", "gemvhv", "dflash", "ws4", "ws4bench", "ws4g", "ws4gbench", "vision", "gemvk", "attnkgl", "ws4r",
-                               "specacc", "specaccz", "e1in", "specaccx", "gdnrep", "w4s"};  // = fams below
+                               "specacc", "specaccz", "e1in", "specaccx", "gdnrep", "w4s", "gemvqw", "gemvqwbench"};  // = fams below
     const bool bench = !bo.families.empty();
     if ((!bo.ggemv_nt.empty() || !bo.ggemv_v.empty()) && bo.families.count("ggemv") == 0) {
         std::printf("whirl-kernel-test: --bench-nt / --bench-v need --bench ggemv\n");
@@ -293,7 +296,7 @@ int main(int argc, char** argv) {
                         {"moemx", kt::testMoeMx}, {"moef", kt::testMoeF}, {"moefuse", kt::testMoeFused}, {"silu", kt::testSiluW},
                         {"moeskip", kt::testMoeSkip},  // moeskip: v0252-f5
                         {"misc", kt::testMisc},   {"attnbench", kt::benchAttn},
-                        {"gemvh", kt::testGemvh}, {"gemvhg", kt::testGemvhg}, {"gemvhbench", kt::benchGemvh}, {"gemvhv", kt::testGemvhv}, {"dflash", kt::testDflash},
+                        {"gemvh", kt::testGemvh}, {"gemvhg", kt::testGemvhg}, {"gemvhbench", kt::benchGemvh}, {"gemvqw", kt::testGemvqw}, {"gemvqwbench", kt::benchGemvqw}, {"gemvhv", kt::testGemvhv}, {"dflash", kt::testDflash},
                         {"ws4", kt::testAttnWs4}, {"ws4bench", kt::benchAttnWs4},
                         {"ws4g", kt::testAttnWs4g}, {"ws4gbench", kt::benchAttnWs4g},
                         {"vision", kt::testVision}, {"gemvk", kt::testGemvk},  // gemvk: v0251-a6port
@@ -319,7 +322,7 @@ int main(int argc, char** argv) {
     for (const Fam& f : fams) {
         if (bench) break;
         if (!only.empty() && !only.count(f.name)) continue;
-        if (only.empty() && (std::string(f.name) == "attnbench" || std::string(f.name) == "gemvhbench" || std::string(f.name) == "gemvhv" || std::string(f.name) == "ws4bench" || std::string(f.name) == "ws4gbench" || std::string(f.name) == "attnkgl" || std::string(f.name) == "specaccz")) continue;  // timing only / long (attnkgl) / a zero-copy write that may fault (specaccz), on request
+        if (only.empty() && (std::string(f.name) == "attnbench" || std::string(f.name) == "gemvhbench" || std::string(f.name) == "gemvqwbench" || std::string(f.name) == "gemvhv" || std::string(f.name) == "ws4bench" || std::string(f.name) == "ws4gbench" || std::string(f.name) == "attnkgl" || std::string(f.name) == "specaccz")) continue;  // timing only / long (attnkgl) / a zero-copy write that may fault (specaccz), on request
         const auto t0 = std::chrono::steady_clock::now();
         std::printf("== %s\n", f.name);
         c.beginFamily(f.name);  // v0252-ktrng: this family's own input stream (kt_seed.h)

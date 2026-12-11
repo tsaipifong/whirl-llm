@@ -81,6 +81,10 @@ struct GemvTune {
     // feat026-ggemv (WHIRL_GEMV_K): gfx1151 MXFP4 gemvk variant per n; 0 = off (default, the gemvq_mr / gemvw
     // path), 1..10 = that variant, kGemvkAuto = chosen per call from ncols and rows (gemvkAuto). nullptr = off.
     const GemvR* gemv_k = nullptr;
+    // v0252-qwen4-gemvq: n = 1 Q8_0 launches run gemvqw<v>_q8_0, v = qw_big for >= qw_rows total rows, qw_small below
+    // (0 = gemvq_q8_0); needs ncols % 256 == 0 and row_bytes % 16 == 0 for every matrix
+    std::uint8_t qw_big = 0, qw_small = 0;
+    std::uint32_t qw_rows = 0;
 };
 inline constexpr std::uint8_t kGemvkAuto = 15;
 // gemvk variant for one launch of K = ncols over total_rows rows: the K-wave count KW (8, 4, 2) with no idle
@@ -150,6 +154,10 @@ struct GemmFlags {
     // device::Profile gemvh_grid_by_rows: the gemvh grid is kernels::gemvhGridCap(rows, cap) with this device's cap
     // (kernels::gemvhCap(), read by the caller: the choice stays a pure function); 0: one block per 16 rows
     unsigned gemvh_cap = 0;
+    // v0252-qwen4-r97dec: a gemvh choice with at most this many 16-row tiles runs gemvhw_<T> / gemvhw2_<T> (same bits,
+    // block kernels::kGemvhwThreads) when the table has it; 0 = never. Context::gemmFlags: device::Profile::gemvhw_max_tiles
+    // unless WHIRL_GEMVHW sets it
+    std::uint32_t gemvhw_max_tiles = 0;
     bool gemms_tie_larger_bm = false; // device::Profile: precise gemms ties go to the larger row block
     // fused-dequant MXFP4 GEMM slot (gfx1151 gemmfq, v0251-a3port; bitwise == dequant_f16 + gemm_c<i>_f16): an MXFP4
     // dequant choice at n >= fdq_min rows runs gemmfq_<kGemmFqNames[fdq - 1]>_mxfp4 when the code object has it;
@@ -189,6 +197,19 @@ struct GemmFlags {
     // v0252-qwen4-8sfq8 (PLAN V1-169): with fq8 slot 1 and fq8_grp, run MatmulKernels::gemmfq8_x (gemmfq8_c2g8x_q8_0: the c2g8
     // tile with the 8sfq8 schedule, same grid and bits) when the object has it. Context::gemmFlags from WHIRL_GDN_FQ8=c2g8x
     bool fq8_x = false;
+    // v0252-qwen4-8sdfq8 (PLAN V1-174): the dense Q8_0 prefill GEMMs outside the DeltaNet projections. 0 = off, else a
+    // gdnFq8Mode value (1 c2, 2 t2, 3 c2g8, 4 t2g8, 5 c2g8x): where the plan would be dequant_f16_q8_0 into w16 + the f16 GEMM
+    // (a tuned choice in [G, 2G), f32 outputs, n >= fdq_min, ncols % 64 == 0) it runs that gemmfq8 kernel instead (same bits:
+    // the same f16 weights in LDS, the same WMMA chain over k). Every other plan (fused, gemms, gemvh, gemmhq, f16 outputs) is
+    // unchanged. Context::gemmFlags from WHIRL_DENSE_FQ8 (denseFq8Mode), else device::Profile::dense_fq8 (off everywhere)
+    int fq8_dense = 0;
+    // round 3 (RGP dfq8on vs 876b, 8060S balance 8k, same 3072-row forward): only a matrix with ncols >= fq8_dense_kmin (HC
+    // down_inject 260 x K 8192: -2.6 % in the forward) or nrows >= fq8_dense_rmin (shared-expert down 2048 x K 512: -20 %)
+    // takes fq8_dense. The 512 x K 2048 shape (shared-expert gate / up, attention k / v) stays on dequant + gemm_c2_f16: its
+    // first call after the routed experts (cold f16 input) ran 1189 us fused vs 787 us dequant + c2 (+51 %), more than the
+    // -4 % of the warm calls give back (progress\v0252-qwen4-8sdfq8.HANDOFF.md round 3)
+    std::uint32_t fq8_dense_kmin = 4096;
+    std::uint32_t fq8_dense_rmin = 2048;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {
@@ -235,6 +256,10 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
 // "c2" / "1" = 1 c2, "t2" = 2 t2, "c2g8" = 3 c2g8 (the 12-10 default before 8sfq8), "t2g8" = 4, unset / other = 5 c2g8x (c2g8
 // with the 8sfq8 schedule, same bits: 12-10 screen balance pp2k +0.54 +-0.40 GAIN). Context::gdn_fq8_mode
 int gdnFq8Mode(const char* v);
+// v0252-qwen4-8sdfq8 (PLAN V1-174): GemmFlags::fq8_dense from WHIRL_DENSE_FQ8 (value; nullptr = unset): unset / "" -> -1 (the
+// device profile's default), "0" -> 0 off, "1" -> 5 (c2g8x, the GDN default kernel), any other value as gdnFq8Mode
+// ("c2" 1, "t2" 2, "c2g8" 3, "t2g8" 4, other 5)
+int denseFq8Mode(const char* v);
 // v0252-pp2k2 (PLAN V1-139, F1 GEMM tail split): the launches of an f16 GEMM of n token rows, in order. One piece = the
 // chooseGemmF16 plan over all rows. Two pieces when f.gemm_tail is on, the plan is gemmh / gemmhq (256-token tile) and the
 // r = n mod gemmh_bn rows past the last full tile fit a gemms token tile: rows [0, n - r) with that plan on (n - r) / 256

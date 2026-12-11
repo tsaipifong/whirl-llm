@@ -28,6 +28,36 @@ std::optional<std::string> getEnv(std::string_view name) {
 
 namespace whirl::kernels {
 
+int gemvhwEnv() {
+    static const int v = [] {
+        const std::optional<std::string> e = getEnv("GEMVHW");
+        return e && !e->empty() ? std::max(0, std::atoi(e->c_str())) : -1;
+    }();
+    return v;
+}
+
+GemvqwSel gemvqwEnv() {
+    static const GemvqwSel v = [] {
+        GemvqwSel r;
+        const std::optional<std::string> e = getEnv("GEMVQW");
+        if (!e || e->empty()) return r;
+        r.has = true;
+        unsigned f[3] = {0, 0, 0};
+        std::size_t a = 0;
+        for (int i = 0; i < 3 && a <= e->size(); ++i) {
+            std::size_t b = e->find(':', a);
+            if (b == std::string::npos) b = e->size();
+            f[i] = static_cast<unsigned>(std::max(0, std::atoi(e->substr(a, b - a).c_str())));
+            a = b + 1;
+        }
+        r.big = f[0] < kGemvqwRows.size() ? f[0] : 0;
+        r.small = f[1] < kGemvqwRows.size() ? f[1] : 0;
+        r.rows = f[2];
+        return r;
+    }();
+    return v;
+}
+
 int gemvhWavesEnv() {
     const std::optional<std::string> e = getEnv("GEMVH_WAVES");
     return e ? std::atoi(e->c_str()) : 0;
@@ -418,6 +448,11 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
                     QType::iq4_xs, QType::mxfp4}) {
         k.gemvh[ti(t)] = L.opt(std::string("gemvh_") + sfx(t));
         k.gemvh2[ti(t)] = L.opt(std::string("gemvh2_") + sfx(t));
+        // v0252-qwen4-r97dec (gfx1201 code object only, q8_0): the multi-wave gemvh
+        k.gemvhw[ti(t)] = L.opt(std::string("gemvhw_") + sfx(t));
+        k.gemvhw2[ti(t)] = L.opt(std::string("gemvhw2_") + sfx(t));
+        if (t == QType::q8_0)  // v0252-qwen4-gemvq: one-token Q8_0 int8 GEMV variants
+            for (std::size_t v = 1; v < k.gemvqw.size(); ++v) k.gemvqw[v] = L.opt("gemvqw" + std::to_string(v) + "_q8_0");
         // v0252-c3port (feat026-moedec L1; gfx1201 code object only, no f16 entry): gemvh on f32 x
         k.gemvhf[ti(t)] = L.opt(std::string("gemvhf_") + sfx(t));
         k.gemvhf2[ti(t)] = L.opt(std::string("gemvhf2_") + sfx(t));
@@ -794,6 +829,7 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_up_gm_q8_0, "hc_up_gm_q8_0"},  // v0252-qwen4-prefill c4 (gfx1151 only): up GEMM + gate-mean epilogue
         {&KernelTable::ple_gate_x, "ple_gate_x"},  // v0252-qwen4-pledev (both sets): qwen4exp PLE injection of a prefill
         {&KernelTable::ple_conv_inject, "ple_conv_inject"},
+        {&KernelTable::ple_gate_xp, "ple_gate_xp"},  // v0252-qwen4-pleg (gfx1151 only): parallel ple_gate_x (flag ple_gatep)
         {&KernelTable::hc_down_ps_q8_0, "hc_down_ps_q8_0"},  // v0252-qwen4-hcfuse (both sets): HC down split-K GEMM + lo
         {&KernelTable::hc_lo_ps, "hc_lo_ps"},
         {&KernelTable::hc_comb_norm_v4, "hc_comb_norm_v4"},  // v0252-qwen4-hcfuse (both sets): float4 hc_comb_norm (balance / fast prefill)
@@ -802,7 +838,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_up_gm2v_q8_0, "hc_up_gm2v_q8_0"},  // v0252-qwen4-r97hcup (gfx1201 only): float4 gate-mean epilogue
         {&KernelTable::hc_comb_norm_v4xh, "hc_comb_norm_v4xh"},  // v0252-qwen4-r97up16 (gfx1201 only): norm -> res + f16 xn only
         {&KernelTable::hc_up_gm2vh_q8_0, "hc_up_gm2vh_q8_0"},  // v0252-qwen4-r97up16 (gfx1201 only): up epilogue reads the f16 xn
-        {&KernelTable::hc_up_gm_q8_0h, "hc_up_gm_q8_0h"},  // v0252-qwen4-xnh8s (gfx1151 only): hc_up_gm_q8_0 reading the f16 xn
+        {&KernelTable::hc_up_gm_q8_0h, "hc_up_gm_q8_0h"},
+        {&KernelTable::hc_comb_norm_v4xt, "hc_comb_norm_v4xt"},  // v0252-qwen4-8hcn (gfx1151 only): hc_comb_norm_v4xh token-major (same bits)  // v0252-qwen4-xnh8s (gfx1151 only): hc_up_gm_q8_0 reading the f16 xn
         {&KernelTable::hc_dnr_q8_0, "hc_dnr_q8_0"},  // v0252-qwen4-r97hcdn / -r97hcgap (gfx1201 only): split-K HC down GEMM (WHIRL_HC_DNR)
         {&KernelTable::hc_dnr64_q8_0, "hc_dnr64_q8_0"},
         {&KernelTable::hc_dnr_f16, "hc_dnr_f16"},  // v0252-qwen4-r97hcgap: f16-weight twin (WHIRL_HC_DNR "<S>f", after dequant_f16)

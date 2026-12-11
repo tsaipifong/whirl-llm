@@ -722,6 +722,59 @@ void testGemm(Ctx& c) {
                     }
                 }
             }
+            // v0252-qwen4-8sdfq8 (PLAN V1-174): the dense Q8_0 GEMMs that ops::chooseGemmF16 moves from dequant + gemm_c2_f16 to
+            // gemmfq8 under GemmFlags::fq8_dense (WHIRL_DENSE_FQ8), in their Qwen4-35B-A3B shapes (RGP 876b, 8060S): HC
+            // down_inject K 8192 -> 260 rows (a 4-row second c2 block, 3 t2 row blocks), shared-expert gate / up and attention
+            // k / v K 2048 -> 512, shared-expert down K 512 -> 2048; n 2027 (2k prompt) and 4096 (an 8k forward), plain and
+            // accumulate, every gemmfq8 entry against dequant_f16_q8_0 + gemm_c2_f16, bitwise (a kernel identity, not a mode's
+            // pass condition)
+            struct DenseShape {
+                const char* what;
+                int nr, nc;
+            };
+            const DenseShape dense[] = {{"hc down_inject", 260, 8192}, {"shexp gate/up, attn k/v", 512, 2048}, {"shexp down", 2048, 512}};
+            const std::vector<int> dns = c.quick ? std::vector<int>{2027} : std::vector<int>{2027, 4096};
+            for (const DenseShape& ds : dense) {
+                const int nr = ds.nr, nc = ds.nc;
+                HostMat hm = randomMat(c, QType::q8_0, nr, nc);
+                Buf w(hm.data), w16(static_cast<std::size_t>(nr) * nc * 2);
+                const std::uint64_t groups = static_cast<std::uint64_t>(nc / 8) * nr;
+                hip::launch(c.k.dequant_f16[ti], {static_cast<unsigned>(std::min<std::uint64_t>(cdiv(groups, 256), 65535)), 1, 1}, {256, 1, 1}, 0,
+                            c.s, w.p(), hm.row_bytes, w16.p(), nc, nr);
+                c.sync();
+                for (int nt : dns) {
+                    const std::vector<float> x = c.randn(static_cast<std::size_t>(nt) * nc);
+                    Buf dx(x), x16(static_cast<std::size_t>(nt) * nc * 2);
+                    hip::launch(c.k.f32_to_f16, {cdiv(static_cast<std::uint64_t>(nt) * nc / 4, 256), 1, 1}, {256, 1, 1}, 0, c.s, dx.p(), x16.p(),
+                                nt * nc);
+                    const std::vector<float> y0 = c.randn(static_cast<std::size_t>(nt) * nr);
+                    const auto& c2 = wk::kGemmCfgs[2];
+                    std::vector<float> ref[2];
+                    for (int accumulate = 0; accumulate < 2; ++accumulate) {
+                        Buf y(static_cast<std::size_t>(nt) * nr * 4);
+                        if (accumulate) y.up(y0); else y.fill(0xff);
+                        hip::launch(c2f16, {cdiv(nt, c2.bn), cdiv(nr, c2.bm), 1}, {static_cast<unsigned>(c2.nth), 1, 1}, 0, c.s, w16.p(),
+                                    static_cast<std::uint64_t>(nc) * 2, x16.p(), y.p(), nc, nr, nt, accumulate);
+                        c.sync();
+                        ref[accumulate] = y.down<float>(static_cast<std::size_t>(nt) * nr);
+                    }
+                    for (std::size_t fi = 0; fi < fq8.size(); ++fi) {
+                        const hip::Function f = fq8[fi];
+                        if (!f) continue;
+                        const auto& g = wk::kGemmFqCfgs[fi == 2 * nfq ? 0 : fi % nfq];
+                        for (int accumulate = 0; accumulate < 2; ++accumulate) {
+                            Buf y(static_cast<std::size_t>(nt) * nr * 4);
+                            if (accumulate) y.up(y0); else y.fill(0xff);
+                            hip::launch(f, {cdiv(nt, g.bn), cdiv(nr, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, w.p(), hm.row_bytes,
+                                        x16.p(), y.p(), nc, nr, nt, accumulate);
+                            c.sync();
+                            const std::string name = fq8Name(fi) + " == dequant + gemm_c2_f16 (dense " + ds.what + ", " + std::to_string(nr) +
+                                                     " x K " + std::to_string(nc) + ", n=" + std::to_string(nt) + (accumulate ? ", accumulate)" : ")");
+                            c.rep.add(cmpExact(name, y.down<float>(static_cast<std::size_t>(nt) * nr), ref[accumulate], Kind::invariant));
+                        }
+                    }
+                }
+            }
         }
     }
 

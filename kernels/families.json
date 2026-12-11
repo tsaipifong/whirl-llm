@@ -25,7 +25,9 @@
     "kernels/gfx1151/gemv_mr.hip",
     "kernels/gfx1151/gemv_wunit.hip",
     "kernels/gfx1151/gemv_q6.hip",
-    "kernels/gfx1151/gemv_gk.hip"
+    "kernels/gfx1151/gemv_gk.hip",
+    "kernels/gemv_qw.hip",
+    "kernels/gfx1151/gemv_qw.hip"
    ],
    "deps": [
     "kernels.common"
@@ -38,6 +40,7 @@
     "kernels/gemv_h.hip",
     "kernels/gemv_hv.hip",
     "kernels/gemv_hf.hip",
+    "kernels/gemv_hw.hip",
     "kernels/gfx1151/gemm_*.hip",
     "kernels/gfx1151/gemv_h.hip",
     "kernels/gfx1151/gemv_hg.hip"

@@ -108,6 +108,10 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.qsa_pfdev_balance = c.prof.qsa_pfdev_balance;
     t.qsa_pfdev_fast = c.prof.qsa_pfdev_fast;
     t.gemmh16_profile = c.prof.gemmh16;  // v0252-qwen4-r97gemmo (tune.cpp numericsTarget)
+    // v0252-qwen4-pleg (tune.cpp numericsTarget): the gfx1151 object has ple_gate_xp; the rows as shipped
+    t.k_ple_gatep = c.prof.numerics_8060s;
+    t.ple_gatep_balance = c.prof.ple_gatep_balance;
+    t.ple_gatep_fast = c.prof.ple_gatep_fast;
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -924,6 +928,7 @@ void testFastOnlyOverrides() {
         {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
         {"HC_DNR", 'L'},  // v0252-qwen4-hcdnrdef: HC down split-K (another K sum order, item h16), balance / fast (testHcDnrDefault)
         {"GEMMH16", 'B'},  // v0252-qwen4-r97gemmo: 16-wave gemmh twins, the same WMMA chain per output (gemmobench SAME), every mode (testGemmh16Default)
+        {"PLE_GATEP", 'L'},  // v0252-qwen4-pleg: parallel PLE gate kernel (tree sums), balance / fast (testPleGatepDefault)
         {"QSA_PFDEV", 'L'},  // v0252-qwen4-r97c0: device-written QSA prefill rows (pooled-key RoPE bits), balance / fast (testQsaPfdevDefault)
     };
     for (const auto& e : nu::EnvValues::names()) NCHECK(k_class.count(e.name) == 1, "FO-4: WHIRL_{} has no override class", e.name);
@@ -3273,6 +3278,48 @@ static void testHcXnhDefault() {
     }
 }
 
+// v0252-qwen4-pleg (PLAN V1-169): the per-card per-mode default of flag ple_gatep (the parallel PLE gate kernel of a prefill).
+// G1 the profile rows: gfx1201 off (no ple_gate_xp in its object); gfx1151 as shipped; precise never. G2 WHIRL_PLE_GATEP=1
+// forces it on in balance / fast where the kernel exists, =0 off, other values keep the default, the value is in bitsKey;
+// in precise any value is ignored with one note and the plan is the plain precise plan. G3 no kernel (k_ple_gatep false,
+// e.g. the gfx1201 object): off in every mode whatever the value.
+static void testPleGatepDefault() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("PLE_GATEP") = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::EnvValues{}.find("PLE_GATEP") != nullptr, "G0 env field");
+    for (const CardFake& c : k_cards) {
+        const bool s8 = c.prof.numerics_8060s;
+        nu::Target t = target(c, "moe", false);
+        NCHECK(t.k_ple_gatep == s8, "G1 {}: k_ple_gatep only with the gfx1151 object", c.name);
+        if (!s8) NCHECK(!c.prof.ple_gatep_balance && !c.prof.ple_gatep_fast, "G1 {}: gfx1201 rows on without the kernel", c.name);
+        t.k_ple_gatep = true;
+        NCHECK(!pl(t, "precise", nullptr).flags.ple_gatep, "G1 {} precise: on by default", c.name);
+        NCHECK(pl(t, "balance", nullptr).flags.ple_gatep == c.prof.ple_gatep_balance, "G1 {} balance default", c.name);
+        NCHECK(pl(t, "fast", nullptr).flags.ple_gatep == c.prof.ple_gatep_fast, "G1 {} fast default", c.name);
+        for (const char* mode : {"balance", "fast"}) {
+            const nu::Plan d = pl(t, mode, nullptr), on = pl(t, mode, "1"), off = pl(t, mode, "0"), other = pl(t, mode, "2");
+            NCHECK(on.flags.ple_gatep && !off.flags.ple_gatep, "G2 {} {}: =1 on / =0 off", c.name, mode);
+            NCHECK(other.flags == d.flags && other.bitsKey() == d.bitsKey(), "G2 {} {}: other value != default", c.name, mode);
+            NCHECK(on.ignored.empty() && off.ignored.empty(), "G2 {} {}: a note in balance / fast", c.name, mode);
+            NCHECK(on.bitsKey() != off.bitsKey() && on.bitsKey().find("ple_gatep=1;") != std::string::npos, "G2 {} {}: not in bitsKey", c.name, mode);
+        }
+        const nu::Plan p0 = pl(t, "precise", nullptr);
+        for (const char* v : {"1", "0", "2"}) {
+            const nu::Plan p = pl(t, "precise", v);
+            NCHECK(!p.flags.ple_gatep && p.flags == p0.flags && p.bitsKey() == p0.bitsKey(), "G2 {} precise WHIRL_PLE_GATEP={} changed the plan", c.name, v);
+            NCHECK(p.ignored.size() == 1 && p.ignored[0].find("WHIRL_PLE_GATEP=") == 0, "G2 {} precise WHIRL_PLE_GATEP={}: one note", c.name, v);
+        }
+        t.k_ple_gatep = false;
+        for (const char* mode : {"precise", "balance", "fast"})
+            for (const char* v : {static_cast<const char*>(nullptr), "1"})
+                NCHECK(!pl(t, mode, v).flags.ple_gatep, "G3 {} {}: on without the kernel", c.name, mode);
+    }
+}
+
 // v0252-qwen4-r97c0 (PLAN V1-169): the per-card per-mode default of flag qsa_pfdev (the QSA indexer cache rows of a prefill
 // written on the device). P1 on a QSA target: gfx1201 balance / fast on, gfx1151 off; precise never. P2 WHIRL_QSA_PFDEV=1
 // forces it on in balance / fast on both cards, =0 off; other values (e.g. the probe's "2") keep the default; in precise any
@@ -3454,6 +3501,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
     testGemmh16Default();  // v0252-qwen4-r97gemmo (fails to build before the change: no Flags::gemmh16 / Profile::gemmh16)
+    testPleGatepDefault();  // v0252-qwen4-pleg (fails to build before the change: no Flags::ple_gatep / Target::k_ple_gatep)
     testQsaPfdevDefault();  // v0252-qwen4-r97c0 (fails to build before the change: no Flags::qsa_pfdev / Target::k_qsa_pfdev)
     testHcDnrDefault();  // v0252-qwen4-hcdnrdef (fails to build before the change: no Flags::hc_dnr / parseHcDnr / Target::k_hc_dnr)
     testNgram4Plan();  // v0252-qwen4-ngram (fails to build before the change: no Item::ngram4 / NgramPrec / Target::ple)

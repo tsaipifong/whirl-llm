@@ -253,6 +253,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"HC_DNR", &S::hc_dnr},  // v0252-qwen4-hcdnrdef (HC down split-K of a prefill mixer, per-card per-mode default)
         {"QSA_PFDEV", &S::qsa_pfdev},  // v0252-qwen4-r97c0 (device-written QSA prefill cache rows, per-card per-mode default)
         {"GEMMH16", &S::gemmh16},  // v0252-qwen4-r97gemmo (16-wave gemmh twins, per-card default, same bits)
+        {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (parallel PLE gate kernel of a prefill, per-card per-mode default)
     }};
     return t;
 }
@@ -733,6 +734,14 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // value), 2 = every gemmh shape (WHIRL_GEMMH16=2, the round-1 behaviour, kept for the A/B).
     F.gemmh16 = !e.gemmh16 ? (t.gemmh16_profile ? 1u : 0u)
                 : *e.gemmh16 == "1" ? 1u : *e.gemmh16 == "2" ? 2u : *e.gemmh16 == "0" ? 0u : (t.gemmh16_profile ? 1u : 0u);
+    // v0252-qwen4-pleg (PLAN V1-169): the parallel PLE gate kernel of a prefill (ple_gate_xp: block tree sums instead of the
+    // serial per-(row, stream) sums of ple_gate_x - another float summation order): balance / fast only, precise never.
+    // Default = the card's per-mode row (device::Profile::ple_gatep_balance / _fast); WHIRL_PLE_GATEP=1 forces it on, =0 off,
+    // any other value keeps the default. Needs the kernel (Target::k_ple_gatep: gfx1151 object only).
+    if (r.mode != Mode::precise && t.k_ple_gatep) {
+        const bool def = r.mode == Mode::balance ? t.ple_gatep_balance : t.ple_gatep_fast;
+        F.ple_gatep = e.ple_gatep && *e.ple_gatep == "1" ? true : e.ple_gatep && *e.ple_gatep == "0" ? false : def;
+    }
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags
@@ -953,6 +962,10 @@ void loadOverrides(Plan& p, const Request& r, const Target& t, bool items) {
     if (items)
         if (const Raw& v = e.qsa_pfdev; v && p.mode == Mode::precise)
             p.ignored.push_back(std::format("WHIRL_QSA_PFDEV={} ignored: the device-written QSA prefill rows are balance / fast only (precise never takes it)", *v));
+    // v0252-qwen4-pleg: WHIRL_PLE_GATEP in precise is noted once (the flag stays off: the tree sums change the bits)
+    if (items)
+        if (const Raw& v = e.ple_gatep; v && p.mode == Mode::precise)
+            p.ignored.push_back(std::format("WHIRL_PLE_GATEP={} ignored: the parallel PLE gate kernel is balance / fast only (precise never takes it)", *v));
     // v0252-attnsx: WHIRL_ATTN_SXN other than "0" outside balance is noted once (it rides on the balance-only attn_sx)
     if (items)
         if (const Raw& v = e.attn_sxn; v && *v != "0" && p.mode != Mode::balance)
@@ -1112,6 +1125,14 @@ std::uint32_t parseDq4MinKeys(std::string_view s) {
 
 // v0252-qwen4-fastmx: the load-time Q8_0 -> MXFP4 expert requant (numerics.h)
 bool fastExpertMx(Mode mode, const std::optional<std::string>& env) { return mode == Mode::fast && !(env && *env == "0"); }
+
+// v0252-qwen4-fastdmx: the load-time dense Q8_0 -> MXFP4 requant (numerics.h)
+bool fastDenseMx(Mode mode, const std::optional<std::string>& env, bool card_default) {
+    if (mode != Mode::fast) return false;
+    if (env && *env == "1") return true;
+    if (env && *env == "0") return false;
+    return card_default;
+}
 
 // v0252-8sq4: the fallback's load-time decision (numerics.h)
 bool fastKvQ8hMoe(std::uint32_t row, const std::optional<std::string>& env, std::uint32_t ctx) {

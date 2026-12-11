@@ -64,6 +64,15 @@ struct Profile {
     // grouped gemvh launch (gemvhg_<T>, same bits) on dense models: numerics flag gemvh_grp's default (WHIRL_GEMVH_GRP
     // overrides; ops::chooseGemvhGroup also needs the kernel in the code object, gfx1151 only)
     bool gemvh_group_dense;
+    // v0252-qwen4-r97dec (PLAN V1-169): precise decode / verify matrices with at most this many 16-row tiles run gemvhw_<T>
+    // (kernels/gemv_hw.hip: 8 waves per tile, 7 copy the weights, same bits as gemvh_<T>) when the code object has it;
+    // 0 = off. WHIRL_GEMVHW=0 turns it off, =<n> sets the limit (kernels::gemvhwEnv)
+    std::uint32_t gemvhw_max_tiles;
+    // v0252-qwen4-gemvq (PLAN V1-169): one-token Q8_0 int8 decode GEMV (balance / fast) variant gemvqw<v>_q8_0
+    // (kernels/shared/gemv_qw.h, ids 1..8, 0 = gemvq_q8_0) for launches of >= gemvqw_rows total rows (big) and of fewer
+    // (small). WHIRL_GEMVQW=<big>:<small>:<rows> replaces the three, =0 turns it off (kernels::gemvqwEnv)
+    std::uint8_t gemvqw_big, gemvqw_small;
+    std::uint32_t gemvqw_rows;
     // f16 GEMM outputs (h16) are decided from the tuner's candidate list, not the tuned choices (the code
     // object has no h16 fused / dequant GEMM; GEMVH-2)
     bool h16_from_candidates;
@@ -256,6 +265,10 @@ struct Profile {
     // 256 multiple runs its tail rows on the narrowest gemms tile (ops::planGemmF16; same bits). WHIRL_GEMM_TAIL=0 / 1
     // overrides it. gfx1201 only: the gfx1151 prefill GEMMs are gemmfq with other grids (physical-isolation rule)
     bool gemm_tail;
+    // v0252-qwen4-8sdfq8 (PLAN V1-174): ops::GemmFlags::fq8_dense default (a gdnFq8Mode value, 0 = off): the dense Q8_0 prefill
+    // GEMMs that would run dequant_f16_q8_0 + the f16 GEMM run the fused-dequant gemmfq8 of that mode (same bits).
+    // WHIRL_DENSE_FQ8 overrides it. gfx1151 only (the gfx1201 object has no gemmfq8: ops::chooseGemmF16 keeps the old plan)
+    std::uint8_t dense_fq8;
     // v0252-8smoe (A, PLAN V1-95): the MoE prefill combine (ops::MoeFlags::moep_comb) of a FAST plan that runs moeskip with
     // MXFP4 routed experts when WHIRL_MOEP_COMB is not set (numerics::Target::moep_comb_fast_skip_profile, read by
     // moepCombMoeSkip); 0 = the family's non-f16 combine (gfx1151 kMoepDefault.comb 1, gfx1201 0). 5 = the atomic scatter
@@ -316,6 +329,17 @@ struct Profile {
     // (numerics::Target::gemmh16_profile -> flag gemmh16; same tile, grid and bits as gemmh_f16, so every mode; WHIRL_GEMMH16
     // =1 / =0 force it). Only the gfx1201 code object has the twins.
     bool gemmh16;
+    // v0252-qwen4-pleg (PLAN V1-169): the per-mode default of the parallel PLE gate kernel of a prefill (ple_gate_xp: one
+    // 256-thread block per (row, stream), float4 loads, tree sums, instead of ple_gate_x's one serial thread per (row, stream);
+    // numerics::Target::ple_gatep_balance / _fast -> flag ple_gatep; precise never: another float summation order).
+    // WHIRL_PLE_GATEP=1 / =0 force it (balance / fast). gfx1151 object only (gfx1201 has no ple_gate_xp).
+    bool ple_gatep_balance;
+    bool ple_gatep_fast;
+    // v0252-qwen4-fastdmx (PLAN V1-174): the fast-mode default of requantizing a qwen4exp file's dense Q8_0 matrices to MXFP4
+    // at load (numerics::fastDenseMx -> WeightLoader::setDenseMx; the one-token decode GEMVs then read 4.25 instead of 8.5 bits
+    // per weight). WHIRL_FASTDMX=1 / =0 force it on / off (fast); precise / balance never. Off on both cards until the paired
+    // screen (scratch/qwen4_fastdmx/screen.ps1) decides.
+    bool fast_dmx;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -326,6 +350,10 @@ inline constexpr Profile k_profile_gfx1201{
     .gemvk_moe = {},
     .gemvh_grid_by_rows = false,
     .gemvh_group_dense = false,  // v0252-8sdec: the gfx1201 object has no gemvhg (unchanged)
+    .gemvhw_max_tiles = 32,  // v0252-qwen4-r97dec: kt bench n 1 faster for every shape <= 32 tiles; screen precise tg 2k +5.67 % +-0.81, 8k +5.53 % +-0.50, bitwise (PLAN V1-169)
+    .gemvqw_big = 1,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_small = 2,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_rows = 9217,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
     .h16_from_candidates = false,
     .gemms_tie_larger_bm = false,
     .fdq_default = 0,
@@ -403,6 +431,7 @@ inline constexpr Profile k_profile_gfx1201{
     // v0252-pp2k2: the 2k cell's 2058-row forward ran a 9th 256-token tile for 10 rows (+10.4 % time for +0.8 % rows,
     // KB v0252-pp2k:r97-precise-pp2k-tile-tail); screen progress/pp2k-gemmtail.json decides it
     .gemm_tail = true,
+    .dense_fq8 = 0,  // v0252-qwen4-8sdfq8: no gemmfq8 kernels in the gfx1201 object
     .moep_comb_fast_skip = 0,  // v0252-8smoe: the gfx1201 fast moeskip plan keeps the f32 moe_yd combine 0 (no moep kernels)
     .moep_guw = 0,             // v0252-8smoe: no moep kernels in the gfx1201 object
     .moep_dhs = false,         // v0252-8smoe2: no moep kernels in the gfx1201 object
@@ -420,6 +449,9 @@ inline constexpr Profile k_profile_gfx1201{
     .qsa_pfdev_balance = true,  // v0252-qwen4-r97c0: balance pp 2k +8.67 % +-1.22 GAIN, tg OPEN (see the field)
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
     .gemmh16 = true,            // v0252-qwen4-r97gemmo round 2: shape-gated (2048 x K4096 only); speed_defaults row gemmh16-gfx1201
+    .ple_gatep_balance = false,  // v0252-qwen4-pleg: no ple_gate_xp in the gfx1201 object
+    .ple_gatep_fast = false,
+    .fast_dmx = true,  // v0252-qwen4-fastdmx2 (copies after all weights): screen 12-11 05:04 tg 2k +11.77 % +-1.06, 8k +11.10 % +-0.67 GAIN; pp 2k +0.03 % +-0.58 OPEN, 8k +0.16 % +-0.14 GAIN
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -440,6 +472,10 @@ inline constexpr Profile k_profile_gfx1151{
     // tg 2048 +1.44 % +- 2.52, tg 32768 +2.60 % +- 3.41, tg 98304 +0.36 % +- 6.46 (open, no loss), prefill flat; precise
     // bits SAME every round, kt gemvhg invariant. WHIRL_GEMVH_GRP=0 = one gemvh launch per matrix.
     .gemvh_group_dense = true,  // v0252-8sgrp: default on (8060S precise decode / verify, same bits)
+    .gemvhw_max_tiles = 0,  // v0252-qwen4-r97dec: no gemvhw in the gfx1151 object
+    .gemvqw_big = 7,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_small = 1,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
+    .gemvqw_rows = 8193,  // v0252-qwen4-gemvq: screened pick (tg 2k / 8k GAIN, PLAN V1-169)
     .h16_from_candidates = true,
     .gemms_tie_larger_bm = true,
     .fdq_default = 2,  // t2 (v0251-a3port; v0251-judge1 sec 1 screening)
@@ -560,6 +596,7 @@ inline constexpr Profile k_profile_gfx1151{
     // the screens w4a4vram-pp / w4a4vram-long (speed_defaults w4a4-iu4-copy-when-fits-gfx1151)
     .w4a4_dense_fast_copy = 1,
     .gemm_tail = false,  // v0252-pp2k2: the 8060S keeps the 0.2.5.1 GEMM plans (object compare only)
+    .dense_fq8 = 1,  // v0252-qwen4-8sdfq8 round 3: c2g8x for HC down + shared-expert down (shape gate); speed_defaults row densefq8-gfx1151
     // v0252-8smoe (A): COMB 5 for Ornith fast (moeskip on). Shipped exe ef5652c, WHIRL_MOEP_COMB=5 against the shipped fast
     // default (KB v0252-retest:comb5-8s-ship, 4 rounds): pp 8192 +1.08 % +-1.07, pp 32768 +1.31 % +-0.83; the long band
     // (98304) is spec progress/8smoe-comb5-long.json
@@ -588,6 +625,9 @@ inline constexpr Profile k_profile_gfx1151{
     .qsa_pfdev_balance = false,  // v0252-qwen4-r97c0: not screened on the 8060S
     .qsa_pfdev_fast = false,
     .gemmh16 = false,            // v0252-qwen4-r97gemmo: no 16-wave gemmh twin in the gfx1151 object
+    .ple_gatep_balance = true,  // v0252-qwen4-pleg: screen 12-10 14:26 balance 8k pp +3.30 % +-0.84 GAIN, 2k +0.99 % +-3.16 OPEN
+    .ple_gatep_fast = true,  // v0252-qwen4-pleg: same kernel as balance; fast 2k pp +1.85 % +-2.22 OPEN (screen 12-10 14:23)
+    .fast_dmx = true,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +20.51 % +-1.92, 8k +19.65 % +-1.75 GAIN; pp 2k +0.05 % +-0.71 OPEN, 8k +0.01 % +-0.12 FLAT
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

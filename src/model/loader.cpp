@@ -5,6 +5,7 @@
 // setupSeqs, snapshots, requantMtpQ4, buildDraftHeadEx).
 
 #include "config/env_snapshot.h"
+#include "whirl/ops/matmul.h"  // v0252-qwen4-8sdfq8: ops::denseFq8Mode
 #include "whirl/dump.h"
 #include "whirl/model.h"
 #include "whirl/kv_layout.h"
@@ -170,6 +171,8 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.fdq_min = fq.fdq_min;
         // v0252-pp2k2: the GEMM token-tail split switch (read by Context::gemmFlags)
         m.gemm_tail = whirl::config::gemmTailEnv(env);
+        // v0252-qwen4-8sdfq8: the dense Q8_0 fused-dequant GEMM switch (-1 = the device default; read by Context::gemmFlags)
+        m.dense_fq8 = whirl::ops::denseFq8Mode(env.dense_fq8 ? env.dense_fq8->c_str() : nullptr);
     }
     m.cfg = Config::fromGguf(f);
     const Config& cfg = m.cfg;
@@ -314,12 +317,14 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
                                          &device::hipBackend()},
                     staging, staging_len);
 
+    const bool dmx_on = q4 && numerics::fastDenseMx(opt.numerics.mode, env.fastdmx, device::profile(m.arch).fast_dmx);
     // fit check before any weight is uploaded: weights + state + buffers against the
     // free VRAM (the simulated card's under WHIRL_VRAM_LIMIT_MB); a load that cannot fit
     // fails here with the sizes instead of an out-of-memory error part way through
     // (not on the UMA iGPU, gfx1151, unless a limit is set: its free VRAM does not bound what it can allocate)
     if (!device::profile(m.arch).uma_no_vram_fit_check || vram::limitBytes() != 0) {
-        const LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, false);  // (v0252-qwen4-mtp: qwen4exp loads blk.<n_layer> MTP too)
+        LoadEstimate est = estimateLoad(f, cfg, opt.embd_on_host, false);  // (v0252-qwen4-mtp: qwen4exp loads blk.<n_layer> MTP too)
+        if (dmx_on) est.weights += denseMxCopyBytes(f.tensors(), ld.denseMxKernels());  // v0252-qwen4-fastdmx round 2: the MXFP4 copies
         const u64 buf = bufferBytes(cfg, m.max_batch, est.ffs, est.max_elems, fdSplitsOf(m.kv_fmt, env));
         const u64 need = est.weights + est.state + buf;
         const hip::MemInfo mi = hip::memInfo();
@@ -336,6 +341,10 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
 
     // v0252-qwen4-fastmx (PLAN V1-169): fast mode loads Q8_0 routed experts as MXFP4 (WHIRL_FAST_EXPMX=0: as in the file)
     ld.setExpertMx(numerics::fastExpertMx(opt.numerics.mode, env.fast_expmx));
+    // v0252-qwen4-fastdmx (PLAN V1-174) round 2: fast mode on a qwen4exp file adds an MXFP4 copy to each dense Q8_0 matrix when
+    // WHIRL_FASTDMX=1 or the card's default (device::Profile::fast_dmx) is on; =0 / precise / balance: as in the file (dmx_on is
+    // decided before the fit check, which counts the copies)
+    ld.setDenseMx(dmx_on);
     const auto t0 = std::chrono::steady_clock::now();
     ld.embeddings(opt.embd_on_host);
 
@@ -362,6 +371,9 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         m.mtp = ld.mtpBlock();
     // v0252-qwen4-mtppf: the note names WHIRL_MTP=0 (the CLI's and the server's switch, config/run_settings.h settings::mtp)
     if (q4) q4_note += q4load::mtpNote(m.mtp.has_value());
+    // v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): the dense MXFP4 copies in one allocation after every weight (the Q8_0
+    // weights keep the allocations of a load with the switch off), before the scratch / KV buffers; a no-op when off
+    ld.finishDenseMx();
     const auto t1 = std::chrono::steady_clock::now();
     stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     std::string expmx_note;
@@ -369,6 +381,20 @@ std::unique_ptr<Model> Model::load(const gguf::File& f, u32 max_ctx_req, LoadSta
         expmx_note = std::format("routed experts: {} Q8_0 tensors requantized to MXFP4 at load ({:.1f} -> {:.1f} MB, {:.0f} ms; fast item, "
                                  "WHIRL_FAST_EXPMX=0 keeps them Q8_0)\n",
                                  xs.tensors, static_cast<double>(xs.src_bytes) / 1e6, static_cast<double>(xs.mx_bytes) / 1e6, xs.ms);
+    // v0252-qwen4-fastdmx round 2: one line - tensors with an MXFP4 copy (Q8_0 bytes kept, the copies' added VRAM, host time),
+    // then per group with a copy / without (reason)
+    if (const WeightLoader::DenseMxStats& ds = ld.denseMxStats(); !ds.groups.empty()) {
+        std::string conv, kept;
+        for (const auto& [g, v] : ds.groups) {
+            std::string& o = v.why == DenseMx::convert ? conv : kept;
+            o += std::format("{}{} x{} {:.1f} MB", o.empty() ? "" : ", ", g, v.n, static_cast<double>(v.bytes) / 1e6);
+        }
+        expmx_note += std::format("dense Q8_0 + MXFP4 copy at load (fast item: decode / verify GEMVs read the copy, prefill the Q8_0; "
+                                  "WHIRL_FASTDMX=0: no copy): {} tensors {:.1f} MB Q8_0 kept + {:.1f} MB MXFP4 VRAM, {:.0f} ms "
+                                  "[{}]; no copy [{}]\n",
+                                  ds.conv.tensors, static_cast<double>(ds.conv.src_bytes) / 1e6, static_cast<double>(ds.conv.mx_bytes) / 1e6,
+                                  ds.conv.ms, conv.empty() ? "none" : conv, kept.empty() ? "none" : kept);
+    }
 
     // the prefill / decode buffers (qwen35::Scratch) and the sizing self-check: Model::allocScratch
     // (src/model/qwen35/scratch.cpp, arch025-M3; the block moved verbatim, same allocation order)

@@ -338,8 +338,15 @@ bool Context::pleDevBlock(u32 n) {
     if (hmask != 0) hcToDev(S.xh, S.h_xh, static_cast<u64>(hist) * W);
     q4prof::sub(stream, q4prof::ple_dev_prep);
     const float inv = 1.0f / std::sqrt(static_cast<float>(E));  // as whirl::ple::gate
-    hip::launch(k.ple_gate_x, D((static_cast<u64>(n) * HC + 63) / 64), D(64), 0, stream, S.key, S.val, hcb.res, ple_w.norm_key,
-                ple_w.norm_query, ple_w.norm_conv, S.gate, I(n), I(E), I(HC), d.eps, inv);
+    // v0252-qwen4-pleg (PLAN V1-169): numerics flag ple_gatep (balance / fast; the card's default, WHIRL_PLE_GATEP=1 / =0;
+    // precise never) = ple_gate_xp, one 256-thread block per (row, stream) with tree sums (gfx1151 object only, E % 4 == 0,
+    // E <= 4096); else ple_gate_x, one serial thread per (row, stream) - the host path's bits
+    if (nf().ple_gatep && k.ple_gate_xp != nullptr && E % 4 == 0 && E <= 4096)
+        hip::launch(k.ple_gate_xp, D(static_cast<u64>(n) * HC), D(256), 0, stream, S.key, S.val, hcb.res, ple_w.norm_key,
+                    ple_w.norm_query, ple_w.norm_conv, S.gate, I(n), I(E), I(HC), d.eps, inv);
+    else
+        hip::launch(k.ple_gate_x, D((static_cast<u64>(n) * HC + 63) / 64), D(64), 0, stream, S.key, S.val, hcb.res, ple_w.norm_key,
+                    ple_w.norm_query, ple_w.norm_conv, S.gate, I(n), I(E), I(HC), d.eps, inv);
     hip::launch(k.ple_conv_inject, D((W + 255) / 256, n), D(256), 0, stream, hcb.res, S.key, S.xh, S.val, S.gate, ple_w.conv, I(E),
                 I(HC), I(K), I(d.dil), I(hist), hmask);
     // the block's last conv input rows (S.key now holds x) for the History; applied at the next block's start

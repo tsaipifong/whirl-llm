@@ -42,13 +42,55 @@ struct Mat {
     std::uint32_t ncols = 0;
     std::uint32_t nrows = 0;
     std::uint64_t row_bytes = 0;
+    // v0252-qwen4-fastdmx round 2 (PLAN V1-174): an MXFP4 copy of this Q8_0 matrix (0 = none; fast qwen4exp loads with
+    // WHIRL_FASTDMX on, WeightLoader::mat): the same rows and cols, row bytes mxShadowRowBytes(ncols), its own per-row
+    // reference exponents sx_ref. Only the GEMV range (Context::matmul / matmulGroup: n <= gvMax(), the one-token decode and
+    // the MTP verify / draft widths) reads it (useShadow, shadowView); every prefill GEMM reads ptr (Q8_0) as with no copy.
+    DevPtr sx = 0;
+    DevPtr sx_ref = 0;
 };
 
+inline std::uint64_t mxShadowRowBytes(std::uint32_t ncols) { return static_cast<std::uint64_t>(ncols) / 32 * 17; }
+
+// v0252-qwen4-fastdmx round 2: the matmul of n rows reads the MXFP4 copy when there is one and n is in the GEMV range
+// (gv_max = Context::gvMax()); else the matrix as loaded
+inline bool useShadow(const Mat& m, std::uint32_t n, std::uint32_t gv_max) { return m.sx != 0 && n >= 1 && n <= gv_max; }
+
+// The MXFP4 copy as a plain MXFP4 matrix (no copy of its own); only valid when m.sx != 0
+inline Mat shadowView(const Mat& m) {
+    Mat r = m;
+    r.ty = GgmlType::mxfp4;
+    r.ptr = m.sx;
+    r.ref = m.sx_ref;
+    r.row_bytes = mxShadowRowBytes(m.ncols);
+    r.sx = 0;
+    r.sx_ref = 0;
+    return r;
+}
+
+// v0252-qwen4-run1: rows [r0, r0 + n) of a bound matrix, for the parts of a merged qwen4exp tensor (one upload; upstream
+// views the same row ranges of the one GEMM output, llama.cpp b12969 src/models/qwen4exp.cpp:687-697, 1120-1128). An
+// MXFP4 matrix's per-row reference exponents move with the rows; so does a Q8_0 matrix's MXFP4 copy (v0252-qwen4-fastdmx).
+inline Mat rowView(const Mat& m, std::uint32_t r0, std::uint32_t n) {
+    Mat r = m;
+    r.ptr = m.ptr + static_cast<std::uint64_t>(r0) * m.row_bytes;
+    if (m.ref != 0) r.ref = m.ref + r0;
+    if (m.sx != 0) {
+        r.sx = m.sx + static_cast<std::uint64_t>(r0) * mxShadowRowBytes(m.ncols);
+        r.sx_ref = m.sx_ref + r0;
+    }
+    r.nrows = n;
+    return r;
+}
+
 // True when b's rows directly follow a's in one allocation (same type and row
-// layout), so [a; b] can be read as one (a.nrows + b.nrows)-row matrix.
+// layout), so [a; b] can be read as one (a.nrows + b.nrows)-row matrix. MXFP4 copies (sx): none on either, or b's copy
+// directly follows a's too (v0252-qwen4-fastdmx), so concatRows keeps a valid copy.
 inline bool rowsContiguous(const Mat& a, const Mat& b) {
+    const bool sx_ok = (a.sx == 0 && b.sx == 0) ||
+                       (a.sx != 0 && b.sx == a.sx + static_cast<std::uint64_t>(a.nrows) * mxShadowRowBytes(a.ncols) && b.sx_ref == a.sx_ref + a.nrows);
     return a.ptr != 0 && a.ty == b.ty && a.ncols == b.ncols && a.row_bytes == b.row_bytes && a.ref == 0 && b.ref == 0 &&
-           b.ptr == a.ptr + static_cast<std::uint64_t>(a.nrows) * a.row_bytes;
+           b.ptr == a.ptr + static_cast<std::uint64_t>(a.nrows) * a.row_bytes && sx_ok;
 }
 
 // [a; b] as one matrix (a's tune); only valid when rowsContiguous(a, b).
@@ -164,6 +206,75 @@ struct Weights {
     std::uint64_t bf16_src_bytes = 0;
     // MXFP4 repack (WeightLoader::uploadMx, kernels::repackMxfp4Row): folded blocks that were rounded (tune.cpp log)
     std::uint64_t mx_fold_lossy = 0;
+    // v0252-qwen4-fastdmx (PLAN V1-174) round 2: dense Q8_0 matrices that got an MXFP4 copy at load (Mat::sx;
+    // WeightLoader::setDenseMx; 0 = none). The Q8_0 matrices stay, so the prefill GEMM tune table is the one of a load
+    // without copies (no tune key of its own, unlike round 1's in-place requant).
+    std::uint32_t dense_mx_shadows = 0;
 };
+
+// v0252-qwen4-fastdmx2 (PLAN V1-174 round 3): every bound matrix of a Weights (trunk layers with their MoE, the embedding and
+// head, the MTP block, the hyper-connection mixers, the PLE block, the QSA indexers), for the loader's one pass that turns the
+// placeholder MXFP4 copy addresses into the copies' block (WeightLoader::finishDenseMx). A new Mat field of Weights / Layer /
+// MtpW / HcMixW / ... must be added here; the loader refuses a copy no Mat refers to, and testFastDenseMxCopies checks the
+// copy bytes of every dense field of the C5 form.
+template <class W, class F>
+void forEachMat(W& w, F&& fn) {
+    auto attn = [&](auto& a) {
+        fn(a.q);
+        fn(a.k);
+        fn(a.v);
+        fn(a.o);
+    };
+    auto moe = [&](auto& m) {
+        if (!m) return;
+        fn(m->router);
+        fn(m->gate);
+        fn(m->up);
+        fn(m->down);
+    };
+    auto hc = [&](auto& h) {
+        fn(h.down);
+        fn(h.inject);
+        fn(h.down_inject);
+        fn(h.up);
+    };
+    fn(w.tok_embd);
+    fn(w.output);
+    for (auto& L : w.layers) {
+        fn(L.ffn_gate);
+        fn(L.ffn_up);
+        fn(L.ffn_down);
+        attn(L.attn);
+        fn(L.gdn.qkv);
+        fn(L.gdn.gate);
+        fn(L.gdn.beta);
+        fn(L.gdn.alpha);
+        fn(L.gdn.out);
+        moe(L.moe);
+    }
+    if (w.mtp) {
+        auto& m = *w.mtp;
+        attn(m.attn);
+        fn(m.ffn_gate);
+        fn(m.ffn_up);
+        fn(m.ffn_down);
+        fn(m.eh_proj);
+        moe(m.moe);
+        hc(m.hc.attn);
+        hc(m.hc.ffn);
+        hc(m.hc_head);
+    }
+    for (auto& h : w.hc_layers) {
+        hc(h.attn);
+        hc(h.ffn);
+    }
+    hc(w.hc_head);
+    fn(w.ple_w.key);
+    fn(w.ple_w.value);
+    for (auto& x : w.qsa_layers) {
+        fn(x.q_proj);
+        fn(x.k_proj);
+    }
+}
 
 }  // namespace whirl::qwen35
