@@ -659,6 +659,108 @@ void testOpsGemmFq8() {
     CHECK(nameOf(ops::chooseGemmF16(qkv, 2027, gs3, c2g, k).f) == "gemmfq8_c2_q8_0");
 }
 
+// v0252-qwen4-8sdfq8 (PLAN V1-174): GemmFlags::fq8_dense runs the fused-dequant gemmfq8 of the mode (gdnFq8Mode values: 1 c2,
+// 2 t2, 3 c2g8, 4 t2g8, 5 c2g8x) where the plan would be dequant_f16_q8_0 into w16 + the f16 GEMM - a tuned choice in [G, 2G),
+// f32 outputs, n >= fdq_min, ncols % 64 == 0, the kernel in the object. Every other plan stays (fused gemm_c, gemms, f16
+// outputs, another type, below the row threshold, a missing kernel = the gfx1201 object). GemmFlags::fq8 (the DeltaNet
+// projections) still wins. Shapes: the Qwen4-35B-A3B dense Q8_0 GEMMs that run dequant + gemm_c2_f16 in RGP 876b (8060S):
+// HC down_inject 8192 -> 260 rows, shared-expert gate / up and attention k / v 2048 -> 512, shared-expert down 512 -> 2048;
+// n 4096 (an 8k forward's rows) and 2027 (the 2k QA prompt).
+void testOpsGemmFq8Dense() {
+    const std::uint32_t G = static_cast<std::uint32_t>(kn::kGemmCfgs.size());
+    auto q8 = [](std::uint32_t nrows, std::uint32_t ncols) {
+        auto m = mat(GgmlType::q8_0, nrows, ncols);
+        m.row_bytes = ncols / 32 * 34;
+        return m;
+    };
+    const auto hcd = q8(260, 8192), sgu = q8(512, 2048), sdn = q8(2048, 512);
+    const auto odd = q8(260, 8224);  // 257 blocks: not whole 64-column K chunks (round 3: a K that passes fq8_dense_kmin)
+    auto mxg = mat(GgmlType::mxfp4, 512, 2048);
+    mxg.row_bytes = 2048 / 256 * 136;
+    static const kn::KernelTable kb = gemmTable(true, true, false);
+    const auto kp = std::make_unique<kn::KernelTable>(kb);
+    kn::KernelTable& k = *kp;
+    k.dequant_f16[ti(GgmlType::q8_0)] = tag("dequant_f16_q8_0");
+    k.gemms[1][ti(GgmlType::q8_0)] = tag("gemms_c1_q8_0");
+    const auto k01p = std::make_unique<kn::KernelTable>(k);  // gfx1201-like: no gemmfq8 in the object
+    k.gemmfq8[0] = tag("gemmfq8_c2_q8_0");
+    k.gemmfq8[1] = tag("gemmfq8_t2_q8_0");
+    k.gemmfq8_grp[0] = tag("gemmfq8_c2g8_q8_0");
+    k.gemmfq8_grp[1] = tag("gemmfq8_t2g8_q8_0");
+    k.gemmfq8_x = tag("gemmfq8_c2g8x_q8_0");
+    const std::uint8_t deq2 = static_cast<std::uint8_t>(G + 2), gs1 = static_cast<std::uint8_t>(2 * G + 1);
+    ops::GemmFlags off;
+    CHECK(off.fq8_dense == 0);
+    // today's plan: dequant_f16_q8_0 into w16 + gemm_c2_f16
+    auto p = ops::chooseGemmF16(hcd, 4096, deq2, off, k);
+    CHECK(p.kind == ops::GemmKind::gemmc && p.dequant && nameOf(p.dq) == "dequant_f16_q8_0");
+    ops::GemmFlags d5;
+    d5.fq8_dense = 5;
+    // the c2 tile (256 rows x 128 tokens): grid x = token tiles, y = row tiles
+    p = ops::chooseGemmF16(hcd, 4096, deq2, d5, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && !p.dequant && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 32 && p.grid.y == 2 &&
+          p.grid.z == 1 && p.block.x == 256 && p.bits == ops::BitClass::f16_gemm);
+    // round 3: the 512 x K 2048 shape (shared-expert gate / up, attention k / v) stays on dequant + c2 at the default limits
+    // (fq8_dense_kmin 4096, fq8_dense_rmin 2048); lowered limits route it
+    CHECK(d5.fq8_dense_kmin == 4096 && d5.fq8_dense_rmin == 2048);
+    p = ops::chooseGemmF16(sgu, 4096, deq2, d5, k);
+    CHECK(p.kind == ops::GemmKind::gemmc && p.dequant && nameOf(p.dq) == "dequant_f16_q8_0");
+    ops::GemmFlags lo = d5;
+    lo.fq8_dense_kmin = 2048;
+    p = ops::chooseGemmF16(sgu, 4096, deq2, lo, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 32 && p.grid.y == 2);
+    lo.fq8_dense_kmin = 4096;
+    lo.fq8_dense_rmin = 512;
+    CHECK(ops::chooseGemmF16(sgu, 4096, deq2, lo, k).kind == ops::GemmKind::gemmfq);
+    // the HC down (K 8192) and shared-expert down (2048 rows) shapes route at the defaults; one row / one column short does not
+    CHECK(ops::chooseGemmF16(q8(260, 4096), 4096, deq2, d5, k).kind == ops::GemmKind::gemmfq);
+    CHECK(ops::chooseGemmF16(q8(260, 4032), 4096, deq2, d5, k).dequant);
+    CHECK(ops::chooseGemmF16(q8(2047, 512), 4096, deq2, d5, k).dequant);
+    p = ops::chooseGemmF16(sdn, 2027, deq2, d5, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 16 && p.grid.y == 8);
+    p = ops::chooseGemmF16(hcd, 2027, static_cast<std::uint8_t>(G + 0), d5, k);  // any dequant slot
+    CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 16 && p.grid.y == 2);
+    // the other modes: c2 / t2 / c2g8 / t2g8 (t2 = 128 rows x 256 tokens)
+    const char* names[] = {"gemmfq8_c2_q8_0", "gemmfq8_t2_q8_0", "gemmfq8_c2g8_q8_0", "gemmfq8_t2g8_q8_0"};
+    for (int m = 1; m <= 4; ++m) {
+        ops::GemmFlags f;
+        f.fq8_dense = m;
+        p = ops::chooseGemmF16(hcd, 4096, deq2, f, k);
+        const bool t2 = m == 2 || m == 4;
+        CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == names[m - 1] && p.grid.x == (t2 ? 16u : 32u) && p.grid.y == (t2 ? 3u : 2u));
+    }
+    // unchanged: a fused choice, a gemms choice, f16 outputs, below fdq_min, ncols % 64 != 0, another type, a missing kernel
+    CHECK(ops::chooseGemmF16(hcd, 4096, 2, d5, k).kind == ops::GemmKind::gemmc && !ops::chooseGemmF16(hcd, 4096, 2, d5, k).dequant);
+    CHECK(ops::chooseGemmF16(sgu, 4096, gs1, d5, k).kind == ops::GemmKind::gemms);
+    ops::GemmFlags h = d5;
+    h.out_h16 = true;
+    CHECK(ops::chooseGemmF16(sgu, 4096, deq2, h, k).kind != ops::GemmKind::gemmfq);
+    CHECK(ops::chooseGemmF16(hcd, 1024, deq2, d5, k).dequant);
+    p = ops::chooseGemmF16(hcd, 1025, deq2, d5, k);
+    CHECK(p.kind == ops::GemmKind::gemmfq && p.grid.x == 9);
+    CHECK(ops::chooseGemmF16(odd, 4096, deq2, d5, k).dequant);
+    CHECK(ops::chooseGemmF16(mxg, 4096, deq2, d5, k).kind == ops::GemmKind::gemmc);
+    p = ops::chooseGemmF16(hcd, 4096, deq2, d5, *k01p);
+    CHECK(p.kind == ops::GemmKind::gemmc && p.dequant && nameOf(p.dq) == "dequant_f16_q8_0");
+    // a mode whose twin is missing falls back like GemmFlags::fq8 (the plain slot)
+    const auto k2p = std::make_unique<kn::KernelTable>(k);
+    k2p->gemmfq8_x = nullptr;
+    CHECK(nameOf(ops::chooseGemmF16(hcd, 4096, deq2, d5, *k2p).f) == "gemmfq8_c2g8_q8_0");
+    k2p->gemmfq8_grp[0] = nullptr;
+    CHECK(nameOf(ops::chooseGemmF16(hcd, 4096, deq2, d5, *k2p).f) == "gemmfq8_c2_q8_0");
+    // GemmFlags::fq8 (DeltaNet projections) still takes every tuned choice first, with its own slot
+    ops::GemmFlags both = d5;
+    both.fq8 = 2;
+    CHECK(nameOf(ops::chooseGemmF16(sgu, 4096, gs1, both, k).f) == "gemmfq8_t2_q8_0");
+    // WHIRL_DENSE_FQ8 -> mode: unset / "" = -1 (the device default), "0" off, "1" = 5 (c2g8x), others as gdnFq8Mode
+    CHECK(ops::denseFq8Mode(nullptr) == -1);
+    CHECK(ops::denseFq8Mode("") == -1);
+    CHECK(ops::denseFq8Mode("0") == 0);
+    CHECK(ops::denseFq8Mode("1") == 5);
+    CHECK(ops::denseFq8Mode("c2") == 1 && ops::denseFq8Mode("t2") == 2 && ops::denseFq8Mode("c2g8") == 3 && ops::denseFq8Mode("t2g8") == 4);
+    CHECK(ops::denseFq8Mode("c2g8x") == 5 && ops::denseFq8Mode("junk") == 5);
+}
+
 // v0252-c3port (feat026-moedec-p25 0ae5530 dispatch.cpp, gfx1201 only): ops::gemvhF32, Context::matmul's gemvhf choice -
 // the f32-input twin of the plan's gemvh kernel (gemvhf_<T> for gemvh_<T>, gemvhf2_<T> for gemvh2_<T>) when enabled,
 // the plan is gemvh with one block per 16 rows (no gemvh_cap: the gfx1151 grid-capped gemvh loops over row tiles, the

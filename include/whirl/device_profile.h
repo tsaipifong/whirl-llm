@@ -265,6 +265,10 @@ struct Profile {
     // 256 multiple runs its tail rows on the narrowest gemms tile (ops::planGemmF16; same bits). WHIRL_GEMM_TAIL=0 / 1
     // overrides it. gfx1201 only: the gfx1151 prefill GEMMs are gemmfq with other grids (physical-isolation rule)
     bool gemm_tail;
+    // v0252-qwen4-8sdfq8 (PLAN V1-174): ops::GemmFlags::fq8_dense default (a gdnFq8Mode value, 0 = off): the dense Q8_0 prefill
+    // GEMMs that would run dequant_f16_q8_0 + the f16 GEMM run the fused-dequant gemmfq8 of that mode (same bits).
+    // WHIRL_DENSE_FQ8 overrides it. gfx1151 only (the gfx1201 object has no gemmfq8: ops::chooseGemmF16 keeps the old plan)
+    std::uint8_t dense_fq8;
     // v0252-8smoe (A, PLAN V1-95): the MoE prefill combine (ops::MoeFlags::moep_comb) of a FAST plan that runs moeskip with
     // MXFP4 routed experts when WHIRL_MOEP_COMB is not set (numerics::Target::moep_comb_fast_skip_profile, read by
     // moepCombMoeSkip); 0 = the family's non-f16 combine (gfx1151 kMoepDefault.comb 1, gfx1201 0). 5 = the atomic scatter
@@ -423,6 +427,7 @@ inline constexpr Profile k_profile_gfx1201{
     // v0252-pp2k2: the 2k cell's 2058-row forward ran a 9th 256-token tile for 10 rows (+10.4 % time for +0.8 % rows,
     // KB v0252-pp2k:r97-precise-pp2k-tile-tail); screen progress/pp2k-gemmtail.json decides it
     .gemm_tail = true,
+    .dense_fq8 = 0,  // v0252-qwen4-8sdfq8: no gemmfq8 kernels in the gfx1201 object
     .moep_comb_fast_skip = 0,  // v0252-8smoe: the gfx1201 fast moeskip plan keeps the f32 moe_yd combine 0 (no moep kernels)
     .moep_guw = 0,             // v0252-8smoe: no moep kernels in the gfx1201 object
     .moep_dhs = false,         // v0252-8smoe2: no moep kernels in the gfx1201 object
@@ -586,6 +591,7 @@ inline constexpr Profile k_profile_gfx1151{
     // the screens w4a4vram-pp / w4a4vram-long (speed_defaults w4a4-iu4-copy-when-fits-gfx1151)
     .w4a4_dense_fast_copy = 1,
     .gemm_tail = false,  // v0252-pp2k2: the 8060S keeps the 0.2.5.1 GEMM plans (object compare only)
+    .dense_fq8 = 1,  // v0252-qwen4-8sdfq8 round 3: c2g8x for HC down + shared-expert down (shape gate); speed_defaults row densefq8-gfx1151
     // v0252-8smoe (A): COMB 5 for Ornith fast (moeskip on). Shipped exe ef5652c, WHIRL_MOEP_COMB=5 against the shipped fast
     // default (KB v0252-retest:comb5-8s-ship, 4 rounds): pp 8192 +1.08 % +-1.07, pp 32768 +1.31 % +-0.83; the long band
     // (98304) is spec progress/8smoe-comb5-long.json

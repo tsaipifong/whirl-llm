@@ -211,6 +211,9 @@ public:
     // v0252-pp2k2 (F1 GEMM tail split): WHIRL_GEMM_TAIL of the load's snapshot (config::gemmTailEnv, set by Model::load);
     // gemmFlags reads it. -1 = the device default (device::Profile::gemm_tail), 0 = off, 1 = on
     int gemm_tail = -1;
+    // v0252-qwen4-8sdfq8 (PLAN V1-174): WHIRL_DENSE_FQ8 of the load's snapshot (ops::denseFq8Mode, set by Model::load); gemmFlags
+    // reads it. -1 = the device default (device::Profile::dense_fq8), 0 = off, 1..5 = a gdnFq8Mode kernel for ops::GemmFlags::fq8_dense
+    int dense_fq8 = -1;
     // precise decode: the kernels every weight type of this model needs; "" = all present
     std::string precMissing() const;
 

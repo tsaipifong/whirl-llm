@@ -209,6 +209,7 @@ void testProfiles() {
     CHECK(a.attn_sxn_kv_max == 0 && b.attn_sxn_kv_max == 40960);
     CHECK(!a.attn_pfx_f16r && !b.attn_pfx_f16r);  // v0252-attnlat: opt-in on both rows (WHIRL_ATTN_PFX=1)
     CHECK(a.gemm_tail && !b.gemm_tail);
+    CHECK(a.dense_fq8 == 0 && b.dense_fq8 == 1);  // v0252-qwen4-8sdfq8: gfx1151 on (screen r3, speed_defaults densefq8-gfx1151); gfx1201 has no gemmfq8
     // v0252-qwen4-xnhdef / -x16cap (PLAN V1-169): the HC f16-xn prefill norm: gfx1201 balance on / fast off, gfx1151 balance on
     // (x16cap: 2k +6.58 % +-0.99, 8k +4.71 % +-0.25) / fast on
     // x16cap round 3: gfx1201 fast on too (xnhR97f: pp 2k +3.09 % +-0.88, 8k +4.65 % +-0.34; tg OPEN)

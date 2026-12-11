@@ -91,6 +91,9 @@ void testFlagAndForwardEnv() {
     ISO_CHECK(gemmTailEnv(EnvSnapshot::fromValues({{"GEMM_TAIL", std::string("1")}})) == 1);
     ISO_CHECK(gemmTailEnv(EnvSnapshot::fromValues({{"GEMM_TAIL", std::string("on")}})) == 1);
     ISO_CHECK(EnvSnapshot::fromValues({{"GEMM_TAIL", std::string("0")}}).get("GEMM_TAIL") == std::string("0"));
+    // v0252-qwen4-8sdfq8: WHIRL_DENSE_FQ8 is in the snapshot (Model::load parses it with ops::denseFq8Mode)
+    ISO_CHECK(EnvSnapshot::fromValues({{"DENSE_FQ8", std::string("1")}}).get("DENSE_FQ8") == std::string("1"));
+    ISO_CHECK(!EnvSnapshot::fromValues({}).dense_fq8);
 }
 
 // arch025-N6 (lane 1 leg 11): whirl::envGet / envFlag are config.settings' functions (one definition), and they read

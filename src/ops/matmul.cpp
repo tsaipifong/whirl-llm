@@ -220,6 +220,33 @@ int gdnFq8Mode(const char* v) {
     return s == "0" ? 0 : (s == "c2" || s == "1") ? 1 : s == "t2" ? 2 : s == "c2g8" ? 3 : s == "t2g8" ? 4 : 5;
 }
 
+int denseFq8Mode(const char* v) {
+    if (v == nullptr || v[0] == 0) return -1;
+    const std::string s(v);
+    return s == "1" ? 5 : gdnFq8Mode(v);
+}
+
+namespace {
+// the gemmfq8 plan of slot s (1 c2, 2 t2) with its grouped-raster twin (grp) and the c2g8x schedule twin (x); f null when
+// the slot is out of range or the object lacks the slot kernel (the caller keeps its plan)
+GemmPlan fq8Plan(const MatShape& w, std::uint32_t n, int s, bool grp, bool x, const kernels::MatmulKernels& k) {
+    GemmPlan p;
+    if (s <= 0 || static_cast<std::size_t>(s) > k.gemmfq8.size() || k.gemmfq8[static_cast<std::size_t>(s - 1)] == nullptr) return p;
+    const std::size_t si = static_cast<std::size_t>(s - 1);
+    const kernels::GemmCfg fc = kernels::kGemmFqCfgs[si];
+    p.kind = GemmKind::gemmfq;
+    // v0252-qwen4-gdnproj: the grouped-raster twin where asked for (same grid and bits)
+    const Function g8 = grp ? k.gemmfq8_grp[si] : nullptr;
+    p.f = g8 != nullptr ? g8 : k.gemmfq8[si];
+    // v0252-qwen4-8sfq8: the c2g8 schedule twin (same tile, grid and bits) where asked for
+    if (x && g8 != nullptr && si == 0 && k.gemmfq8_x != nullptr) p.f = k.gemmfq8_x;
+    p.grid = Dim3{static_cast<unsigned>((n + fc.bn - 1) / fc.bn), static_cast<unsigned>((w.nrows + fc.bm - 1) / fc.bm), 1};
+    p.block = D(fc.nth);
+    return p;
+}
+int fq8ModeSlot(int mode) { return mode == 1 || mode == 3 || mode == 5 ? 1 : mode == 2 || mode == 4 ? 2 : 0; }
+}  // namespace
+
 GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, const GemmFlags& f, const kernels::MatmulKernels& k) {
     const std::size_t t = ti(w.ty);
     const std::size_t G = kernels::kGemmCfgs.size();
@@ -251,19 +278,9 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     }
     // v0252-qwen4-gdnpf (GemmFlags::fq8): the gfx1151 fused-dequant Q8_0 GEMM (bitwise == dequant_f16_q8_0 + gemm_c<i>_f16
     // == every tuned Q8_0 choice: the same f16 weights in LDS, the same WMMA chain over k), any tuned choice replaced
-    if (f.fq8 > 0 && static_cast<std::size_t>(f.fq8) <= k.gemmfq8.size() && w.ty == GgmlType::q8_0 && !f.out_h16 && n >= f.fdq_min &&
-        w.ncols % 64 == 0 && k.gemmfq8[static_cast<std::size_t>(f.fq8 - 1)] != nullptr) {
-        const std::size_t si = static_cast<std::size_t>(f.fq8 - 1);
-        const kernels::GemmCfg fc = kernels::kGemmFqCfgs[si];
-        p.kind = GemmKind::gemmfq;
-        // v0252-qwen4-gdnproj: the grouped-raster twin where GemmFlags::fq8_grp asks for it (same grid and bits)
-        const Function g8 = f.fq8_grp ? k.gemmfq8_grp[si] : nullptr;
-        p.f = g8 != nullptr ? g8 : k.gemmfq8[si];
-        // v0252-qwen4-8sfq8: the c2g8 schedule twin (same tile, grid and bits) where GemmFlags::fq8_x asks for it
-        if (f.fq8_x && g8 != nullptr && si == 0 && k.gemmfq8_x != nullptr) p.f = k.gemmfq8_x;
-        p.grid = Dim3{static_cast<unsigned>((n + fc.bn - 1) / fc.bn), static_cast<unsigned>((w.nrows + fc.bm - 1) / fc.bm), 1};
-        p.block = D(fc.nth);
-        return p;
+    if (f.fq8 > 0 && w.ty == GgmlType::q8_0 && !f.out_h16 && n >= f.fdq_min && w.ncols % 64 == 0) {
+        const GemmPlan q = fq8Plan(w, n, f.fq8, f.fq8_grp, f.fq8_x, k);
+        if (q.f != nullptr) return q;
     }
     std::uint32_t choice = precise_rows && !w4s ? precChoice(w, n, tuned, f, k) : tuned;
     if (w4s && (choice < G || choice >= 2 * G)) choice = static_cast<std::uint32_t>(G + (choice < G ? choice : 0));
@@ -307,6 +324,14 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
         p.grid = Dim3{static_cast<unsigned>((n + fc.bn - 1) / fc.bn), static_cast<unsigned>((w.nrows + fc.bm - 1) / fc.bm), 1};
         p.block = D(fc.nth);
         return p;
+    }
+    // v0252-qwen4-8sdfq8 (PLAN V1-174, GemmFlags::fq8_dense): a Q8_0 dequant choice -> the fused-dequant gemmfq8 of the mode
+    // (bitwise == dequant_f16_q8_0 + gemm_c<i>_f16 / gemmh_f16: the same f16 weights in LDS, the same WMMA chain over k)
+    // round 3: only the shapes that won inside the forward (GemmFlags::fq8_dense_kmin / fq8_dense_rmin)
+    if (f.fq8_dense > 0 && choice >= G && w.ty == GgmlType::q8_0 && !f.out_h16 && !w4s && n >= f.fdq_min && w.ncols % 64 == 0 &&
+        (w.ncols >= f.fq8_dense_kmin || w.nrows >= f.fq8_dense_rmin)) {
+        const GemmPlan q = fq8Plan(w, n, fq8ModeSlot(f.fq8_dense), f.fq8_dense >= 3, f.fq8_dense == 5, k);
+        if (q.f != nullptr) return q;
     }
     std::uint64_t wrb = w.row_bytes;
     GgmlType wty = w.ty;

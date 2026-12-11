@@ -2870,6 +2870,7 @@ void testEnvSnapshot() {
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
                                      "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
+                                     "DENSE_FQ8",  // v0252-qwen4-8sdfq8: Model::load -> ops::denseFq8Mode (ops testOpsGemmFq8Dense)
                                      "QSA_SPARSE",  // v0252-qwen4-sparse: Model::load -> q4load::ctxCap (model qwen4_qsa 8d ctxCap keeps the request)
                                      "MOEP_MIXED",  // v0252-qwen4-prefill: tune.cpp numericsTarget -> Target::moe_mxfp4_some (unit testMoepDefault)
                                      "HC_TUNE",  // v0252-qwen4-prefill: Model::hcTuneMats (tune of the HC mixer GEMMs; GPU load only)
@@ -3668,6 +3669,7 @@ void testPlanVsLoadOrTune() {
         {"FAST_KVQ8H", "loader.cpp Model::load -> numerics::fastKvQ8hMoe -> KvCaps::fast_q8h_moe: fast MoE KV format q8h instead of q4 at load (v0252-8sq4), no numerics flag"},
         {"QSA_SPARSE", "loader.cpp Model::load -> q4load::ctxCap and qwen35/forward/qsa.cpp qsaSparseReady: qwen4exp block-sparse QSA past 2051 tokens (v0252-qwen4-sparse), no numerics flag"},
         {"GEMM_TAIL", "loader.cpp Model::load -> config::gemmTailEnv -> Context::gemm_tail: the f16 GEMM token-tail split (ops::planGemmF16), class f16_gemm = same bits, no numerics flag (v0252-pp2k2)"},
+        {"DENSE_FQ8", "loader.cpp Model::load -> ops::denseFq8Mode -> Context::dense_fq8: the dense Q8_0 dequant plans on the fused-dequant gemmfq8 (ops::chooseGemmF16, GemmFlags::fq8_dense), class f16_gemm = same bits, no numerics flag (v0252-qwen4-8sdfq8)"},
         {"MOEP_MIXED", "tune.cpp numericsTarget -> Target::moe_mxfp4_some: the 8060S moep prefill defaults on a mixed-expert file (v0252-qwen4-prefill), a Target input, no numerics flag"},
         {"HC_TUNE", "loader.cpp Model::hcTuneMats: the HC mixer GEMMs in the prefill GEMM tune (v0252-qwen4-prefill); every tune choice computes the same bits, no numerics flag"},
         {"PLE_THREADS", "loader.cpp Model::load -> ngram::TableSource: host threads of a qwen4exp prefill's n-gram row fetch (v0252-qwen4-pleov); same bits, no numerics flag"},
