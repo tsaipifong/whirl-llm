@@ -459,4 +459,708 @@ gdn_sx_scan(const _Float16 * __restrict__ Qh, const _Float16 * __restrict__ Kh, 
 #pragma unroll
         for (int e = 0; e < 8; ++e) s_out[(it * 16 + 2 * e + rh) * 128 + col] = S[it][e];
 }
+
+// v0252-qwen4-8sgdnsc (PLAN V1-174): gdn_sx_scan with the 128 value columns of a head split over NG = 8 / NW workgroups
+// (grid H x NG, NW waves each; WHIRL_GDN_SCSPLIT = NG). gdn_sx_scan_cg_body is gdn_sx_scan's body (generated from it by
+// scratch/qwen4_8sgdnsc/kcheck/mk_v2.py) with only these changes: wave w of column group g = blockIdx.y owns state columns
+// [16 (g NW + w), +16); the k / q / T' / P staging loops stride NW * 32 threads; red[] has NW + 1 columns; PF = false
+// loads chunk ch's k / q / T' / P / gates at the chunk start instead of prefetching chunk ch + 1 into registers during
+// chunk ch (the register prefetch costs 4 KB of promoted LDS and 40 more spilled VGPRs at NW = 4); below 8 waves the
+// k^T rows are unpadded (STK = 32 halves, not 40) so that the LDS is <= 32 KB (4 blocks per WGP instead of 3: the
+// 64 blocks of NG = 2 all resident). Data movement only: every column runs gdn_sx_scan's exact WMMA chain, f16
+// conversions and fmaf order (S[:, j] only depends on v[j] and the shared k / q / T' / P / gates), so out and state are
+// bitwise gdn_sx_scan's (kt: gdn_sx_scan_c* == gdn_sx_scan). The fused output norm (on_z) needs all 128 columns of a
+// row: the split kernels must get on_z = nullptr (WHIRL always passes it; the branch stays because removing it made the
+// scan spill ~460 instead of ~300 VGPRs, as GDN-8S tier 0 saw). Every block stages the whole chunk (as avalon's
+// gdn_tc2_scan value tiles), so the LDS does not shrink with NG.
+// Resources (HIP 7.2, -Rpass-analysis=kernel-resource-usage): gdn_sx_scan 288 spilled VGPRs, LDS 38272 B; c1 307 / 38272;
+// c2 304 / 31616 (4 blocks per WGP); c4 314 / 31360; c8 311 / 31232 (c4 / c8: 128 / 256 blocks > the 80 resident).
+#define GDN_SX_STK(NW) ((NW) == 8 ? GDN_SX_CL + 8 : GDN_SX_CL)
+template <int NW, bool PF>
+static __device__ __forceinline__ void
+gdn_sx_scan_cg_body(const _Float16 * __restrict__ Qh, const _Float16 * __restrict__ Kh, const _Float16 * __restrict__ Vh,
+        const float * __restrict__ curr_state, float * __restrict__ dst, float * __restrict__ state,
+        const _Float16 * __restrict__ Tb, const _Float16 * __restrict__ Pb, const float2 * __restrict__ Gb,
+        const int H, const int Hk, const int n_tokens, const int nch, const float scale,
+        const float * __restrict__ on_w, const float * __restrict__ on_z, float * __restrict__ on_out, uint16_t * __restrict__ on_out16,
+        const float on_eps, const bool on_silu,
+        _Float16 * Qs, _Float16 * Ks, _Float16 * KTs, _Float16 * Ts, _Float16 * Ps, float2 * Gs, float (*red)[NW + 1]) {
+    constexpr int CL = GDN_SX_CL;
+    constexpr int NT  = CL / 16;
+    constexpr int SQ  = 136;
+    constexpr int ST  = CL + 8;
+    constexpr int STK = GDN_SX_STK(NW);  // row stride of k^T: unpadded below 8 waves (LDS <= 32 KB, see GDN_SX_STK)
+    constexpr int NTH = NW * 32;
+    constexpr int NQK = CL * 32 / NTH;            // 4-half groups of q (and of k) per thread per chunk
+    constexpr int NTP = 2 * CL * CL / 8 / NTH;         // uint4 of T'/P per thread per chunk
+    static_assert(NTP * NTH == 2 * CL * CL / 8 && NQK * NTH == CL * 32, "staging must divide evenly");
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int hk = h % Hk;
+    const int cl = lane & 15, rh = lane >> 4, col = (blockIdx.y * NW + wave) * 16 + cl;
+
+    const float * s_in = curr_state + (int64_t) h * 128 * 128;
+    gdnc_v8f S[8];
+#pragma unroll
+    for (int it = 0; it < 8; ++it)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) S[it][e] = s_in[(it * 16 + 2 * e + rh) * 128 + col];
+
+    const _Float16 * kh = Kh + (int64_t) hk * n_tokens * 128;   // prep's fp16 rows: normalized q / k, v
+    const _Float16 * qh = Qh + (int64_t) hk * n_tokens * 128;
+    const _Float16 * vh = Vh + (int64_t) h * n_tokens * 128 + col;
+
+    uint2 pk[NQK], pq[NQK];
+    uint4  ptp[NTP];
+    float2 pg = make_float2(0.0f, 0.0f);
+    float  pv[NT][8];
+    float  pz[NT][8];   // fused output norm: the gate z of this lane's rows / column, prefetched with v
+    const float * zh = on_z ? on_z + (int64_t) h * 128 + col : nullptr;
+    auto prefetch = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int j = 0; j < NQK; ++j) {
+            const int idx = tid + NTH * j, r = idx >> 5, i = (idx & 31) * 4;
+            const int64_t o = (int64_t) min(t0 + r, n_tokens - 1) * 128 + i;
+            pk[j] = *(const uint2 *) (kh + o);
+            pq[j] = *(const uint2 *) (qh + o);
+        }
+        const _Float16 * Tp = Tb + ((int64_t) h * nch + ch) * CL * CL;
+        const _Float16 * Pp = Pb + ((int64_t) h * nch + ch) * CL * CL;
+#pragma unroll
+        for (int j = 0; j < NTP; ++j) {
+            // 2 CL^2 / 8 is a multiple of 256 for CL = 32 / 64: no guard (a divergent guard forces vmcnt(0) at the join)
+            const int idx = tid + NTH * j;
+            const int w = idx % (CL * CL / 8);
+            ptp[j] = *(const uint4 *) ((idx < CL * CL / 8 ? Tp : Pp) + w * 8);
+        }
+        pg = Gb[((int64_t) h * nch + ch) * CL + (tid % CL)];
+    };
+    // v / z of a chunk: issued right after the previous chunk consumed its own (one register copy each)
+    auto prefetch_v = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pv[rt][e] = (float) vh[(int64_t) min(t0 + rt * 16 + 2 * e + rh, n_tokens - 1) * 128];
+    };
+    auto prefetch_z = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pz[rt][e] = zh[(int64_t) min(t0 + rt * 16 + 2 * e + rh, n_tokens - 1) * H * 128];
+    };
+    if (PF) prefetch(0);
+    prefetch_v(0);
+    if (zh) prefetch_z(0);
+
+    for (int ch = 0; ch < nch; ++ch) {
+        const int t0 = ch * CL;
+        __syncthreads();
+        if (!PF) prefetch(ch);  // no register copy across the compute: load the chunk here, store it below
+#pragma unroll
+        for (int j = 0; j < NQK; ++j) {
+            const int idx = tid + NTH * j, r = idx >> 5, i = (idx & 31) * 4;
+            *(uint2 *) (Ks + r * SQ + i) = pk[j];
+            *(uint2 *) (Qs + r * SQ + i) = pq[j];
+            _Float16 kk4[4];
+            __builtin_memcpy(kk4, &pk[j], 8);
+            KTs[(i + 0) * STK + r] = kk4[0]; KTs[(i + 1) * STK + r] = kk4[1];
+            KTs[(i + 2) * STK + r] = kk4[2]; KTs[(i + 3) * STK + r] = kk4[3];
+        }
+#pragma unroll
+        for (int j = 0; j < NTP; ++j) {
+            const int idx = tid + NTH * j;
+            const int w = idx % (CL * CL / 8), r = w / (CL / 8), c8 = (w % (CL / 8)) * 8;
+            *(uint4 *) ((idx < CL * CL / 8 ? Ts : Ps) + r * ST + c8) = ptp[j];
+        }
+        if (tid < CL) Gs[tid] = pg;
+        __syncthreads();
+        // unconditional (clamped): a branch here makes the compiler drain the prefetch before the compute
+        if (PF) prefetch(min(ch + 1, nch - 1));
+
+        // K S0, Q S0
+        gdnc_v8f ks[NT], qs[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) { ks[rt] = gdnc_v8f{}; qs[rt] = gdnc_v8f{}; }
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const gdnc_v16h sb = gdnc_acc_to_frag(S[it], lane);
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt) {
+                ks[rt] = GDNC_WMMA(gdnc_frag(Ks, SQ, rt * 16, it * 16, lane), sb, ks[rt]);
+                qs[rt] = GDNC_WMMA(gdnc_frag(Qs, SQ, rt * 16, it * 16, lane), sb, qs[rt]);
+            }
+        }
+        // U = T' (V - diag(e^G) K S0)
+        gdnc_v16h YB[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f y;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) y[e] = fmaf(-Gs[rt * 16 + 2 * e + rh].x, ks[rt][e], pv[rt][e]);
+            YB[rt] = gdnc_acc_to_frag(y, lane);
+        }
+        prefetch_v(min(ch + 1, nch - 1));
+        gdnc_v8f U[NT];
+        gdnc_v16h UB[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f u = {};
+#pragma unroll
+            for (int st = 0; st <= rt; ++st) u = GDNC_WMMA(gdnc_frag(Ts, ST, rt * 16, st * 16, lane), YB[st], u);
+            U[rt]  = u;
+            UB[rt] = gdnc_acc_to_frag(u, lane);
+        }
+        // S1 = e^{G_L} S0 + K^T diag(e^{G_L - G}) U
+        gdnc_v16h UB2[NT];
+#pragma unroll
+        for (int st = 0; st < NT; ++st) {
+            gdnc_v8f u;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) u[e] = U[st][e] * Gs[st * 16 + 2 * e + rh].y;
+            UB2[st] = gdnc_acc_to_frag(u, lane);
+        }
+        const float eGL = Gs[CL - 1].x;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            gdnc_v8f acc;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = S[it][e] * eGL;
+#pragma unroll
+            for (int st = 0; st < NT; ++st) acc = GDNC_WMMA(gdnc_frag(KTs, STK, it * 16, st * 16, lane), UB2[st], acc);
+            S[it] = acc;
+        }
+        // O = scale diag(e^G) Q S0 + P U
+        gdnc_v8f O[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f o;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) o[e] = qs[rt][e] * (Gs[rt * 16 + 2 * e + rh].x * scale);
+#pragma unroll
+            for (int st = 0; st <= rt; ++st) o = GDNC_WMMA(gdnc_frag(Ps, ST, rt * 16, st * 16, lane), UB[st], o);
+            O[rt] = o;
+        }
+        if (on_z == nullptr) {
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int t = t0 + rt * 16 + 2 * e + rh;
+                    if (t < n_tokens) dst[((int64_t) t * H + h) * 128 + col] = O[rt][e];
+                }
+        } else {
+            // fused gated RMS norm (rms_rows_f32<1/2>): v = rsqrt(mean(o^2) + eps) * o * w * sigmoid(z), or silu(z) * ...
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float p = O[rt][e] * O[rt][e];
+                    p += __shfl_xor(p, 1, 32); p += __shfl_xor(p, 2, 32); p += __shfl_xor(p, 4, 32); p += __shfl_xor(p, 8, 32);
+                    if (cl == 0) red[rt * 16 + 2 * e + rh][wave] = p;
+                }
+            __syncthreads();
+            const float wc = on_w[col];
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r = rt * 16 + 2 * e + rh, t = t0 + r;
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int w8 = 0; w8 < NW; ++w8) ss += red[r][w8];
+                    if (t < n_tokens) {
+                        const int64_t oi = ((int64_t) t * H + h) * 128 + col;
+                        const float sc = rsqrtf(ss / 128.0f + on_eps);
+                        const float t  = sc * O[rt][e] * wc;
+                        const float v  = on_silu ? ggml_cuda_op_silu_single(pz[rt][e]) * t : t * (1.0f / (1.0f + expf(-pz[rt][e])));
+                        if (on_out) on_out[oi] = v;
+                        if (on_out16) on_out16[oi] = ggml_cuda_f32_to_bf16_rne(v);
+                    }
+                }
+            prefetch_z(min(ch + 1, nch - 1));
+        }
+    }
+
+    float * s_out = state + (int64_t) h * 128 * 128;
+#pragma unroll
+    for (int it = 0; it < 8; ++it)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s_out[(it * 16 + 2 * e + rh) * 128 + col] = S[it][e];
+}
+
+// gdn_sx_scan_c<NG>: grid (H, NG), block 256 / NG; the same arguments as gdn_sx_scan (on_z must be nullptr)
+#define GDN_SX_SCAN_CG(NG, PF, SUF)                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256 / (NG), 6) gdn_sx_scan_c##NG##SUF(                                                   \
+        const _Float16 * __restrict__ Qh, const _Float16 * __restrict__ Kh, const _Float16 * __restrict__ Vh,                           \
+        const float * __restrict__ curr_state, float * __restrict__ dst, float * __restrict__ state, const _Float16 * __restrict__ Tb, \
+        const _Float16 * __restrict__ Pb, const float2 * __restrict__ Gb, const int H, const int Hk, const int n_tokens, const int nch, \
+        const float scale, const float * __restrict__ on_w, const float * __restrict__ on_z, float * __restrict__ on_out,              \
+        uint16_t * __restrict__ on_out16, const float on_eps, const bool on_silu) {                                                     \
+        __shared__ __align__(16) _Float16 Qs[GDN_SX_CL * 136];                                                                          \
+        __shared__ __align__(16) _Float16 Ks[GDN_SX_CL * 136];                                                                          \
+        __shared__ __align__(16) _Float16 KTs[128 * GDN_SX_STK(8 / (NG))];                                                             \
+        __shared__ __align__(16) _Float16 Ts[GDN_SX_CL * (GDN_SX_CL + 8)];                                                              \
+        __shared__ __align__(16) _Float16 Ps[GDN_SX_CL * (GDN_SX_CL + 8)];                                                              \
+        __shared__ float2 Gs[GDN_SX_CL];                                                                                                \
+        __shared__ float red[GDN_SX_CL][8 / (NG) + 1];                                                                                  \
+        gdn_sx_scan_cg_body<8 / (NG), PF>(Qh, Kh, Vh, curr_state, dst, state, Tb, Pb, Gb, H, Hk, n_tokens, nch, scale, on_w, on_z, on_out,  \
+                                      on_out16, on_eps, on_silu, Qs, Ks, KTs, Ts, Ps, Gs, red);                                         \
+    }
+GDN_SX_SCAN_CG(1, true, )
+GDN_SX_SCAN_CG(2, false, )
+GDN_SX_SCAN_CG(4, false, )
+GDN_SX_SCAN_CG(8, false, )
+#undef GDN_SX_SCAN_CG
+
+// v0252-qwen4-8sgdnsc round 2 (PLAN V1-174): gdn_sx_scan with fewer spilled VGPRs, generated from gdn_sx_scan's source by
+// scratch/qwen4_8sgdnsc/kcheck/mk_r2.py; data movement and address arithmetic only (the same WMMA chain, f16 conversions
+// and fmaf order per output, so out and state are bitwise gdn_sx_scan's: kt gdn_sx_scan_r* == gdn_sx_scan). Same grid,
+// block and arguments. Probe (HIP 7.2, ISA of gdn_sx_scan): the 64 final-state store addresses were computed with the
+// prologue's state loads and kept live through the whole chunk loop (49 x 64-bit spills in the prologue, 64 reloads at
+// the end), and the fused norm's z prefetch kept 16 loop-carried registers although WHIRL passes on_z = nullptr.
+//   gdn_sx_scan_r  (WHIRL_GDN_SCSPLIT=r):  the state store addresses recomputed after the loop from an opaque lane index;
+//                  z loaded inside the on_z branch. Spill 288 -> 112 VGPRs, in-loop scratch 1364 -> 1008 B per lane per chunk.
+//   gdn_sx_scan_rv (WHIRL_GDN_SCSPLIT=rv): r plus k / q / T' / P / gates and v loaded at the start of their chunk instead of
+//                  prefetched one chunk ahead in registers, dst addresses per chunk. Spill 100, in-loop 792 B (more
+//                  exposed load latency: the screen decides between r and rv).
+extern "C" __global__ void __launch_bounds__(256, 6)
+gdn_sx_scan_r(const _Float16 * __restrict__ Qh, const _Float16 * __restrict__ Kh, const _Float16 * __restrict__ Vh,
+        const float * __restrict__ curr_state, float * __restrict__ dst, float * __restrict__ state,
+        const _Float16 * __restrict__ Tb, const _Float16 * __restrict__ Pb, const float2 * __restrict__ Gb,
+        const int H, const int Hk, const int n_tokens, const int nch, const float scale,
+        const float * __restrict__ on_w, const float * __restrict__ on_z, float * __restrict__ on_out, uint16_t * __restrict__ on_out16,
+        const float on_eps, const bool on_silu) {
+    constexpr int CL = GDN_SX_CL;
+    constexpr int NT  = CL / 16;
+    constexpr int SQ  = 136;
+    constexpr int ST  = CL + 8;
+    constexpr int NQK = CL * 32 / 256;            // 4-half groups of q (and of k) per thread per chunk
+    constexpr int NTP = 2 * CL * CL / 8 / 256;         // uint4 of T'/P per thread per chunk
+    static_assert(NTP * 256 == 2 * CL * CL / 8, "T'/P staging must divide evenly");
+    __shared__ __align__(16) _Float16 Qs[CL * SQ];
+    __shared__ __align__(16) _Float16 Ks[CL * SQ];
+    __shared__ __align__(16) _Float16 KTs[128 * ST];
+    __shared__ __align__(16) _Float16 Ts[CL * ST];
+    __shared__ __align__(16) _Float16 Ps[CL * ST];
+    __shared__ float2 Gs[CL];
+    __shared__ float  red[CL][9];   // fused gated norm: per-row partial sums of squares of the 8 waves
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int hk = h % Hk;
+    const int cl = lane & 15, rh = lane >> 4, col = wave * 16 + cl;
+
+    const float * s_in = curr_state + (int64_t) h * 128 * 128;
+    gdnc_v8f S[8];
+#pragma unroll
+    for (int it = 0; it < 8; ++it)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) S[it][e] = s_in[(it * 16 + 2 * e + rh) * 128 + col];
+
+    const _Float16 * kh = Kh + (int64_t) hk * n_tokens * 128;   // prep's fp16 rows: normalized q / k, v
+    const _Float16 * qh = Qh + (int64_t) hk * n_tokens * 128;
+    const _Float16 * vh = Vh + (int64_t) h * n_tokens * 128 + col;
+
+    uint2 pk[NQK], pq[NQK];
+    uint4  ptp[NTP];
+    float2 pg = make_float2(0.0f, 0.0f);
+    float  pv[NT][8];
+    float  pz[NT][8];   // fused output norm: the gate z of this lane's rows / column, prefetched with v
+    const float * zh = on_z ? on_z + (int64_t) h * 128 + col : nullptr;
+    auto prefetch = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int j = 0; j < NQK; ++j) {
+            const int idx = tid + 256 * j, r = idx >> 5, i = (idx & 31) * 4;
+            const int64_t o = (int64_t) min(t0 + r, n_tokens - 1) * 128 + i;
+            pk[j] = *(const uint2 *) (kh + o);
+            pq[j] = *(const uint2 *) (qh + o);
+        }
+        const _Float16 * Tp = Tb + ((int64_t) h * nch + ch) * CL * CL;
+        const _Float16 * Pp = Pb + ((int64_t) h * nch + ch) * CL * CL;
+#pragma unroll
+        for (int j = 0; j < NTP; ++j) {
+            // 2 CL^2 / 8 is a multiple of 256 for CL = 32 / 64: no guard (a divergent guard forces vmcnt(0) at the join)
+            const int idx = tid + 256 * j;
+            const int w = idx % (CL * CL / 8);
+            ptp[j] = *(const uint4 *) ((idx < CL * CL / 8 ? Tp : Pp) + w * 8);
+        }
+        pg = Gb[((int64_t) h * nch + ch) * CL + (tid % CL)];
+    };
+    // v / z of a chunk: issued right after the previous chunk consumed its own (one register copy each)
+    auto prefetch_v = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pv[rt][e] = (float) vh[(int64_t) min(t0 + rt * 16 + 2 * e + rh, n_tokens - 1) * 128];
+    };
+    auto prefetch_z = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pz[rt][e] = zh[(int64_t) min(t0 + rt * 16 + 2 * e + rh, n_tokens - 1) * H * 128];
+    };
+    prefetch(0);
+    prefetch_v(0);
+
+    for (int ch = 0; ch < nch; ++ch) {
+        const int t0 = ch * CL;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < NQK; ++j) {
+            const int idx = tid + 256 * j, r = idx >> 5, i = (idx & 31) * 4;
+            *(uint2 *) (Ks + r * SQ + i) = pk[j];
+            *(uint2 *) (Qs + r * SQ + i) = pq[j];
+            _Float16 kk4[4];
+            __builtin_memcpy(kk4, &pk[j], 8);
+            KTs[(i + 0) * ST + r] = kk4[0]; KTs[(i + 1) * ST + r] = kk4[1];
+            KTs[(i + 2) * ST + r] = kk4[2]; KTs[(i + 3) * ST + r] = kk4[3];
+        }
+#pragma unroll
+        for (int j = 0; j < NTP; ++j) {
+            const int idx = tid + 256 * j;
+            const int w = idx % (CL * CL / 8), r = w / (CL / 8), c8 = (w % (CL / 8)) * 8;
+            *(uint4 *) ((idx < CL * CL / 8 ? Ts : Ps) + r * ST + c8) = ptp[j];
+        }
+        if (tid < CL) Gs[tid] = pg;
+        __syncthreads();
+        // unconditional (clamped): a branch here makes the compiler drain the prefetch before the compute
+        prefetch(min(ch + 1, nch - 1));
+
+        // K S0, Q S0
+        gdnc_v8f ks[NT], qs[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) { ks[rt] = gdnc_v8f{}; qs[rt] = gdnc_v8f{}; }
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const gdnc_v16h sb = gdnc_acc_to_frag(S[it], lane);
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt) {
+                ks[rt] = GDNC_WMMA(gdnc_frag(Ks, SQ, rt * 16, it * 16, lane), sb, ks[rt]);
+                qs[rt] = GDNC_WMMA(gdnc_frag(Qs, SQ, rt * 16, it * 16, lane), sb, qs[rt]);
+            }
+        }
+        // U = T' (V - diag(e^G) K S0)
+        gdnc_v16h YB[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f y;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) y[e] = fmaf(-Gs[rt * 16 + 2 * e + rh].x, ks[rt][e], pv[rt][e]);
+            YB[rt] = gdnc_acc_to_frag(y, lane);
+        }
+        prefetch_v(min(ch + 1, nch - 1));
+        gdnc_v8f U[NT];
+        gdnc_v16h UB[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f u = {};
+#pragma unroll
+            for (int st = 0; st <= rt; ++st) u = GDNC_WMMA(gdnc_frag(Ts, ST, rt * 16, st * 16, lane), YB[st], u);
+            U[rt]  = u;
+            UB[rt] = gdnc_acc_to_frag(u, lane);
+        }
+        // S1 = e^{G_L} S0 + K^T diag(e^{G_L - G}) U
+        gdnc_v16h UB2[NT];
+#pragma unroll
+        for (int st = 0; st < NT; ++st) {
+            gdnc_v8f u;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) u[e] = U[st][e] * Gs[st * 16 + 2 * e + rh].y;
+            UB2[st] = gdnc_acc_to_frag(u, lane);
+        }
+        const float eGL = Gs[CL - 1].x;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            gdnc_v8f acc;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = S[it][e] * eGL;
+#pragma unroll
+            for (int st = 0; st < NT; ++st) acc = GDNC_WMMA(gdnc_frag(KTs, ST, it * 16, st * 16, lane), UB2[st], acc);
+            S[it] = acc;
+        }
+        // O = scale diag(e^G) Q S0 + P U
+        gdnc_v8f O[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f o;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) o[e] = qs[rt][e] * (Gs[rt * 16 + 2 * e + rh].x * scale);
+#pragma unroll
+            for (int st = 0; st <= rt; ++st) o = GDNC_WMMA(gdnc_frag(Ps, ST, rt * 16, st * 16, lane), UB[st], o);
+            O[rt] = o;
+        }
+        if (on_z == nullptr) {
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int t = t0 + rt * 16 + 2 * e + rh;
+                    if (t < n_tokens) dst[((int64_t) t * H + h) * 128 + col] = O[rt][e];
+                }
+        } else {
+            // fused gated RMS norm (rms_rows_f32<1/2>): v = rsqrt(mean(o^2) + eps) * o * w * sigmoid(z), or silu(z) * ...
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float p = O[rt][e] * O[rt][e];
+                    p += __shfl_xor(p, 1, 32); p += __shfl_xor(p, 2, 32); p += __shfl_xor(p, 4, 32); p += __shfl_xor(p, 8, 32);
+                    if (cl == 0) red[rt * 16 + 2 * e + rh][wave] = p;
+                }
+            __syncthreads();
+            prefetch_z(ch);
+            const float wc = on_w[col];
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r = rt * 16 + 2 * e + rh, t = t0 + r;
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int w8 = 0; w8 < 8; ++w8) ss += red[r][w8];
+                    if (t < n_tokens) {
+                        const int64_t oi = ((int64_t) t * H + h) * 128 + col;
+                        const float sc = rsqrtf(ss / 128.0f + on_eps);
+                        const float t  = sc * O[rt][e] * wc;
+                        const float v  = on_silu ? ggml_cuda_op_silu_single(pz[rt][e]) * t : t * (1.0f / (1.0f + expf(-pz[rt][e])));
+                        if (on_out) on_out[oi] = v;
+                        if (on_out16) on_out16[oi] = ggml_cuda_f32_to_bf16_rne(v);
+                    }
+                }
+        }
+    }
+
+    float * s_out = state + (int64_t) h * 128 * 128;
+    // round 2: an opaque copy of the lane's column / half so that the 64 store addresses are computed here, not kept
+    // live (and spilled) from the state load before the loop
+    int col_e = col, rh_e = rh;
+    asm volatile("" : "+v"(col_e), "+v"(rh_e));
+#pragma unroll
+    for (int it = 0; it < 8; ++it)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s_out[(it * 16 + 2 * e + rh_e) * 128 + col_e] = S[it][e];
+}
+
+extern "C" __global__ void __launch_bounds__(256, 6)
+gdn_sx_scan_rv(const _Float16 * __restrict__ Qh, const _Float16 * __restrict__ Kh, const _Float16 * __restrict__ Vh,
+        const float * __restrict__ curr_state, float * __restrict__ dst, float * __restrict__ state,
+        const _Float16 * __restrict__ Tb, const _Float16 * __restrict__ Pb, const float2 * __restrict__ Gb,
+        const int H, const int Hk, const int n_tokens, const int nch, const float scale,
+        const float * __restrict__ on_w, const float * __restrict__ on_z, float * __restrict__ on_out, uint16_t * __restrict__ on_out16,
+        const float on_eps, const bool on_silu) {
+    constexpr int CL = GDN_SX_CL;
+    constexpr int NT  = CL / 16;
+    constexpr int SQ  = 136;
+    constexpr int ST  = CL + 8;
+    constexpr int NQK = CL * 32 / 256;            // 4-half groups of q (and of k) per thread per chunk
+    constexpr int NTP = 2 * CL * CL / 8 / 256;         // uint4 of T'/P per thread per chunk
+    static_assert(NTP * 256 == 2 * CL * CL / 8, "T'/P staging must divide evenly");
+    __shared__ __align__(16) _Float16 Qs[CL * SQ];
+    __shared__ __align__(16) _Float16 Ks[CL * SQ];
+    __shared__ __align__(16) _Float16 KTs[128 * ST];
+    __shared__ __align__(16) _Float16 Ts[CL * ST];
+    __shared__ __align__(16) _Float16 Ps[CL * ST];
+    __shared__ float2 Gs[CL];
+    __shared__ float  red[CL][9];   // fused gated norm: per-row partial sums of squares of the 8 waves
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int hk = h % Hk;
+    const int cl = lane & 15, rh = lane >> 4, col = wave * 16 + cl;
+
+    const float * s_in = curr_state + (int64_t) h * 128 * 128;
+    gdnc_v8f S[8];
+#pragma unroll
+    for (int it = 0; it < 8; ++it)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) S[it][e] = s_in[(it * 16 + 2 * e + rh) * 128 + col];
+
+    const _Float16 * kh = Kh + (int64_t) hk * n_tokens * 128;   // prep's fp16 rows: normalized q / k, v
+    const _Float16 * qh = Qh + (int64_t) hk * n_tokens * 128;
+    const _Float16 * vh = Vh + (int64_t) h * n_tokens * 128 + col;
+
+    uint2 pk[NQK], pq[NQK];
+    uint4  ptp[NTP];
+    float2 pg = make_float2(0.0f, 0.0f);
+    float  pv[NT][8];
+    float  pz[NT][8];   // fused output norm: the gate z of this lane's rows / column, prefetched with v
+    const float * zh = on_z ? on_z + (int64_t) h * 128 + col : nullptr;
+    auto prefetch = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int j = 0; j < NQK; ++j) {
+            const int idx = tid + 256 * j, r = idx >> 5, i = (idx & 31) * 4;
+            const int64_t o = (int64_t) min(t0 + r, n_tokens - 1) * 128 + i;
+            pk[j] = *(const uint2 *) (kh + o);
+            pq[j] = *(const uint2 *) (qh + o);
+        }
+        const _Float16 * Tp = Tb + ((int64_t) h * nch + ch) * CL * CL;
+        const _Float16 * Pp = Pb + ((int64_t) h * nch + ch) * CL * CL;
+#pragma unroll
+        for (int j = 0; j < NTP; ++j) {
+            // 2 CL^2 / 8 is a multiple of 256 for CL = 32 / 64: no guard (a divergent guard forces vmcnt(0) at the join)
+            const int idx = tid + 256 * j;
+            const int w = idx % (CL * CL / 8);
+            ptp[j] = *(const uint4 *) ((idx < CL * CL / 8 ? Tp : Pp) + w * 8);
+        }
+        pg = Gb[((int64_t) h * nch + ch) * CL + (tid % CL)];
+    };
+    // v / z of a chunk: issued right after the previous chunk consumed its own (one register copy each)
+    auto prefetch_v = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pv[rt][e] = (float) vh[(int64_t) min(t0 + rt * 16 + 2 * e + rh, n_tokens - 1) * 128];
+    };
+    auto prefetch_z = [&](const int ch) {
+        const int t0 = ch * CL;
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pz[rt][e] = zh[(int64_t) min(t0 + rt * 16 + 2 * e + rh, n_tokens - 1) * H * 128];
+    };
+
+    for (int ch = 0; ch < nch; ++ch) {
+        const int t0 = ch * CL;
+        int rh_c = rh, col_c = col;  // round 2 rv: dst addresses per chunk, not hoisted
+        asm volatile("" : "+v"(rh_c), "+v"(col_c));
+        __syncthreads();
+        prefetch(ch);  // round 2 rv: loaded at the chunk start, no loop-carried registers
+#pragma unroll
+        for (int j = 0; j < NQK; ++j) {
+            const int idx = tid + 256 * j, r = idx >> 5, i = (idx & 31) * 4;
+            *(uint2 *) (Ks + r * SQ + i) = pk[j];
+            *(uint2 *) (Qs + r * SQ + i) = pq[j];
+            _Float16 kk4[4];
+            __builtin_memcpy(kk4, &pk[j], 8);
+            KTs[(i + 0) * ST + r] = kk4[0]; KTs[(i + 1) * ST + r] = kk4[1];
+            KTs[(i + 2) * ST + r] = kk4[2]; KTs[(i + 3) * ST + r] = kk4[3];
+        }
+#pragma unroll
+        for (int j = 0; j < NTP; ++j) {
+            const int idx = tid + 256 * j;
+            const int w = idx % (CL * CL / 8), r = w / (CL / 8), c8 = (w % (CL / 8)) * 8;
+            *(uint4 *) ((idx < CL * CL / 8 ? Ts : Ps) + r * ST + c8) = ptp[j];
+        }
+        if (tid < CL) Gs[tid] = pg;
+        __syncthreads();
+
+        // K S0, Q S0
+        gdnc_v8f ks[NT], qs[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) { ks[rt] = gdnc_v8f{}; qs[rt] = gdnc_v8f{}; }
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const gdnc_v16h sb = gdnc_acc_to_frag(S[it], lane);
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt) {
+                ks[rt] = GDNC_WMMA(gdnc_frag(Ks, SQ, rt * 16, it * 16, lane), sb, ks[rt]);
+                qs[rt] = GDNC_WMMA(gdnc_frag(Qs, SQ, rt * 16, it * 16, lane), sb, qs[rt]);
+            }
+        }
+        prefetch_v(ch);  // round 2 rv: v of this chunk, no loop-carried registers
+        // U = T' (V - diag(e^G) K S0)
+        gdnc_v16h YB[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f y;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) y[e] = fmaf(-Gs[rt * 16 + 2 * e + rh].x, ks[rt][e], pv[rt][e]);
+            YB[rt] = gdnc_acc_to_frag(y, lane);
+        }
+        gdnc_v8f U[NT];
+        gdnc_v16h UB[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f u = {};
+#pragma unroll
+            for (int st = 0; st <= rt; ++st) u = GDNC_WMMA(gdnc_frag(Ts, ST, rt * 16, st * 16, lane), YB[st], u);
+            U[rt]  = u;
+            UB[rt] = gdnc_acc_to_frag(u, lane);
+        }
+        // S1 = e^{G_L} S0 + K^T diag(e^{G_L - G}) U
+        gdnc_v16h UB2[NT];
+#pragma unroll
+        for (int st = 0; st < NT; ++st) {
+            gdnc_v8f u;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) u[e] = U[st][e] * Gs[st * 16 + 2 * e + rh].y;
+            UB2[st] = gdnc_acc_to_frag(u, lane);
+        }
+        const float eGL = Gs[CL - 1].x;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            gdnc_v8f acc;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = S[it][e] * eGL;
+#pragma unroll
+            for (int st = 0; st < NT; ++st) acc = GDNC_WMMA(gdnc_frag(KTs, ST, it * 16, st * 16, lane), UB2[st], acc);
+            S[it] = acc;
+        }
+        // O = scale diag(e^G) Q S0 + P U
+        gdnc_v8f O[NT];
+#pragma unroll
+        for (int rt = 0; rt < NT; ++rt) {
+            gdnc_v8f o;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) o[e] = qs[rt][e] * (Gs[rt * 16 + 2 * e + rh].x * scale);
+#pragma unroll
+            for (int st = 0; st <= rt; ++st) o = GDNC_WMMA(gdnc_frag(Ps, ST, rt * 16, st * 16, lane), UB[st], o);
+            O[rt] = o;
+        }
+        if (on_z == nullptr) {
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int t = t0 + rt * 16 + 2 * e + rh_c;
+                    if (t < n_tokens) dst[((int64_t) t * H + h) * 128 + col_c] = O[rt][e];
+                }
+        } else {
+            // fused gated RMS norm (rms_rows_f32<1/2>): v = rsqrt(mean(o^2) + eps) * o * w * sigmoid(z), or silu(z) * ...
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float p = O[rt][e] * O[rt][e];
+                    p += __shfl_xor(p, 1, 32); p += __shfl_xor(p, 2, 32); p += __shfl_xor(p, 4, 32); p += __shfl_xor(p, 8, 32);
+                    if (cl == 0) red[rt * 16 + 2 * e + rh][wave] = p;
+                }
+            __syncthreads();
+            prefetch_z(ch);
+            const float wc = on_w[col];
+#pragma unroll
+            for (int rt = 0; rt < NT; ++rt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r = rt * 16 + 2 * e + rh, t = t0 + r;
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int w8 = 0; w8 < 8; ++w8) ss += red[r][w8];
+                    if (t < n_tokens) {
+                        const int64_t oi = ((int64_t) t * H + h) * 128 + col;
+                        const float sc = rsqrtf(ss / 128.0f + on_eps);
+                        const float t  = sc * O[rt][e] * wc;
+                        const float v  = on_silu ? ggml_cuda_op_silu_single(pz[rt][e]) * t : t * (1.0f / (1.0f + expf(-pz[rt][e])));
+                        if (on_out) on_out[oi] = v;
+                        if (on_out16) on_out16[oi] = ggml_cuda_f32_to_bf16_rne(v);
+                    }
+                }
+        }
+    }
+
+    float * s_out = state + (int64_t) h * 128 * 128;
+    // round 2: an opaque copy of the lane's column / half so that the 64 store addresses are computed here, not kept
+    // live (and spilled) from the state load before the loop
+    int col_e = col, rh_e = rh;
+    asm volatile("" : "+v"(col_e), "+v"(rh_e));
+#pragma unroll
+    for (int it = 0; it < 8; ++it)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s_out[(it * 16 + 2 * e + rh_e) * 128 + col_e] = S[it][e];
+}
+#undef GDN_SX_STK
+
 #undef GDNC_WMMA

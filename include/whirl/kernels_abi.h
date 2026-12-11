@@ -913,6 +913,13 @@ struct DeltaNetKernels {
     // v0252-qwen4-gdnpf c2: gdn_chunk_prep with a 2-way (not 8-way) LDS bank map in its B / M stages, bitwise equal
     // (gfx1151 object only, kernels/gfx1151/gdn_prep2.hip; opt-in WHIRL_GDN_PREP16, precise f32 chunk path)
     F gdn_chunk_prep_s16{}, gdn_chunk_prep_t{};  // c6 gdn_chunk_prep_t: q staged in LDS for Q K^T (bitwise), WHIRL_GDN_PREP16=2
+    // v0252-qwen4-8sgdnsc (PLAN V1-174): gdn_sx_scan with each head's 128 value columns split over NG workgroups (grid
+    // H x NG, 256 / NG threads; the same arguments, on_z = nullptr); bitwise gdn_sx_scan (gfx1151 object only,
+    // numerics flag gdn_scsplit = NG, WHIRL_GDN_SCSPLIT)
+    F gdn_sx_scan_c1{}, gdn_sx_scan_c2{}, gdn_sx_scan_c4{}, gdn_sx_scan_c8{};
+    // round 2: gdn_sx_scan with fewer spilled VGPRs (same grid / block / arguments, bitwise gdn_sx_scan; flag gdn_scsplit
+    // numerics::gdn_scsplit_r / _rv, WHIRL_GDN_SCSPLIT=r / rv)
+    F gdn_sx_scan_r{}, gdn_sx_scan_rv{};
     // v0252-e1s8 round 2: the select-mode twins of gdn_conv_l2 / gdn_abconv_<T> / gdn_step_norm (gfx1151 object only,
     // kernels/gfx1151/gdn_select.hip; Caps::gdn_select): launched only for a select verify (Context::gdnDecodeFns)
     PerType<F> gdn_abconv_sel{};

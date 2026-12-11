@@ -399,6 +399,67 @@ void testGdn(Ctx& c) {
                     c.rep.add(cmpExact("gdn_sx_scan run-to-run final state (bitwise)", s, s1));
                 }
             }
+            // v0252-qwen4-8sgdnsc (PLAN V1-174): gdn_sx_scan_c<NG> (grid H x NG, 256 / NG threads, value columns split over NG
+            // workgroups) == gdn_sx_scan, out and final state bitwise, on the prep output above (random q / k / v / gates) with
+            // H = 48 (this test's heads, R = 3) and H = 32 / Hk = 16 (the Qwen4-35B-A3B shape, R = 2: the same prep rows)
+            for (const unsigned Hs : {static_cast<unsigned>(kNv), 32u}) {
+                const std::size_t on = static_cast<std::size_t>(n) * Hs * 128, sn = static_cast<std::size_t>(Hs) * 128 * 128;
+                Buf rst(state0), rout(on * 4);
+                hip::launch(c.k.gdn_sx_scan, {Hs, 1, 1}, {256, 1, 1}, 0, c.s, Qh.p(), Kh.p(), Vh.p(), rst.p(), rout.p(), rst.p(), T.p(), P.p(),
+                            Gb.p(), static_cast<int>(Hs), kNk, n, n32, kScale, DevPtr{0}, DevPtr{0}, DevPtr{0}, DevPtr{0}, 0.0f, false);
+                c.sync();
+                const std::vector<float> ro = rout.down<float>(on), rs = rst.down<float>(sn);
+                for (const unsigned ng : {1u, 2u, 4u, 8u}) {
+                    const std::string nm = "gdn_sx_scan_c" + std::to_string(ng);
+                    const hip::Function f = c.fnOpt(nm.c_str());
+                    if (!f) {
+                        if (c.mod.arch() == hip::Arch::gfx1151) {
+                            Result r;
+                            r.kind = Kind::invariant;
+                            r.n = 1;
+                            r.name = nm + " in the gfx1151 code object";
+                            r.pass = false;
+                            r.mismatches = 1;
+                            r.note = "missing from the code object";
+                            c.rep.add(r);
+                        }
+                        continue;
+                    }
+                    Buf dst(state0), dout(on * 4);
+                    dout.fill(0x7f);
+                    hip::launch(f, {Hs, ng, 1}, {256 / ng, 1, 1}, 0, c.s, Qh.p(), Kh.p(), Vh.p(), dst.p(), dout.p(), dst.p(), T.p(), P.p(), Gb.p(),
+                                static_cast<int>(Hs), kNk, n, n32, kScale, DevPtr{0}, DevPtr{0}, DevPtr{0}, DevPtr{0}, 0.0f, false);
+                    c.sync();
+                    const std::string tag = " (H " + std::to_string(Hs) + ")";
+                    c.rep.add(cmpExact((nm + " out == gdn_sx_scan" + tag).c_str(), dout.down<float>(on), ro, Kind::invariant));
+                    c.rep.add(cmpExact((nm + " final state == gdn_sx_scan" + tag).c_str(), dst.down<float>(sn), rs, Kind::invariant));
+                }
+                // round 2: the spill-trimmed unsplit scans gdn_sx_scan_r / _rv (grid H, 256 threads) == gdn_sx_scan
+                for (const char* nm : {"gdn_sx_scan_r", "gdn_sx_scan_rv"}) {
+                    const hip::Function f = c.fnOpt(nm);
+                    if (!f) {
+                        if (c.mod.arch() == hip::Arch::gfx1151) {
+                            Result r;
+                            r.kind = Kind::invariant;
+                            r.n = 1;
+                            r.name = std::string(nm) + " in the gfx1151 code object";
+                            r.pass = false;
+                            r.mismatches = 1;
+                            r.note = "missing from the code object";
+                            c.rep.add(r);
+                        }
+                        continue;
+                    }
+                    Buf dst(state0), dout(on * 4);
+                    dout.fill(0x7f);
+                    hip::launch(f, {Hs, 1, 1}, {256, 1, 1}, 0, c.s, Qh.p(), Kh.p(), Vh.p(), dst.p(), dout.p(), dst.p(), T.p(), P.p(), Gb.p(),
+                                static_cast<int>(Hs), kNk, n, n32, kScale, DevPtr{0}, DevPtr{0}, DevPtr{0}, DevPtr{0}, 0.0f, false);
+                    c.sync();
+                    const std::string tag = " (H " + std::to_string(Hs) + ")";
+                    c.rep.add(cmpExact(std::string(nm) + " out == gdn_sx_scan" + tag, dout.down<float>(on), ro, Kind::invariant));
+                    c.rep.add(cmpExact(std::string(nm) + " final state == gdn_sx_scan" + tag, dst.down<float>(sn), rs, Kind::invariant));
+                }
+            }
         }
     }
 

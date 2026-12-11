@@ -558,6 +558,8 @@ static void testFingerprintCoversBitsKey() {
         t.k_ple_gatep = s8060;
         t.ple_gatep_balance = s8060 && true;  // PLEG_FP_BALANCE (the gfx1151 profile row)
         t.ple_gatep_fast = s8060 && true;  // PLEG_FP_FAST (the gfx1151 profile row)
+        t.k_gdn_scsplit = s8060;  // v0252-qwen4-8sgdnsc: the column-split strix scans (gfx1151 object; WHIRL_GDN_SCSPLIT changes bitsKey there)
+        t.gdn_scan_rv_profile = s8060;  // round 3: the gfx1151 row's default gdn_sx_scan_rv (WHIRL_GDN_SCSPLIT=1 / 0 still move bitsKey)
         return t;
     };
     std::vector<std::string> names;

@@ -112,6 +112,8 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.k_ple_gatep = c.prof.numerics_8060s;
     t.ple_gatep_balance = c.prof.ple_gatep_balance;
     t.ple_gatep_fast = c.prof.ple_gatep_fast;
+    t.k_gdn_scsplit = c.prof.numerics_8060s;  // v0252-qwen4-8sgdnsc (gfx1151 object)
+    t.gdn_scan_rv_profile = c.prof.gdn_scan_rv;  // round 3 (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -928,6 +930,7 @@ void testFastOnlyOverrides() {
         {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
         {"HC_DNR", 'L'},  // v0252-qwen4-hcdnrdef: HC down split-K (another K sum order, item h16), balance / fast (testHcDnrDefault)
         {"GEMMH16", 'B'},  // v0252-qwen4-r97gemmo: 16-wave gemmh twins, the same WMMA chain per output (gemmobench SAME), every mode (testGemmh16Default)
+        {"GDN_SCSPLIT", 'B'},  // v0252-qwen4-8sgdnsc: column-split strix scan, the same per-column chain (kt gdn_sx_scan_c*), every mode (testGdnScsplit)
         {"PLE_GATEP", 'L'},  // v0252-qwen4-pleg: parallel PLE gate kernel (tree sums), balance / fast (testPleGatepDefault)
         {"QSA_PFDEV", 'L'},  // v0252-qwen4-r97c0: device-written QSA prefill rows (pooled-key RoPE bits), balance / fast (testQsaPfdevDefault)
     };
@@ -3355,6 +3358,77 @@ static void testGemmh16Default() {
     }
 }
 
+// v0252-qwen4-8sgdnsc (PLAN V1-174): flag gdn_scsplit (which strix chunked scan runs; all bitwise gdn_sx_scan).
+// S1 default: where the strix prefill runs and the object has the kernels, the card's row (device::Profile::gdn_scan_rv ->
+// gdn_scsplit_rv, round 3: gfx1151 on), elsewhere 0. S2 WHIRL_GDN_SCSPLIT = 0 / 1 / 2 / 4 / 8 / r / rv sets 0 / N / 16 / 17
+// exactly there (any mode: a bitwise switch, no note), moves bitsKey iff the value differs from the default, and changes
+// no other flag. S3 any other value ("3" / "16" / "17" / "x" / "R" / "rv2") = the default plan. S4 no kernels
+// (k_gdn_scsplit false) = 0 whatever the value. S5 the 8060S balance / fast plans take the default and the overrides
+// (the test is not vacuous); a profile row off (gdn_scan_rv_profile false) gives default 0.
+static void testGdnScsplit() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("GDN_SCSPLIT") = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::EnvValues{}.find("GDN_SCSPLIT") != nullptr, "S0 env field");
+    int n_on = 0;
+    for (const CardFake& c : k_cards) {
+        for (const char* model : {"swift", "moe"}) {
+            nu::Target t = target(c, model, false);
+            NCHECK(t.k_gdn_scsplit == c.prof.numerics_8060s, "S0 {} {}: k_gdn_scsplit only with the gfx1151 object", c.name, model);
+            NCHECK(t.gdn_scan_rv_profile == c.prof.gdn_scan_rv, "S0 {} {}: profile row", c.name, model);
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Plan d = pl(t, mode, nullptr);
+                const bool takes = d.flags.gdn_strix && t.k_gdn_scsplit;
+                const std::uint32_t def = takes && t.gdn_scan_rv_profile ? nu::gdn_scsplit_rv : 0u;
+                NCHECK(d.flags.gdn_scsplit == def, "S1 {} {} {}: default", c.name, model, mode);
+                nu::Flags d0 = d.flags;
+                d0.gdn_scsplit = 0;
+                const std::pair<const char*, std::uint32_t> vals[] = {{"0", 0u}, {"1", 1u}, {"2", 2u}, {"4", 4u}, {"8", 8u},
+                                                                       {"r", nu::gdn_scsplit_r}, {"rv", nu::gdn_scsplit_rv}};
+                for (const auto& [vs, n] : vals) {
+                    const nu::Plan p = pl(t, mode, vs);
+                    const std::uint32_t want = takes ? n : 0u;
+                    NCHECK(p.flags.gdn_scsplit == want, "S2 {} {} {} ={}: flag", c.name, model, mode, vs);
+                    NCHECK(p.ignored == d.ignored, "S2 {} {} {} ={}: a note", c.name, model, mode, vs);
+                    nu::Flags rest = p.flags;
+                    rest.gdn_scsplit = 0;
+                    NCHECK(rest == d0, "S2 {} {} {} ={}: another flag moved", c.name, model, mode, vs);
+                    if (want != def) {
+                        ++n_on;
+                        NCHECK(p.bitsKey() != d.bitsKey() && p.bitsKey().find("gdn_scsplit=" + std::to_string(want) + ";") != std::string::npos,
+                               "S2 {} {} {} ={}: not in bitsKey", c.name, model, mode, vs);
+                    } else {
+                        NCHECK(p.bitsKey() == d.bitsKey(), "S2 {} {} {} ={}: bitsKey moved at the default", c.name, model, mode, vs);
+                    }
+                }
+                for (const char* v : {"3", "16", "17", "x", "R", "rv2"}) NCHECK(pl(t, mode, v).flags == d.flags, "S3 {} {} {} ={}", c.name, model, mode, v);
+            }
+            if (c.prof.numerics_8060s) {
+                NCHECK(c.prof.gdn_scan_rv, "S5 {} {}: the gfx1151 row is off", c.name, model);
+                for (const char* mode : {"balance", "fast"}) {
+                    NCHECK(pl(t, mode, nullptr).flags.gdn_scsplit == nu::gdn_scsplit_rv, "S5 {} {} {}: default not rv", c.name, model, mode);
+                    NCHECK(pl(t, mode, "0").flags.gdn_scsplit == 0 && pl(t, mode, "r").flags.gdn_scsplit == nu::gdn_scsplit_r &&
+                               pl(t, mode, "2").flags.gdn_scsplit == 2,
+                           "S5 {} {} {}: overrides not taken", c.name, model, mode);
+                }
+                nu::Target t0 = t;
+                t0.gdn_scan_rv_profile = false;
+                NCHECK(pl(t0, "balance", nullptr).flags.gdn_scsplit == 0, "S5 {} {}: row off but default on", c.name, model);
+            } else {
+                NCHECK(!c.prof.gdn_scan_rv, "S5 {} {}: gfx1201 row on without the kernel", c.name, model);
+            }
+            t.k_gdn_scsplit = false;
+            for (const char* mode : {"precise", "balance", "fast"})
+                for (const char* v : {"2", "rv"})
+                    NCHECK(pl(t, mode, v).flags.gdn_scsplit == 0 && pl(t, mode, nullptr).flags.gdn_scsplit == 0, "S4 {} {} {} ={}: on without the kernels", c.name, model, mode, v);
+        }
+    }
+    NCHECK(n_on > 0, "S5: no context takes the switch");
+}
+
 static void testQsaPfdevDefault() {
     auto pl = [](const nu::Target& t, const char* mode, const char* v) {
         nu::Request r = nu::parseMode(mode, "t");
@@ -3500,6 +3574,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
+    testGdnScsplit();  // v0252-qwen4-8sgdnsc (fails to build before the change: no Flags::gdn_scsplit / Target::k_gdn_scsplit)
     testGemmh16Default();  // v0252-qwen4-r97gemmo (fails to build before the change: no Flags::gemmh16 / Profile::gemmh16)
     testPleGatepDefault();  // v0252-qwen4-pleg (fails to build before the change: no Flags::ple_gatep / Target::k_ple_gatep)
     testQsaPfdevDefault();  // v0252-qwen4-r97c0 (fails to build before the change: no Flags::qsa_pfdev / Target::k_qsa_pfdev)

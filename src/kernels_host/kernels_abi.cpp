@@ -754,6 +754,12 @@ void loadDeltaNet(DeltaNetKernels& k, const Loader& L) {
         {&KernelTable::gdn_step_norm_rep_sg, "gdn_step_norm_rep_sg"},
         {&KernelTable::gdn_chunk_prep_s16, "gdn_chunk_prep_s16"},  // v0252-qwen4-gdnpf c2 (gfx1151)
         {&KernelTable::gdn_chunk_prep_t, "gdn_chunk_prep_t"},      // v0252-qwen4-gdnpf c6 (gfx1151)
+        {&KernelTable::gdn_sx_scan_c1, "gdn_sx_scan_c1"},          // v0252-qwen4-8sgdnsc (gfx1151): column-split scan
+        {&KernelTable::gdn_sx_scan_c2, "gdn_sx_scan_c2"},
+        {&KernelTable::gdn_sx_scan_c4, "gdn_sx_scan_c4"},
+        {&KernelTable::gdn_sx_scan_c8, "gdn_sx_scan_c8"},
+        {&KernelTable::gdn_sx_scan_r, "gdn_sx_scan_r"},    // v0252-qwen4-8sgdnsc round 2 (gfx1151): spill-trimmed scan
+        {&KernelTable::gdn_sx_scan_rv, "gdn_sx_scan_rv"},
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {

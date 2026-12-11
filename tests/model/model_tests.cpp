@@ -2868,6 +2868,7 @@ void testEnvSnapshot() {
                                      "QSA_PFDEV",  // v0252-qwen4-r97c0: numerics loadFlags, not in the exec dump (unit testQsaPfdevDefault)
                                      "GEMMH16",  // v0252-qwen4-r97gemmo: numerics loadFlags, not in the exec dump (unit numerics_plan GEMMH16 cases)
                                      "PLE_GATEP",  // v0252-qwen4-pleg: numerics loadFlags, not in the exec dump (unit testPleGatepDefault)
+                                     "GDN_SCSPLIT",  // v0252-qwen4-8sgdnsc: numerics loadFlags, not in the exec dump (unit testGdnScsplit)
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
                                      "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
@@ -3432,6 +3433,9 @@ nu::Target targetOf(const q::Model& m) {
     t.k_ple_gatep = m.k.ple_gate_xp != nullptr;  // v0252-qwen4-pleg (tune.cpp numericsTarget)
     t.ple_gatep_balance = whirl::device::profile(m.arch).ple_gatep_balance;
     t.ple_gatep_fast = whirl::device::profile(m.arch).ple_gatep_fast;
+    t.k_gdn_scsplit = m.k.gdn_sx_scan_c1 != nullptr && m.k.gdn_sx_scan_c2 != nullptr && m.k.gdn_sx_scan_c4 != nullptr &&
+                      m.k.gdn_sx_scan_c8 != nullptr && m.k.gdn_sx_scan_r != nullptr && m.k.gdn_sx_scan_rv != nullptr;  // v0252-qwen4-8sgdnsc (tune.cpp numericsTarget)
+    t.gdn_scan_rv_profile = whirl::device::profile(m.arch).gdn_scan_rv;  // v0252-qwen4-8sgdnsc round 3
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
     t.moep_guw_profile = whirl::device::profile(m.arch).moep_guw;  // v0252-8smoe (B)

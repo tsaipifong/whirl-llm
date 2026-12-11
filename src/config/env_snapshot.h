@@ -111,12 +111,15 @@ public:
     // numerics::loadFlags (v0252-qwen4-pleg, PLAN V1-169): WHIRL_PLE_GATEP=1 / =0 force the parallel PLE gate kernel of a
     // prefill on / off (balance / fast; unset = the card's per-mode default, device::Profile::ple_gatep_balance / _fast)
     Value ple_gatep;
+    // numerics::loadFlags (v0252-qwen4-8sgdnsc, PLAN V1-174): WHIRL_GDN_SCSPLIT=1 / 2 / 4 / 8 split the gfx1151 strix chunked
+    // scan over that many value-column groups per head (same bits; unset / 0 = gdn_sx_scan)
+    Value gdn_scsplit;
 
     struct Entry {
         const char* name;  // without the WHIRL_ prefix
         Value EnvSnapshot::* field;
     };
-    static constexpr std::size_t n_names = 99;  // v0252-qwen4-r97gemmo: + gemmh16 (98 -> 99)  // v0252-qwen4-8sdfq8: + dense_fq8 (97 -> 98)  // v0252-qwen4-fastdmx: + fastdmx (96 -> 97)  // v0252-qwen4-pleg: + ple_gatep (95 -> 96)  // v0252-qwen4-r97c0: + qsa_pfdev (94 -> 95)  // v0252-qwen4-hcdnrdef: + hc_dnr (93 -> 94)  // v0252-qwen4-xnhdef: + hc_xnh (92 -> 93)  // v0252-qwen4-fastmx: + fast_expmx (91 -> 92)  // v0252-qwen4-pleov: + ple_threads (90 -> 91)  // merge v0252-qwen4-sparse + v0252-qwen4-prefill: + qsa_sparse, moep_mixed, hc_tune (87 -> 90)  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
+    static constexpr std::size_t n_names = 100;  // v0252-qwen4-8sgdnsc: + gdn_scsplit (99 -> 100)  // v0252-qwen4-r97gemmo: + gemmh16 (98 -> 99)  // v0252-qwen4-8sdfq8: + dense_fq8 (97 -> 98)  // v0252-qwen4-fastdmx: + fastdmx (96 -> 97)  // v0252-qwen4-pleg: + ple_gatep (95 -> 96)  // v0252-qwen4-r97c0: + qsa_pfdev (94 -> 95)  // v0252-qwen4-hcdnrdef: + hc_dnr (93 -> 94)  // v0252-qwen4-xnhdef: + hc_xnh (92 -> 93)  // v0252-qwen4-fastmx: + fast_expmx (91 -> 92)  // v0252-qwen4-pleov: + ple_threads (90 -> 91)  // merge v0252-qwen4-sparse + v0252-qwen4-prefill: + qsa_sparse, moep_mixed, hc_tune (87 -> 90)  // merge v0252-gemvlds + v0252-kvlong: + headq (86 -> 87)  // merge v0252-w4a4 + v0252-kvlong: ATTN_PFX, ATTN_SXN (84 -> 86)  // v0252-w4a4p: + w4a4 (83 -> 84)  // v0252-w4a4k2: + w4a4_sim (82 -> 83)  // v0252-8sq5: + dq4_splits (81 -> 82)  // v0252-8sattn3: + attn_i4pf (80 -> 81)  // v0252-8sq4: + dq4_order, dq4_min_keys, fast_kvq8h (77 -> 80)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (74 -> 77)  // v0252-8smoe: + moep_guw (72 -> 73; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (73 -> 74)
     // every field, once; the reflection test checks the count against sizeof(EnvSnapshot)
     static const std::array<Entry, n_names>& names();
 
