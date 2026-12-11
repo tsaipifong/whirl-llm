@@ -555,9 +555,14 @@ static void testFingerprintCoversBitsKey() {
         t.qsa_pfdev_balance = !s8060;
         t.qsa_pfdev_fast = !s8060;
         // v0252-qwen4-pleg: the parallel PLE gate kernel on the 8060S target only (gfx1151 object); the shipped rows
-        t.k_ple_gatep = s8060;
-        t.ple_gatep_balance = s8060 && true;  // PLEG_FP_BALANCE (the gfx1151 profile row)
-        t.ple_gatep_fast = s8060 && true;  // PLEG_FP_FAST (the gfx1151 profile row)
+        // v0252-qwen4-r97pleg: both objects have ple_gate_xp; balance / fast on both cards (the profile rows)
+        t.k_ple_gatep = true;
+        t.ple_gatep_balance = true;  // PLEG_FP_BALANCE (both profile rows)
+        t.ple_gatep_fast = true;  // PLEG_FP_FAST (both profile rows)
+        // v0252-qwen4-r97pleg: ple_gate_xs (flag ple_gates, same bits, every mode) in the gfx1201 object only; the gfx1201 row
+        // is on since the 12-11 screen (WHIRL_PLE_GATES=0 changes bitsKey on the gfx1201 target)
+        t.k_ple_gates = !s8060;
+        t.ple_gates_profile = !s8060;
         return t;
     };
     std::vector<std::string> names;

@@ -254,6 +254,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"QSA_PFDEV", &S::qsa_pfdev},  // v0252-qwen4-r97c0 (device-written QSA prefill cache rows, per-card per-mode default)
         {"GEMMH16", &S::gemmh16},  // v0252-qwen4-r97gemmo (16-wave gemmh twins, per-card default, same bits)
         {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (parallel PLE gate kernel of a prefill, per-card per-mode default)
+        {"PLE_GATES", &S::ple_gates},  // v0252-qwen4-r97pleg (coalesced PLE gate kernel, same bits, per-card default)
     }};
     return t;
 }
@@ -742,6 +743,12 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         const bool def = r.mode == Mode::balance ? t.ple_gatep_balance : t.ple_gatep_fast;
         F.ple_gatep = e.ple_gatep && *e.ple_gatep == "1" ? true : e.ple_gatep && *e.ple_gatep == "0" ? false : def;
     }
+    // v0252-qwen4-r97pleg (PLAN V1-169): ple_gate_xs (ple_gate_x's serial sums in the same order, loads coalesced through LDS:
+    // the same bits, so every mode). Default = the card's row (Target::ple_gates_profile); WHIRL_PLE_GATES=1 forces it on, =0
+    // off, any other value keeps the default. Needs the kernel (Target::k_ple_gates: gfx1201 object only). Where ple_gatep is
+    // on (balance / fast) the forward takes ple_gate_xp first.
+    if (t.k_ple_gates)
+        F.ple_gates = e.ple_gates && *e.ple_gates == "1" ? true : e.ple_gates && *e.ple_gates == "0" ? false : t.ple_gates_profile;
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags

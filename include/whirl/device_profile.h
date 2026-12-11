@@ -332,9 +332,13 @@ struct Profile {
     // v0252-qwen4-pleg (PLAN V1-169): the per-mode default of the parallel PLE gate kernel of a prefill (ple_gate_xp: one
     // 256-thread block per (row, stream), float4 loads, tree sums, instead of ple_gate_x's one serial thread per (row, stream);
     // numerics::Target::ple_gatep_balance / _fast -> flag ple_gatep; precise never: another float summation order).
-    // WHIRL_PLE_GATEP=1 / =0 force it (balance / fast). gfx1151 object only (gfx1201 has no ple_gate_xp).
+    // WHIRL_PLE_GATEP=1 / =0 force it (balance / fast). Both code objects have ple_gate_xp since v0252-qwen4-r97pleg.
     bool ple_gatep_balance;
     bool ple_gatep_fast;
+    // v0252-qwen4-r97pleg (PLAN V1-169): the default of ple_gate_xs (ple_gate_x's serial sums in the same order with the loads
+    // coalesced through LDS, 32 (row, stream) items per 256-thread block: the same bits, so every mode; numerics::Target::
+    // ple_gates_profile -> flag ple_gates). WHIRL_PLE_GATES=1 / =0 force it. Only the gfx1201 code object has ple_gate_xs.
+    bool ple_gates;
     // v0252-qwen4-fastdmx (PLAN V1-174): the fast-mode default of requantizing a qwen4exp file's dense Q8_0 matrices to MXFP4
     // at load (numerics::fastDenseMx -> WeightLoader::setDenseMx; the one-token decode GEMVs then read 4.25 instead of 8.5 bits
     // per weight). WHIRL_FASTDMX=1 / =0 force it on / off (fast); precise / balance never. Off on both cards until the paired
@@ -449,8 +453,9 @@ inline constexpr Profile k_profile_gfx1201{
     .qsa_pfdev_balance = true,  // v0252-qwen4-r97c0: balance pp 2k +8.67 % +-1.22 GAIN, tg OPEN (see the field)
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
     .gemmh16 = true,            // v0252-qwen4-r97gemmo round 2: shape-gated (2048 x K4096 only); speed_defaults row gemmh16-gfx1201
-    .ple_gatep_balance = false,  // v0252-qwen4-pleg: no ple_gate_xp in the gfx1201 object
-    .ple_gatep_fast = false,
+    .ple_gatep_balance = true,  // v0252-qwen4-r97pleg: screen 12-11 15:47 balance 8k pp +1.17 % +-0.15 GAIN, 2k -0.22 % +-0.63 OPEN, tg OPEN
+    .ple_gatep_fast = true,  // v0252-qwen4-r97pleg: fast-only rescreen 12-11 16:37 (warm) fast 8k pp +1.63 % +-0.34 GAIN, 2k +0.20 % +-0.38 OPEN, tg OPEN (2k -0.06 % +-0.65, 8k -0.11 % +-0.32); replaces the inferred ple_gate_xs path for fast
+    .ple_gates = true,  // v0252-qwen4-r97pleg: ple_gate_xs, bitwise == ple_gate_x (kt plegs), every mode where ple_gatep is off (precise on gfx1201): precise 8k pp +0.79 % +-0.11 GAIN, 2k +0.49 % +-1.09 OPEN, tg OPEN
     .fast_dmx = true,  // v0252-qwen4-fastdmx2 (copies after all weights): screen 12-11 05:04 tg 2k +11.77 % +-1.06, 8k +11.10 % +-0.67 GAIN; pp 2k +0.03 % +-0.58 OPEN, 8k +0.16 % +-0.14 GAIN
 };
 
@@ -627,6 +632,7 @@ inline constexpr Profile k_profile_gfx1151{
     .gemmh16 = false,            // v0252-qwen4-r97gemmo: no 16-wave gemmh twin in the gfx1151 object
     .ple_gatep_balance = true,  // v0252-qwen4-pleg: screen 12-10 14:26 balance 8k pp +3.30 % +-0.84 GAIN, 2k +0.99 % +-3.16 OPEN
     .ple_gatep_fast = true,  // v0252-qwen4-pleg: same kernel as balance; fast 2k pp +1.85 % +-2.22 OPEN (screen 12-10 14:23)
+    .ple_gates = false,  // v0252-qwen4-r97pleg: no ple_gate_xs in the gfx1151 object
     .fast_dmx = true,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +20.51 % +-1.92, 8k +19.65 % +-1.75 GAIN; pp 2k +0.05 % +-0.71 OPEN, 8k +0.01 % +-0.12 FLAT
 };
 

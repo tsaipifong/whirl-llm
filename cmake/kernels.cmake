@@ -22,7 +22,7 @@ set(WHIRL_KERNEL_SOURCES_gfx1201 ${WHIRL_KERNEL_SOURCES} ${WHIRL_KERNEL_FAMILY_S
 set(WHIRL_KERNEL_SOURCES_gfx1151 ${WHIRL_KERNEL_SOURCES} ${CMAKE_SOURCE_DIR}/kernels/iq_tables.h ${CMAKE_SOURCE_DIR}/kernels/moep_map.h ${CMAKE_SOURCE_DIR}/kernels/moe_f.hip
     ${CMAKE_SOURCE_DIR}/kernels/spec_sample.hip ${CMAKE_SOURCE_DIR}/kernels/dflash.hip ${CMAKE_SOURCE_DIR}/kernels/whirl_kernels.hip
     ${CMAKE_SOURCE_DIR}/kernels/spec_accept.hip ${CMAKE_SOURCE_DIR}/kernels/spec_accept.h ${CMAKE_SOURCE_DIR}/kernels/e1_inputs.hip
-    ${CMAKE_SOURCE_DIR}/kernels/spec_accept_relax.h ${CMAKE_SOURCE_DIR}/kernels/gfx1151/ple_gatep.h  # v0252-qwen4-pleg
+    ${CMAKE_SOURCE_DIR}/kernels/spec_accept_relax.h  # v0252-qwen4-pleg: ple_gatep.h moved to kernels/shared (glob) by v0252-qwen4-r97pleg
     ${WHIRL_KERNEL_GFX1151_SOURCES} ${WHIRL_KERNEL_SHARED_SOURCES})
 list(APPEND WHIRL_KERNEL_SOURCES ${WHIRL_KERNEL_FAMILY_SOURCES} ${WHIRL_KERNEL_GFX1151_SOURCES} ${WHIRL_KERNEL_SHARED_SOURCES})
 

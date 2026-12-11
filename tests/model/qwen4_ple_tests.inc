@@ -512,7 +512,8 @@ static void testQwen4Ple() {
 // ucrtbase expf fails here. The device runs the same IEEE operations (no contraction: the kernel set's ISA with and without
 // -ffp-contract=off is identical, scratch/qwen4_ple/devchk); the GPU bit-compare is scratch/qwen4_ple/gpu_ple.sh.
 #include "../../kernels/shared/ple_rows.h"
-#include "../../kernels/gfx1151/ple_gatep.h"  // v0252-qwen4-pleg: ple_gate_xp math (testQwen4PleGatep)
+#include "../../kernels/shared/ple_gatep.h"  // v0252-qwen4-pleg: ple_gate_xp math (testQwen4PleGatep; moved from gfx1151/ by v0252-qwen4-r97pleg)
+#include "../../kernels/shared/ple_gates.h"  // v0252-qwen4-r97pleg: ple_gate_xs math (testQwen4PleGates)
 
 namespace ple_test {
 
@@ -658,6 +659,63 @@ static void testQwen4PleGatep() {
         check(gerr <= 1e-5 && xerr <= 1e-4, "pleg: E " + std::to_string(E) + " ple_gate_xp twin == ple_gate_x within the summation order (gate rel " +
                                                 std::to_string(gerr) + ", x rel " + std::to_string(xerr) + ")");
     }
+}
+
+// v0252-qwen4-r97pleg (PLAN V1-169): ple_gate_xs (kernels/ple_rows.hip, gfx1201) on the host: the same term functions and the
+// same add chains as the kernel (kernels/shared/ple_gates.h), item by item. The kernel's tiling only changes WHO computes a
+// term and WHERE it is read from (LDS), never the order of the adds, so this twin is the kernel's arithmetic.
+namespace ple_test {
+void twinGateXs(int idx, float* key_x, const float* val, const float* res, const float* nk, const float* nq, const float* nc, float* gate,
+                int E, int hc, float eps, float inv) {
+    const int t = idx / hc, s = idx - t * hc;
+    float* k = key_x + static_cast<std::size_t>(idx) * E;
+    const float* r = res + static_cast<std::size_t>(idx) * E;
+    const float* v = val + static_cast<std::size_t>(t) * E;
+    const float *a_n = nk + static_cast<std::size_t>(s) * E, *b_n = nq + static_cast<std::size_t>(s) * E, *c_n = nc + static_cast<std::size_t>(s) * E;
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int e = 0; e < E; ++e) {
+        s1 = plegs_add(s1, plegs_tsq(k[e]));
+        s2 = plegs_add(s2, plegs_tsq(r[e]));
+    }
+    const float sk = pler_scale(s1, E, eps), sq = pler_scale(s2, E, eps);
+    float a = 0.0f;
+    for (int e = 0; e < E; ++e) a = plegs_add(a, plegs_tdot(k[e], sk, a_n[e], r[e], sq, b_n[e]));
+    const float g = plegs_gate(a, inv);
+    gate[idx] = g;
+    float ss = 0.0f;
+    for (int e = 0; e < E; ++e) ss = plegs_add(ss, plegs_tgx(v[e], g));
+    const float sc = pler_scale(ss, E, eps);
+    for (int e = 0; e < E; ++e) k[e] = plegs_x(v[e], g, sc, c_n[e]);
+}
+}  // namespace ple_test
+
+// v0252-qwen4-r97pleg: ple_gate_xs (precise-safe) BIT FOR BIT against the serial ple_gate_x (pler_gate_x_one): random rows on
+// Qwen4's shape (E 2048, hc 4) and a one-tile E 64, plus rows scaled to 1e-20 (denormal terms) and 1e15 (large sums), gate
+// and x; and the eligibility check (E % 64). The GPU bit-compare is kt family plegs (tests/kernels/bench_kernels.cpp).
+static void testQwen4PleGates() {
+    using namespace ple_test;
+    check(plegsFits(2048) && plegsFits(64) && plegsFits(4096) && !plegsFits(2016) && !plegsFits(32) && !plegsFits(0),
+          "plegs: plegsFits accepts E % 64 == 0, E > 0 only");
+    for (const std::uint32_t E : {64u, 2048u})
+        for (const float scale : {1.0f, 1e-20f, 1e15f}) {
+            const int T = 6, HC = 4;
+            Case c = makeCaseE(T, 9090 + E + static_cast<std::uint32_t>(scale > 1.0f ? 2 : scale < 1.0f ? 1 : 0), HC, E);
+            for (float& x : c.key) x *= scale;
+            for (float& x : c.res) x *= scale;
+            const float inv = 1.0f / std::sqrt(static_cast<float>(E));
+            std::vector<float> ks = c.key, kx = c.key, gs(static_cast<std::size_t>(T) * HC), gx(gs.size());
+            for (int idx = 0; idx < T * HC; ++idx) {
+                pler_gate_x_one(idx, ks.data(), c.value.data(), c.res.data(), c.nk.data(), c.nq.data(), c.nc.data(), gs.data(), static_cast<int>(E), HC,
+                                c.d.eps, inv);
+                twinGateXs(idx, kx.data(), c.value.data(), c.res.data(), c.nk.data(), c.nq.data(), c.nc.data(), gx.data(), static_cast<int>(E), HC,
+                           c.d.eps, inv);
+            }
+            std::size_t fg = 0, fx = 0;
+            const bool g_same = sameBits(gs.data(), gx.data(), gs.size(), &fg), x_same = sameBits(ks.data(), kx.data(), ks.size(), &fx);
+            check(g_same && x_same, "plegs: E " + std::to_string(E) + " scale " + std::to_string(scale) +
+                                        " ple_gate_xs twin bitwise == ple_gate_x (gate " + (g_same ? "same" : "differs at " + std::to_string(fg)) +
+                                        ", x " + (x_same ? "same" : "differs at " + std::to_string(fx)) + ")");
+        }
 }
 
 static void testQwen4PleKernels() {

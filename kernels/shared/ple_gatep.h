@@ -1,5 +1,6 @@
-// WHIRL v0252-qwen4-pleg (PLAN V1-169): the per-thread math of ple_gate_xp (kernels/gfx1151/ple_rows.hip), the parallel form
-// of ple_gate_x for the balance / fast prefill on the 8060S, shared with its host twin (tests/model/qwen4_ple_tests.inc
+// WHIRL v0252-qwen4-pleg (PLAN V1-169): the per-thread math of ple_gate_xp (kernels/shared/ple_gatep_kernels.h, in both code
+// objects since v0252-qwen4-r97pleg; moved here from kernels/gfx1151/), the parallel form of ple_gate_x for the balance /
+// fast prefill, shared with its host twin (tests/model/qwen4_ple_tests.inc
 // testQwen4PleGatep, which runs the same functions in the kernel's summation order and checks the twin against the serial
 // pler_gate_x_one within a tolerance). SPDX-License-Identifier: Apache-2.0
 //
