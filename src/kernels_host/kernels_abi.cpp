@@ -438,6 +438,8 @@ void loadMatmul(MatmulKernels& k, const Loader& L) {
             {&KernelTable::qact_fp8t, "qact_fp8t"},
             {&KernelTable::gemmh_f16, "gemmh_f16"},
             {&KernelTable::gemmhh_f16, "gemmhh_f16"},
+            {&KernelTable::gemmh16_f16, "gemmh16_f16"},
+            {&KernelTable::gemmhh16_f16, "gemmhh16_f16"},
         };
         for (const Named& n : mx) k.*(n.f) = L.opt(n.name);
     }

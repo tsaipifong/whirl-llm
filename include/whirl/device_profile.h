@@ -325,6 +325,10 @@ struct Profile {
     // tg balance 2k -0.17 % +-0.68, fast 2k -0.27 % +-1.43, balance 8k -0.22 % +-0.46 OPEN -> on; gfx1151 not screened -> off
     bool qsa_pfdev_balance;
     bool qsa_pfdev_fast;
+    // v0252-qwen4-r97gemmo (PLAN V1-169): the default of the 16-wave f16 prefill GEMM twins gemmh16_f16 / gemmhh16_f16
+    // (numerics::Target::gemmh16_profile -> flag gemmh16; same tile, grid and bits as gemmh_f16, so every mode; WHIRL_GEMMH16
+    // =1 / =0 force it). Only the gfx1201 code object has the twins.
+    bool gemmh16;
     // v0252-qwen4-pleg (PLAN V1-169): the per-mode default of the parallel PLE gate kernel of a prefill (ple_gate_xp: one
     // 256-thread block per (row, stream), float4 loads, tree sums, instead of ple_gate_x's one serial thread per (row, stream);
     // numerics::Target::ple_gatep_balance / _fast -> flag ple_gatep; precise never: another float summation order).
@@ -444,6 +448,7 @@ inline constexpr Profile k_profile_gfx1201{
     .hc_dnr_fast = "0",      // v0252-qwen4-hcdnrdef: fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN
     .qsa_pfdev_balance = true,  // v0252-qwen4-r97c0: balance pp 2k +8.67 % +-1.22 GAIN, tg OPEN (see the field)
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
+    .gemmh16 = true,            // v0252-qwen4-r97gemmo round 2: shape-gated (2048 x K4096 only); speed_defaults row gemmh16-gfx1201
     .ple_gatep_balance = false,  // v0252-qwen4-pleg: no ple_gate_xp in the gfx1201 object
     .ple_gatep_fast = false,
     .fast_dmx = true,  // v0252-qwen4-fastdmx2 (copies after all weights): screen 12-11 05:04 tg 2k +11.77 % +-1.06, 8k +11.10 % +-0.67 GAIN; pp 2k +0.03 % +-0.58 OPEN, 8k +0.16 % +-0.14 GAIN
@@ -619,6 +624,7 @@ inline constexpr Profile k_profile_gfx1151{
     .hc_dnr_fast = "0",
     .qsa_pfdev_balance = false,  // v0252-qwen4-r97c0: not screened on the 8060S
     .qsa_pfdev_fast = false,
+    .gemmh16 = false,            // v0252-qwen4-r97gemmo: no 16-wave gemmh twin in the gfx1151 object
     .ple_gatep_balance = true,  // v0252-qwen4-pleg: screen 12-10 14:26 balance 8k pp +3.30 % +-0.84 GAIN, 2k +0.99 % +-3.16 OPEN
     .ple_gatep_fast = true,  // v0252-qwen4-pleg: same kernel as balance; fast 2k pp +1.85 % +-2.22 OPEN (screen 12-10 14:23)
     .fast_dmx = true,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +20.51 % +-1.92, 8k +19.65 % +-1.75 GAIN; pp 2k +0.05 % +-0.71 OPEN, 8k +0.01 % +-0.12 FLAT

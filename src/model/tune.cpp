@@ -937,6 +937,7 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.k_qsa_pfdev = m.cfg.q4.qsa && m.k.qsa_kstore != nullptr && m.k.qsa_kpool != nullptr;
     t.qsa_pfdev_balance = prof.qsa_pfdev_balance;
     t.qsa_pfdev_fast = prof.qsa_pfdev_fast;
+    t.gemmh16_profile = prof.gemmh16;  // v0252-qwen4-r97gemmo: the 16-wave gemmh twins (flag gemmh16)
     // v0252-qwen4-pleg (PLAN V1-169): the parallel PLE gate kernel (flag ple_gatep): the code object has ple_gate_xp (gfx1151)
     t.k_ple_gatep = m.k.ple_gate_xp != nullptr;
     t.ple_gatep_balance = prof.ple_gatep_balance;

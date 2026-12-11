@@ -257,7 +257,8 @@ extern "C" __global__ void __launch_bounds__(256) gated_norm_x8ht(const float *o
 // (ADR-0005). The barrier here is g8t_lds_barrier; T >= 0 dequantizes with dec_group_h.
 #define GEMMH_LDS_BARRIER() g8t_lds_barrier()
 #define GEMMH_DEQUANT 1
-template <bool OH, int T = -1>
+#define GEMMH_NTH NTHP
+template <bool OH, int T = -1, int NTHP = 256>
 __device__ void gemmh_impl(const uint8_t *__restrict__ Wb, uint64_t row_bytes, const _Float16 *__restrict__ X,
                            float *__restrict__ Y, int ncols, int nrows, int n_tok, int accumulate) {
 #include "shared/gemmh_impl.h"
@@ -269,6 +270,16 @@ extern "C" __global__ void __launch_bounds__(256) gemmh_f16(const _Float16 *W, c
 extern "C" __global__ void __launch_bounds__(256) gemmhh_f16(const _Float16 *W, const _Float16 *X, float *Y, int ncols, int nrows,
                                                              int n_tok, int accumulate) {
     gemmh_impl<true>((const uint8_t *)W, (uint64_t)ncols * 2, X, Y, ncols, nrows, n_tok, 0);
+}
+// v0252-qwen4-r97gemmo: 16-wave twins (512 threads, same 128 x 256 tile and grid, half the accumulators per wave -> fewer
+// VGPRs, more waves per SIMD); bitwise == gemmh_f16 / gemmhh_f16 (same per-output WMMA chain over k)
+extern "C" __global__ void __launch_bounds__(512) gemmh16_f16(const _Float16 *W, const _Float16 *X, float *Y, int ncols, int nrows,
+                                                              int n_tok, int accumulate) {
+    gemmh_impl<false, -1, 512>((const uint8_t *)W, (uint64_t)ncols * 2, X, Y, ncols, nrows, n_tok, accumulate);
+}
+extern "C" __global__ void __launch_bounds__(512) gemmhh16_f16(const _Float16 *W, const _Float16 *X, float *Y, int ncols, int nrows,
+                                                               int n_tok, int accumulate) {
+    gemmh_impl<true, -1, 512>((const uint8_t *)W, (uint64_t)ncols * 2, X, Y, ncols, nrows, n_tok, 0);
 }
 // fused-dequant twins (f32 output; f16 output = gemmhqh_*)
 #define GEMMHQ_ENTRY(SUF, T)                                                                                        \

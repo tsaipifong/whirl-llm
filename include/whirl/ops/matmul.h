@@ -143,6 +143,12 @@ struct GemmFlags {
     bool h16_dq = false;     // a fused quantized choice with f16 out takes its dequant twin (same bits)
     bool gemmh_on = true;    // 128 x 256 f16 GEMM (gemmh_f16 / gemmhh_f16) for n >= 512
     bool gemmhq_on = false;  // dequant fused into gemmh (gemmhq_<T>)
+    bool gemmh16 = false;    // v0252-qwen4-r97gemmo: the 16-wave gemmh twins (gemmh16_f16 / gemmhh16_f16, 512 threads, same bits)
+    // round 2: the twin only where w.nrows <= gemmh16_rmax and w.ncols >= gemmh16_kmin (R9700 microbench, n 2027 / 3072: B/A 0.860 /
+    // 0.841 on 2048 x K4096 = ssm_out / attn_output, 1.06-1.15 on 8192 / 4096 x K2048). Context::gemmFlags: numerics flag
+    // gemmh16 1 keeps these, 2 (WHIRL_GEMMH16=2) opens every shape (rmax = UINT32_MAX, kmin = 0)
+    std::uint32_t gemmh16_rmax = 2048;
+    std::uint32_t gemmh16_kmin = 4096;
     bool prec_gemvh = true;  // WHIRL_PREC_GEMVH (0: precise rows skip gemvh)
     int prec_gs = -1;        // WHIRL_PREC_GS: forced gemms slot for precise rows (-1: chosen)
     // device::Profile gemvh_grid_by_rows: the gemvh grid is kernels::gemvhGridCap(rows, cap) with this device's cap

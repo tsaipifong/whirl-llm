@@ -1,4 +1,4 @@
-    constexpr int BM = 128, BN = 256, BK = 32, WAVES_M = 4, NTH = 256, TG = 4;  // shared f16 x f16 GEMM body (gemmh_impl / vis_gemm, ADR-0005); see the end of this file
+    constexpr int BM = 128, BN = 256, BK = 32, WAVES_M = 4, NTH = GEMMH_NTH, TG = 4;  // shared f16 x f16 GEMM body (gemmh_impl / vis_gemm, ADR-0005); see the end of this file
 #if !defined(GEMMH_DEQUANT)
     static_assert(T < 0, "gemmh_impl: dequantizing instantiations need GEMMH_DEQUANT (dec_group_h)");
 #endif
@@ -184,6 +184,8 @@
 //                        vision.hip: lds_barrier(), which is __syncthreads() on gfx11)
 //   GEMMH_DEQUANT        (optional) T >= 0 instantiations dequantize the weights with dec_group_h<T> (the kernel set
 //                        has it; vision does not)
+//   GEMMH_NTH            threads per block (256: 8 waves, TM 2 x TN 8; 512: 16 waves, TM 2 x TN 4, v0252-qwen4-r97gemmo:
+//                        half the accumulators per wave; every output keeps the same WMMA chain over k, so the same bits)
 // and provides WARP, half8, float8; on gfx11 also half16, cat_frag and VWMMA (vision.hip).
 // The #if lines vanish in the gfx1201 kernel set (no __GFX11__), so its preprocessed TU is the one before the move.
 // Line 1 stays a code line and this comment stays at the end: clang -E -P prints the first token after an #include
