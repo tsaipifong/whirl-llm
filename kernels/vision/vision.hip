@@ -658,6 +658,7 @@ extern "C" __global__ void vis_bias(const float *T, const float *bias, float *ou
 // (kernels/shared/gemmh_impl.h, ADR-0005; it was a copy here), compiled into this code object so it stands alone.
 // Row-major W (row stride ncols) and X, ncols % 32 == 0. grid = (ceil(n/256), ceil(nrows/128)).
 #define GEMMH_LDS_BARRIER() lds_barrier()
+#define GEMMH_NTH 256
 extern "C" __global__ void __launch_bounds__(256) vis_gemm(const _Float16 *__restrict__ Wp, const _Float16 *__restrict__ X,
                                                            float *__restrict__ Y, int ncols, int nrows, int n_tok,
                                                            int accumulate) {

@@ -488,6 +488,11 @@ void Context::gemmPlanLaunch(const ops::GemmPlan& p, const Mat& w, DevPtr x16in,
         default:
             break;
     }
+    // v0252-qwen4-r97gemmo round 2: WHIRL_DBG bit 1024 = one stderr line per f16 gemmh launch (rows x K, tokens, block 512 =
+    // the 16-wave twin gemmh16_f16 / gemmhh16_f16): the untimed plan trace of the shape-gated selector. Off by default.
+    if (p.kind == ops::GemmKind::gemmh && (nf().dbg_flags & 1024u) != 0)
+        std::fprintf(stderr, "gemmh-trace: rows %d K %d n %u block %u y_h16 %d -> %s\n", nrows, ncols, n, p.block.x, p.y_h16 ? 1 : 0,
+                     p.block.x == 512 ? "gemmh16 (16-wave twin)" : "gemmh (8-wave)");
     DevPtr wptr = w.ptr;
     u64 wrb = w.row_bytes;
     if (p.dequant) {
@@ -518,6 +523,11 @@ ops::GemmFlags Context::gemmFlags() const {
     f.h16_dq = nf().h16_dq;
     f.gemmh_on = nf().gemmh_on;
     f.gemmhq_on = nf().gemmhq_on;
+    f.gemmh16 = nf().gemmh16 != 0;
+    if (nf().gemmh16 == 2) {  // v0252-qwen4-r97gemmo round 2: WHIRL_GEMMH16=2 = every gemmh shape (round 1)
+        f.gemmh16_rmax = UINT32_MAX;
+        f.gemmh16_kmin = 0;
+    }
     f.prec_gemvh = prec_gemvh;
     f.prec_gs = prec_gs;
     f.gemvh_cap = device::profile(arch).gemvh_grid_by_rows ? kernels::gemvhCap() : 0;

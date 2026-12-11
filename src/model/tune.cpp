@@ -937,6 +937,7 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.k_qsa_pfdev = m.cfg.q4.qsa && m.k.qsa_kstore != nullptr && m.k.qsa_kpool != nullptr;
     t.qsa_pfdev_balance = prof.qsa_pfdev_balance;
     t.qsa_pfdev_fast = prof.qsa_pfdev_fast;
+    t.gemmh16_profile = prof.gemmh16;  // v0252-qwen4-r97gemmo: the 16-wave gemmh twins (flag gemmh16)
     t.w4a4_dense_fast_profile = prof.w4a4_dense_fast;  // v0252-w4a4def: the fast dense MXFP4 W4A4 iu4 default (WHIRL_W4A4 unset)
     // v0252-w4a4vram: its form by memory - the row's copy digit, the copy bytes of this model's trunk matrices (each layer's
     // layerMats; the matrices matmul's product branch converts) and the room the caller measured (LoadOptions)

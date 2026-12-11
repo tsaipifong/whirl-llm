@@ -252,6 +252,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"HC_XNH", &S::hc_xnh},  // v0252-qwen4-xnhdef (HC f16-xn prefill norm, per-card per-mode default)
         {"HC_DNR", &S::hc_dnr},  // v0252-qwen4-hcdnrdef (HC down split-K of a prefill mixer, per-card per-mode default)
         {"QSA_PFDEV", &S::qsa_pfdev},  // v0252-qwen4-r97c0 (device-written QSA prefill cache rows, per-card per-mode default)
+        {"GEMMH16", &S::gemmh16},  // v0252-qwen4-r97gemmo (16-wave gemmh twins, per-card default, same bits)
     }};
     return t;
 }
@@ -724,6 +725,14 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         const bool def = r.mode == Mode::balance ? t.qsa_pfdev_balance : t.qsa_pfdev_fast;
         F.qsa_pfdev = e.qsa_pfdev && *e.qsa_pfdev == "1" ? true : e.qsa_pfdev && *e.qsa_pfdev == "0" ? false : def;
     }
+    // v0252-qwen4-r97gemmo (PLAN V1-169): the 16-wave f16 prefill GEMM twins (gemmh16_f16 / gemmhh16_f16: same tile and grid,
+    // 512 threads, half the accumulators per wave; every output keeps the same WMMA chain over k, so the same bits as
+    // gemmh_f16 in every mode). Default = the card's row (Target::gemmh16_profile); WHIRL_GEMMH16=1 forces it on, =0 off.
+    // ops::chooseGemmF16 takes the twin only where the code object has it.
+    // Round 2: Flags::gemmh16 0 = off, 1 = the shape-gated twin (ops::GemmFlags::gemmh16_rmax / gemmh16_kmin; the profile's on
+    // value), 2 = every gemmh shape (WHIRL_GEMMH16=2, the round-1 behaviour, kept for the A/B).
+    F.gemmh16 = !e.gemmh16 ? (t.gemmh16_profile ? 1u : 0u)
+                : *e.gemmh16 == "1" ? 1u : *e.gemmh16 == "2" ? 2u : *e.gemmh16 == "0" ? 0u : (t.gemmh16_profile ? 1u : 0u);
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags

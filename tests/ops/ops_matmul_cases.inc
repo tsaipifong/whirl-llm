@@ -332,6 +332,74 @@ void testOpsGemm() {
     f16p.row_bytes = 5120 * 2 + 64;
     CHECK(ops::chooseGemmF16(f16p, 1024, 1, bal, k).kind == ops::GemmKind::gemmc);
     CHECK(ops::chooseGemmF16(f16, 1024, 1, bal, k).kind == ops::GemmKind::gemmh);
+    // v0252-qwen4-r97gemmo: GemmFlags::gemmh16 runs the 16-wave twin (gemmh16_f16 / gemmhh16_f16) on the same grid with 512
+    // threads; off, or without the twin in the code object (gfx1151), the 8-wave gemmh_f16 with 256 threads
+    {
+        ops::GemmFlags w16 = bal;
+        w16.gemmh16 = true;
+        w16.gemmh16_rmax = UINT32_MAX;  // round 2: WHIRL_GEMMH16=2 (every shape) for the round-1 cases below
+        w16.gemmh16_kmin = 0;
+        p = ops::chooseGemmF16(q4, 1024, static_cast<std::uint8_t>(G + 2), w16, k);  // no twin in this table: unchanged
+        CHECK(p.kind == ops::GemmKind::gemmh && nameOf(p.f) == "gemmh_f16" && p.block.x == 256);
+        kn::KernelTable k16 = k;
+        k16.gemmh16_f16 = tag("gemmh16_f16");
+        k16.gemmhh16_f16 = tag("gemmhh16_f16");
+        p = ops::chooseGemmF16(q4, 1024, static_cast<std::uint8_t>(G + 2), bal, k16);  // flag off: unchanged
+        CHECK(p.kind == ops::GemmKind::gemmh && nameOf(p.f) == "gemmh_f16" && p.block.x == 256);
+        p = ops::chooseGemmF16(q4, 1024, static_cast<std::uint8_t>(G + 2), w16, k16);
+        CHECK(p.kind == ops::GemmKind::gemmh && p.dequant && nameOf(p.f) == "gemmh16_f16" && p.block.x == 512 && p.grid.x == 4 && p.grid.y == 40);
+        p = ops::chooseGemmF16(f16, 2027, 1, w16, k16);
+        CHECK(p.kind == ops::GemmKind::gemmh && nameOf(p.f) == "gemmh16_f16" && p.block.x == 512 && p.grid.x == 8 && p.grid.y == 32);
+        // f16 output (an h16 consumer with the gemm_ch twin): gemmhh16_f16
+        k16.gemmhh_f16 = tag("gemmhh_f16");
+        for (std::size_t c = 0; c < kn::kGemmCfgs.size(); ++c) k16.gemmch[c] = tag("gemm_ch" + std::to_string(c) + "_f16");
+        ops::GemmFlags h16 = w16;
+        h16.out_h16 = true;
+        p = ops::chooseGemmF16(f16, 2027, 1, h16, k16);
+        CHECK(p.kind == ops::GemmKind::gemmh && p.y_h16 && nameOf(p.f) == "gemmhh16_f16" && p.block.x == 512);
+        h16.gemmh16 = false;
+        p = ops::chooseGemmF16(f16, 2027, 1, h16, k16);
+        CHECK(p.kind == ops::GemmKind::gemmh && p.y_h16 && nameOf(p.f) == "gemmhh_f16" && p.block.x == 256);
+        // round 2 (PLAN V1-169): the default GemmFlags (WHIRL_GEMMH16=1) take the twin only on nrows <= 2048 and K >= 4096 (the
+        // Qwen4 ssm_out / attn_output 2048 x K4096 shape: B/A 0.860 at n 2027); every other gemmh shape keeps gemmh_f16
+        ops::GemmFlags g2 = bal;
+        g2.gemmh16 = true;
+        CHECK(ops::GemmFlags{}.gemmh16_rmax == 2048 && ops::GemmFlags{}.gemmh16_kmin == 4096);
+        auto gp = [&](std::uint32_t rows, std::uint32_t kk, const ops::GemmFlags& gf) {
+            auto m = mat(GgmlType::f16, rows, kk);
+            m.row_bytes = static_cast<std::uint64_t>(kk) * 2;  // unpadded f16 rows (gemmh's layout)
+            return ops::chooseGemmF16(m, 2027, 1, gf, k16);
+        };
+        p = gp(2048, 4096, g2);
+        CHECK(p.kind == ops::GemmKind::gemmh && nameOf(p.f) == "gemmh16_f16" && p.block.x == 512 && p.grid.x == 8 && p.grid.y == 16);
+        p = gp(2048, 8192, g2);  // larger K, same row class
+        CHECK(nameOf(p.f) == "gemmh16_f16" && p.block.x == 512);
+        p = gp(1024, 4096, g2);  // rmax is an upper bound only
+        CHECK(nameOf(p.f) == "gemmh16_f16" && p.block.x == 512);
+        const std::uint32_t off_shapes[][2] = {{2049, 4096}, {2176, 4096}, {2048, 4064}, {2048, 512},
+                                               {8192, 2048}, {4096, 2048}, {512, 2048}, {128, 2048}};
+        for (const auto& rk : off_shapes) {
+            p = gp(rk[0], rk[1], g2);
+            CHECK(p.kind == ops::GemmKind::gemmh && nameOf(p.f) == "gemmh_f16" && p.block.x == 256);
+        }
+        // WHIRL_GEMMH16=2 (rmax UINT32_MAX, kmin 0): every shape again
+        p = gp(8192, 2048, w16);
+        CHECK(nameOf(p.f) == "gemmh16_f16" && p.block.x == 512);
+        // flag off: never, even on the routed shape
+        ops::GemmFlags g0 = g2;
+        g0.gemmh16 = false;
+        CHECK(nameOf(gp(2048, 4096, g0).f) == "gemmh_f16" && gp(2048, 4096, g0).block.x == 256);
+        // f16 output on the routed shape: gemmhh16_f16; outside it gemmhh_f16
+        ops::GemmFlags gh = g2;
+        gh.out_h16 = true;
+        p = gp(2048, 4096, gh);
+        CHECK(p.y_h16 && nameOf(p.f) == "gemmhh16_f16" && p.block.x == 512);
+        p = gp(8192, 2048, gh);
+        CHECK(p.y_h16 && nameOf(p.f) == "gemmhh_f16" && p.block.x == 256);
+        // a quantized matrix dequantized to f16 on the routed shape takes the twin too (the Qwen4 Q8_0 -> f16 path)
+        p = ops::chooseGemmF16(mat(GgmlType::q4_k, 2048, 4096), 2027, static_cast<std::uint8_t>(G + 2), g2, k16);
+        CHECK(p.kind == ops::GemmKind::gemmh && p.dequant && nameOf(p.f) == "gemmh16_f16" && p.block.x == 512);
+    }
     // a tuned gemms slot runs with the code object's geometry
     k.gemms_geom[1] = kn::GemmCfg{64, 16, 128};
     p = ops::chooseGemmF16(q4, 40, static_cast<std::uint8_t>(2 * G + 1), bal, k);

@@ -2781,6 +2781,7 @@ void testEnvSnapshot() {
                                      "HC_XNH",  // v0252-qwen4-xnhdef: numerics loadFlags, not in the exec dump (unit testHcXnhDefault)
                                      "HC_DNR",  // v0252-qwen4-hcdnrdef: numerics loadFlags, not in the exec dump (unit testHcDnrDefault)
                                      "QSA_PFDEV",  // v0252-qwen4-r97c0: numerics loadFlags, not in the exec dump (unit testQsaPfdevDefault)
+                                     "GEMMH16",  // v0252-qwen4-r97gemmo: numerics loadFlags, not in the exec dump (unit numerics_plan GEMMH16 cases)
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
                                      "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
@@ -3339,6 +3340,7 @@ nu::Target targetOf(const q::Model& m) {
     t.k_qsa_pfdev = m.cfg.q4.qsa && m.k.qsa_kstore != nullptr && m.k.qsa_kpool != nullptr;
     t.qsa_pfdev_balance = whirl::device::profile(m.arch).qsa_pfdev_balance;
     t.qsa_pfdev_fast = whirl::device::profile(m.arch).qsa_pfdev_fast;
+    t.gemmh16_profile = whirl::device::profile(m.arch).gemmh16;  // v0252-qwen4-r97gemmo
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
     t.moep_guw_profile = whirl::device::profile(m.arch).moep_guw;  // v0252-8smoe (B)

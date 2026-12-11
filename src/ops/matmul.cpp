@@ -305,6 +305,13 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
         p.f = hf;
         p.grid = Dim3{(n + gemmh_bn - 1) / gemmh_bn, (w.nrows + 127) / 128, 1};
         p.y_h16 = use_ch;
+        // v0252-qwen4-r97gemmo: the 16-wave twin (same tile, grid and bits; 512 threads) where GemmFlags::gemmh16 asks for it,
+        // round 2: only on the shapes of GemmFlags::gemmh16_rmax / gemmh16_kmin
+        if (const Function h16 = use_ch ? k.gemmhh16_f16 : k.gemmh16_f16;
+            f.gemmh16 && h16 != nullptr && w.nrows <= f.gemmh16_rmax && w.ncols >= f.gemmh16_kmin) {
+            p.f = h16;
+            p.block = D(512);
+        }
     } else {
         p.kind = GemmKind::gemmc;
         p.f = gf;

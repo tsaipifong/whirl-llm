@@ -312,6 +312,10 @@ struct Profile {
     // tg balance 2k -0.17 % +-0.68, fast 2k -0.27 % +-1.43, balance 8k -0.22 % +-0.46 OPEN -> on; gfx1151 not screened -> off
     bool qsa_pfdev_balance;
     bool qsa_pfdev_fast;
+    // v0252-qwen4-r97gemmo (PLAN V1-169): the default of the 16-wave f16 prefill GEMM twins gemmh16_f16 / gemmhh16_f16
+    // (numerics::Target::gemmh16_profile -> flag gemmh16; same tile, grid and bits as gemmh_f16, so every mode; WHIRL_GEMMH16
+    // =1 / =0 force it). Only the gfx1201 code object has the twins.
+    bool gemmh16;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -415,6 +419,7 @@ inline constexpr Profile k_profile_gfx1201{
     .hc_dnr_fast = "0",      // v0252-qwen4-hcdnrdef: fast pp 2k +0.23 % +-0.57, 8k -0.16 % +-0.37 OPEN
     .qsa_pfdev_balance = true,  // v0252-qwen4-r97c0: balance pp 2k +8.67 % +-1.22 GAIN, tg OPEN (see the field)
     .qsa_pfdev_fast = true,     // v0252-qwen4-r97c0: fast pp 2k +8.58 % +-0.65 GAIN (try2), tg OPEN
+    .gemmh16 = true,            // v0252-qwen4-r97gemmo round 2: shape-gated (2048 x K4096 only); speed_defaults row gemmh16-gfx1201
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -582,6 +587,7 @@ inline constexpr Profile k_profile_gfx1151{
     .hc_dnr_fast = "0",
     .qsa_pfdev_balance = false,  // v0252-qwen4-r97c0: not screened on the 8060S
     .qsa_pfdev_fast = false,
+    .gemmh16 = false,            // v0252-qwen4-r97gemmo: no 16-wave gemmh twin in the gfx1151 object
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

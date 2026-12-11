@@ -751,6 +751,7 @@ struct MatmulKernels {
     std::array<F, kGemmFqCfgs.size()> gemmfq8_grp{};  // v0252-qwen4-gdnproj: gemmfq8_<kGemmFqNames[i]>g<kGemmFqGrpG>_q8_0, the grouped-raster twin (same bits; gfx1151 only)
     F gemmfq8_x{};  // v0252-qwen4-8sfq8: gemmfq8_c2g8x_q8_0, the c2g8 tile with the 8sfq8 schedule (same bits; gfx1151 only)
     F gemmh_f16{}, gemmhh_f16{};
+    F gemmh16_f16{}, gemmhh16_f16{};  // v0252-qwen4-r97gemmo: the 16-wave twins (512 threads, same grid and bits; gfx1201 only)
     // v0252-w4a4k2 (PLAN V1-144 K2; gfx1151 code object only, kernels/gfx1151/gemm_w4a4s.hip): the W4A4 fake-quant research
     // arm (numerics flag w4a4_sim, fast only): w4s_dequant_f16_mxfp4 (dequant_f16 ABI, re-quantized int4 grid per 32) and
     // w4s_quant_x16(X, Xq, u64 nblk, i32 mse) (per-32 int4 round trip of f16 activations); null elsewhere

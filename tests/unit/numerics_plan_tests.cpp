@@ -107,6 +107,7 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     // v0252-qwen4-r97c0 (tune.cpp numericsTarget): Swift / Ornith are no QSA model (k_qsa_pfdev false); the rows as shipped
     t.qsa_pfdev_balance = c.prof.qsa_pfdev_balance;
     t.qsa_pfdev_fast = c.prof.qsa_pfdev_fast;
+    t.gemmh16_profile = c.prof.gemmh16;  // v0252-qwen4-r97gemmo (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -922,6 +923,7 @@ void testFastOnlyOverrides() {
         {"HEADQ", 'F'},  // v0252-headq: Q4_K copy of the output head, fast only (applyFastOnlyOverride; testHeadqPlan)
         {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
         {"HC_DNR", 'L'},  // v0252-qwen4-hcdnrdef: HC down split-K (another K sum order, item h16), balance / fast (testHcDnrDefault)
+        {"GEMMH16", 'B'},  // v0252-qwen4-r97gemmo: 16-wave gemmh twins, the same WMMA chain per output (gemmobench SAME), every mode (testGemmh16Default)
         {"QSA_PFDEV", 'L'},  // v0252-qwen4-r97c0: device-written QSA prefill rows (pooled-key RoPE bits), balance / fast (testQsaPfdevDefault)
     };
     for (const auto& e : nu::EnvValues::names()) NCHECK(k_class.count(e.name) == 1, "FO-4: WHIRL_{} has no override class", e.name);
@@ -3276,6 +3278,36 @@ static void testHcXnhDefault() {
 // forces it on in balance / fast on both cards, =0 off; other values (e.g. the probe's "2") keep the default; in precise any
 // value is ignored with one note and the plan is the plain precise plan (bitsKey, flags). P3 not a QSA model / no kernels
 // (Swift, Ornith targets): off in every mode whatever the value.
+// v0252-qwen4-r97gemmo (PLAN V1-169): flag gemmh16 (the 16-wave f16 prefill GEMM twins, same bits): default = the card's
+// profile row (Target::gemmh16_profile) in every mode, WHIRL_GEMMH16=1 forces it on and =0 off in every mode (precise too: a
+// bitwise switch, no note), other values keep the default; the gfx1151 row is off (no twin in that code object).
+static void testGemmh16Default() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("GEMMH16") = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::EnvValues{}.find("GEMMH16") != nullptr, "G0 env field");
+    for (const CardFake& c : k_cards) {
+        const bool s8 = c.prof.numerics_8060s;
+        if (s8) NCHECK(!c.prof.gemmh16, "G1 {}: the gfx1151 row is off", c.name);
+        for (const char* model : {"swift", "moe"}) {
+            const nu::Target t = target(c, model, false);
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Plan d = pl(t, mode, nullptr), on = pl(t, mode, "1"), off = pl(t, mode, "0"), other = pl(t, mode, "x");
+                NCHECK((d.flags.gemmh16 != 0) == c.prof.gemmh16, "G1 {} {} {}: default != profile row", c.name, model, mode);
+                NCHECK(on.flags.gemmh16 == 1 && off.flags.gemmh16 == 0, "G2 {} {} {}: =1 on / =0 off", c.name, model, mode);
+                // round 2: =2 = every gemmh shape (round 1); the default on value is the shape-gated 1
+                NCHECK(pl(t, mode, "2").flags.gemmh16 == 2 && pl(t, mode, "2").ignored.empty(), "G3 {} {} {}: =2 all shapes", c.name, model, mode);
+                NCHECK(d.flags.gemmh16 == (c.prof.gemmh16 ? 1u : 0u), "G3 {} {} {}: default on value != 1", c.name, model, mode);
+                NCHECK(other.flags == d.flags, "G2 {} {} {}: other value != default", c.name, model, mode);
+                NCHECK(on.ignored.empty() && off.ignored.empty(), "G2 {} {} {}: a note", c.name, model, mode);
+            }
+        }
+    }
+}
+
 static void testQsaPfdevDefault() {
     auto pl = [](const nu::Target& t, const char* mode, const char* v) {
         nu::Request r = nu::parseMode(mode, "t");
@@ -3421,6 +3453,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testMoeSkipPlan();  // v0252-f5 (fails before the port: moeskip not implemented, not opt-in, no WHIRL_MOESKIP, no flags)
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
+    testGemmh16Default();  // v0252-qwen4-r97gemmo (fails to build before the change: no Flags::gemmh16 / Profile::gemmh16)
     testQsaPfdevDefault();  // v0252-qwen4-r97c0 (fails to build before the change: no Flags::qsa_pfdev / Target::k_qsa_pfdev)
     testHcDnrDefault();  // v0252-qwen4-hcdnrdef (fails to build before the change: no Flags::hc_dnr / parseHcDnr / Target::k_hc_dnr)
     testNgram4Plan();  // v0252-qwen4-ngram (fails to build before the change: no Item::ngram4 / NgramPrec / Target::ple)
