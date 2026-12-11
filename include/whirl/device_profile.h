@@ -591,7 +591,7 @@ inline constexpr Profile k_profile_gfx1151{
     // the screens w4a4vram-pp / w4a4vram-long (speed_defaults w4a4-iu4-copy-when-fits-gfx1151)
     .w4a4_dense_fast_copy = 1,
     .gemm_tail = false,  // v0252-pp2k2: the 8060S keeps the 0.2.5.1 GEMM plans (object compare only)
-    .dense_fq8 = 0,  // v0252-qwen4-8sdfq8: off until the screen scratch/qwen4_8sdfq8/screen.ps1 (WHIRL_DENSE_FQ8=1 vs 0) decides
+    .dense_fq8 = 1,  // v0252-qwen4-8sdfq8 round 3: c2g8x for HC down + shared-expert down (shape gate); speed_defaults row densefq8-gfx1151
     // v0252-8smoe (A): COMB 5 for Ornith fast (moeskip on). Shipped exe ef5652c, WHIRL_MOEP_COMB=5 against the shipped fast
     // default (KB v0252-retest:comb5-8s-ship, 4 rounds): pp 8192 +1.08 % +-1.07, pp 32768 +1.31 % +-0.83; the long band
     // (98304) is spec progress/8smoe-comb5-long.json
