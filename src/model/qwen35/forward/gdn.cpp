@@ -151,7 +151,14 @@ void Context::gdnChunked(std::size_t i, DevPtr conv_o, DevPtr alpha_b, DevPtr be
                     I(H), I(Hk), I(n), I(nch), I(ch), scale);
         q4prof::gdnSub(stream, q4prof::gdn_prep);  // v0252-qwen4-gdnpf
         // state in place (curr_state == state); no fused output norm (on_* = null)
-        hip::launch(k.gdn_sx_scan, D(H), D(256), 0, stream, gc_u, gc_u + qk, gc_w, ssm_state[i], out, ssm_state[i], gc_m, gc_m + tp,
+        // v0252-qwen4-8sgdnsc (PLAN V1-174): flag gdn_scsplit = NG runs gdn_sx_scan_c<NG> on grid (H, NG) with 256 / NG
+        // threads (each head's value columns split over NG workgroups; bitwise gdn_sx_scan)
+        // round 2: gdn_scsplit_r / _rv run the spill-trimmed unsplit scans gdn_sx_scan_r / _rv (grid H, 256 threads)
+        const u32 ng = nf().gdn_scsplit;
+        const auto scan = ng == 1 ? k.gdn_sx_scan_c1 : ng == 2 ? k.gdn_sx_scan_c2 : ng == 4 ? k.gdn_sx_scan_c4 : ng == 8 ? k.gdn_sx_scan_c8 : decltype(k.gdn_sx_scan){};
+        const auto scan_r = ng == numerics::gdn_scsplit_r ? k.gdn_sx_scan_r : ng == numerics::gdn_scsplit_rv ? k.gdn_sx_scan_rv : decltype(k.gdn_sx_scan){};
+        const bool split = scan != nullptr;
+        hip::launch(split ? scan : scan_r != nullptr ? scan_r : k.gdn_sx_scan, D(H, split ? ng : 1), D(split ? 256 / ng : 256), 0, stream, gc_u, gc_u + qk, gc_w, ssm_state[i], out, ssm_state[i], gc_m, gc_m + tp,
                     gc_u + 2 * qk, I(H), I(Hk), I(n), I(nch), scale, u64(0), u64(0), u64(0), u64(0), 0.0f, false);
         return;
     }

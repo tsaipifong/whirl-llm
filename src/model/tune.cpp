@@ -902,6 +902,10 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     // GDN-8S (tune.cpp:905-909 before N2b): the gfx1151 strix-llama.cpp chunked prefill's device, kernels and shape
     t.strix_profile = prof.gdn_strix;
     t.k_gdn_sx = m.k.gdn_sx_prep != nullptr && m.k.gdn_sx_scan != nullptr;
+    // v0252-qwen4-8sgdnsc: the column-split scans (flag gdn_scsplit); round 3: the card's default gdn_sx_scan_rv
+    t.gdn_scan_rv_profile = prof.gdn_scan_rv;
+    t.k_gdn_scsplit = m.k.gdn_sx_scan_c1 != nullptr && m.k.gdn_sx_scan_c2 != nullptr && m.k.gdn_sx_scan_c4 != nullptr &&
+                      m.k.gdn_sx_scan_c8 != nullptr && m.k.gdn_sx_scan_r != nullptr && m.k.gdn_sx_scan_rv != nullptr;
     t.gdn_strix_shape = m.cfg.d_state == 128 && m.cfg.headV() == 128 && m.cfg.n_k_heads > 0 && m.cfg.n_v_heads % m.cfg.n_k_heads == 0 &&
                         m.cfg.n_v_heads / m.cfg.n_k_heads <= 4;
     t.k_gemm8t = m.hasTiledFp8();

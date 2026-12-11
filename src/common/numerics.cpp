@@ -255,6 +255,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"GEMMH16", &S::gemmh16},  // v0252-qwen4-r97gemmo (16-wave gemmh twins, per-card default, same bits)
         {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (parallel PLE gate kernel of a prefill, per-card per-mode default)
         {"PLE_GATES", &S::ple_gates},  // v0252-qwen4-r97pleg (coalesced PLE gate kernel, same bits, per-card default)
+        {"GDN_SCSPLIT", &S::gdn_scsplit},  // v0252-qwen4-8sgdnsc (strix chunked scan split over value-column groups, same bits)
     }};
     return t;
 }
@@ -749,6 +750,18 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
     // on (balance / fast) the forward takes ple_gate_xp first.
     if (t.k_ple_gates)
         F.ple_gates = e.ple_gates && *e.ple_gates == "1" ? true : e.ple_gates && *e.ple_gates == "0" ? false : t.ple_gates_profile;
+    // v0252-qwen4-8sgdnsc (PLAN V1-174): the strix chunked scan with each head's value columns split over N workgroups
+    // (gdn_sx_scan_c<N>: the same per-column arithmetic and order, bitwise gdn_sx_scan, so every mode). Only where the
+    // strix prefill runs (flag gdn_strix) and the code object has the kernels; WHIRL_GDN_SCSPLIT = 1 / 2 / 4 / 8, any
+    // other value = the default. Round 3: the default is the card's row (Target::gdn_scan_rv_profile -> gdn_scsplit_rv, the
+    // spill-trimmed gdn_sx_scan_rv: gfx1151 on), so WHIRL_GDN_SCSPLIT=0 is the old gdn_sx_scan.
+    F.gdn_scsplit = 0;
+    if (F.gdn_strix && t.k_gdn_scsplit) {
+        const std::uint32_t def = t.gdn_scan_rv_profile ? gdn_scsplit_rv : 0u;
+        const std::string v = e.gdn_scsplit ? *e.gdn_scsplit : std::string();
+        F.gdn_scsplit = v == "0" ? 0u : v == "1" ? 1u : v == "2" ? 2u : v == "4" ? 4u : v == "8" ? 8u
+                        : v == "r" ? gdn_scsplit_r : v == "rv" ? gdn_scsplit_rv : def;  // round 2: r / rv
+    }
 }
 
 // tune.cpp:939-982 on the item table (the per-item overrides, WHIRL_Q8DEC, relaxacc, noteSwitches) and the flags

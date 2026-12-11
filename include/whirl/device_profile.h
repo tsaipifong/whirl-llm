@@ -344,6 +344,10 @@ struct Profile {
     // per weight). WHIRL_FASTDMX=1 / =0 force it on / off (fast); precise / balance never. Off on both cards until the paired
     // screen (scratch/qwen4_fastdmx/screen.ps1) decides.
     bool fast_dmx;
+    // v0252-qwen4-8sgdnsc round 3 (PLAN V1-174): the default of the spill-trimmed strix chunked scan gdn_sx_scan_rv
+    // (numerics::Target::gdn_scan_rv_profile -> flag gdn_scsplit = numerics::gdn_scsplit_rv wherever the strix prefill runs;
+    // bitwise gdn_sx_scan, so every mode). WHIRL_GDN_SCSPLIT overrides it (0 = gdn_sx_scan). gfx1151 object only.
+    bool gdn_scan_rv;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -457,6 +461,7 @@ inline constexpr Profile k_profile_gfx1201{
     .ple_gatep_fast = true,  // v0252-qwen4-r97pleg: fast-only rescreen 12-11 16:37 (warm) fast 8k pp +1.63 % +-0.34 GAIN, 2k +0.20 % +-0.38 OPEN, tg OPEN (2k -0.06 % +-0.65, 8k -0.11 % +-0.32); replaces the inferred ple_gate_xs path for fast
     .ple_gates = true,  // v0252-qwen4-r97pleg: ple_gate_xs, bitwise == ple_gate_x (kt plegs), every mode where ple_gatep is off (precise on gfx1201): precise 8k pp +0.79 % +-0.11 GAIN, 2k +0.49 % +-1.09 OPEN, tg OPEN
     .fast_dmx = true,  // v0252-qwen4-fastdmx2 (copies after all weights): screen 12-11 05:04 tg 2k +11.77 % +-1.06, 8k +11.10 % +-0.67 GAIN; pp 2k +0.03 % +-0.58 OPEN, 8k +0.16 % +-0.14 GAIN
+    .gdn_scan_rv = false,  // v0252-qwen4-8sgdnsc: no gdn_sx_scan_rv in the gfx1201 object
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -634,6 +639,7 @@ inline constexpr Profile k_profile_gfx1151{
     .ple_gatep_fast = true,  // v0252-qwen4-pleg: same kernel as balance; fast 2k pp +1.85 % +-2.22 OPEN (screen 12-10 14:23)
     .ple_gates = false,  // v0252-qwen4-r97pleg: no ple_gate_xs in the gfx1151 object
     .fast_dmx = true,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +20.51 % +-1.92, 8k +19.65 % +-1.75 GAIN; pp 2k +0.05 % +-0.71 OPEN, 8k +0.01 % +-0.12 FLAT
+    .gdn_scan_rv = true,  // v0252-qwen4-8sgdnsc: screen 12-11 17:26 (rv vs gdn_sx_scan, ABBA 8): balance pp 2k +1.94 % +-0.53, 8k +1.50 % +-0.15; fast pp 2k +1.64 % +-0.31, 8k +1.59 % +-0.20 GAIN; tg OPEN; speed_defaults row gdn-scan-rv-gfx1151
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no
