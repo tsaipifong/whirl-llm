@@ -674,7 +674,7 @@ void testOpsGemmFq8Dense() {
         return m;
     };
     const auto hcd = q8(260, 8192), sgu = q8(512, 2048), sdn = q8(2048, 512);
-    const auto odd = q8(512, 2080);  // 65 blocks: not whole 64-column K chunks
+    const auto odd = q8(260, 8224);  // 257 blocks: not whole 64-column K chunks (round 3: a K that passes fq8_dense_kmin)
     auto mxg = mat(GgmlType::mxfp4, 512, 2048);
     mxg.row_bytes = 2048 / 256 * 136;
     static const kn::KernelTable kb = gemmTable(true, true, false);
@@ -700,8 +700,22 @@ void testOpsGemmFq8Dense() {
     p = ops::chooseGemmF16(hcd, 4096, deq2, d5, k);
     CHECK(p.kind == ops::GemmKind::gemmfq && !p.dequant && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 32 && p.grid.y == 2 &&
           p.grid.z == 1 && p.block.x == 256 && p.bits == ops::BitClass::f16_gemm);
+    // round 3: the 512 x K 2048 shape (shared-expert gate / up, attention k / v) stays on dequant + c2 at the default limits
+    // (fq8_dense_kmin 4096, fq8_dense_rmin 2048); lowered limits route it
+    CHECK(d5.fq8_dense_kmin == 4096 && d5.fq8_dense_rmin == 2048);
     p = ops::chooseGemmF16(sgu, 4096, deq2, d5, k);
+    CHECK(p.kind == ops::GemmKind::gemmc && p.dequant && nameOf(p.dq) == "dequant_f16_q8_0");
+    ops::GemmFlags lo = d5;
+    lo.fq8_dense_kmin = 2048;
+    p = ops::chooseGemmF16(sgu, 4096, deq2, lo, k);
     CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 32 && p.grid.y == 2);
+    lo.fq8_dense_kmin = 4096;
+    lo.fq8_dense_rmin = 512;
+    CHECK(ops::chooseGemmF16(sgu, 4096, deq2, lo, k).kind == ops::GemmKind::gemmfq);
+    // the HC down (K 8192) and shared-expert down (2048 rows) shapes route at the defaults; one row / one column short does not
+    CHECK(ops::chooseGemmF16(q8(260, 4096), 4096, deq2, d5, k).kind == ops::GemmKind::gemmfq);
+    CHECK(ops::chooseGemmF16(q8(260, 4032), 4096, deq2, d5, k).dequant);
+    CHECK(ops::chooseGemmF16(q8(2047, 512), 4096, deq2, d5, k).dequant);
     p = ops::chooseGemmF16(sdn, 2027, deq2, d5, k);
     CHECK(p.kind == ops::GemmKind::gemmfq && nameOf(p.f) == "gemmfq8_c2g8x_q8_0" && p.grid.x == 16 && p.grid.y == 8);
     p = ops::chooseGemmF16(hcd, 2027, static_cast<std::uint8_t>(G + 0), d5, k);  // any dequant slot
@@ -721,8 +735,8 @@ void testOpsGemmFq8Dense() {
     ops::GemmFlags h = d5;
     h.out_h16 = true;
     CHECK(ops::chooseGemmF16(sgu, 4096, deq2, h, k).kind != ops::GemmKind::gemmfq);
-    CHECK(ops::chooseGemmF16(sgu, 1024, deq2, d5, k).dequant);
-    p = ops::chooseGemmF16(sgu, 1025, deq2, d5, k);
+    CHECK(ops::chooseGemmF16(hcd, 1024, deq2, d5, k).dequant);
+    p = ops::chooseGemmF16(hcd, 1025, deq2, d5, k);
     CHECK(p.kind == ops::GemmKind::gemmfq && p.grid.x == 9);
     CHECK(ops::chooseGemmF16(odd, 4096, deq2, d5, k).dequant);
     CHECK(ops::chooseGemmF16(mxg, 4096, deq2, d5, k).kind == ops::GemmKind::gemmc);

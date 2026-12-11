@@ -327,7 +327,9 @@ GemmPlan chooseGemmF16(const MatShape& w, std::uint32_t n, std::uint8_t tuned, c
     }
     // v0252-qwen4-8sdfq8 (PLAN V1-174, GemmFlags::fq8_dense): a Q8_0 dequant choice -> the fused-dequant gemmfq8 of the mode
     // (bitwise == dequant_f16_q8_0 + gemm_c<i>_f16 / gemmh_f16: the same f16 weights in LDS, the same WMMA chain over k)
-    if (f.fq8_dense > 0 && choice >= G && w.ty == GgmlType::q8_0 && !f.out_h16 && !w4s && n >= f.fdq_min && w.ncols % 64 == 0) {
+    // round 3: only the shapes that won inside the forward (GemmFlags::fq8_dense_kmin / fq8_dense_rmin)
+    if (f.fq8_dense > 0 && choice >= G && w.ty == GgmlType::q8_0 && !f.out_h16 && !w4s && n >= f.fdq_min && w.ncols % 64 == 0 &&
+        (w.ncols >= f.fq8_dense_kmin || w.nrows >= f.fq8_dense_rmin)) {
         const GemmPlan q = fq8Plan(w, n, fq8ModeSlot(f.fq8_dense), f.fq8_dense >= 3, f.fq8_dense == 5, k);
         if (q.f != nullptr) return q;
     }

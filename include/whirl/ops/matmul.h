@@ -197,6 +197,13 @@ struct GemmFlags {
     // the same f16 weights in LDS, the same WMMA chain over k). Every other plan (fused, gemms, gemvh, gemmhq, f16 outputs) is
     // unchanged. Context::gemmFlags from WHIRL_DENSE_FQ8 (denseFq8Mode), else device::Profile::dense_fq8 (off everywhere)
     int fq8_dense = 0;
+    // round 3 (RGP dfq8on vs 876b, 8060S balance 8k, same 3072-row forward): only a matrix with ncols >= fq8_dense_kmin (HC
+    // down_inject 260 x K 8192: -2.6 % in the forward) or nrows >= fq8_dense_rmin (shared-expert down 2048 x K 512: -20 %)
+    // takes fq8_dense. The 512 x K 2048 shape (shared-expert gate / up, attention k / v) stays on dequant + gemm_c2_f16: its
+    // first call after the routed experts (cold f16 input) ran 1189 us fused vs 787 us dequant + c2 (+51 %), more than the
+    // -4 % of the warm calls give back (progress\v0252-qwen4-8sdfq8.HANDOFF.md round 3)
+    std::uint32_t fq8_dense_kmin = 4096;
+    std::uint32_t fq8_dense_rmin = 2048;
 };
 enum class GemmKind : std::uint8_t { gemvh, gemms, gemmhq, gemmh, gemmc, gemmfq };
 struct GemmPlan {

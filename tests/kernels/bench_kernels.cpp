@@ -16,6 +16,8 @@
 //   gdn   gdn_step_norm (one decode row, 48 v heads x 128 x 128 state)
 //   fdq   in-object A/B: dequant_f16_mxfp4 + gemm_c<i>_f16 (the shipped MXFP4 dequant choice) vs gemmfq_<v>_mxfp4 (gfx1151),
 //         B bitwise == A on the full output first, then ABBA pairs; rows --fdq-n, slots --fdq-v (v0251-a3port)
+//   fdq8  in-object A/B: dequant_f16_q8_0 + gemm_c2_f16 vs gemmfq8_<c2g8x|c2|t2>_q8_0 (gfx1151) at the Qwen4 dense Q8_0
+//         prefill shapes, B bitwise == A first, then ABBA pairs + geometric mean; rows --fdq-n, kernels --fdq-v (v0252-qwen4-8sdfq8)
 //   ws4r  in-object A/B: attn_wsplit1 / attn_wsplit2 (_q8) vs attn_ws4r1 / 2 [b] (_q8) (gfx1201 decode / verify
 //         attention, Swift 24 / 4 heads, L 2k..128k, 1 / 2 / 4 rows; v0252-ws4r97)
 //   silu  in-object A/B (v0252-silu, gfx1201): silu_mul_x8h vs silu_mul_x8w / silu_mul_x8w4 on the real Ornith f16 g / u of
@@ -1438,6 +1440,152 @@ void benchFdq(Env& e) {
                     for (int t = 0; t < ct && t < n; ++t)
                         got.insert(got.end(), all.begin() + static_cast<std::ptrdiff_t>(t) * nrows,
                                    all.begin() + static_cast<std::ptrdiff_t>(t) * nrows + cr);
+                    return got;
+                };
+                k.verify = [&m, &xh, cr, ct, ncols, n](const std::vector<float>& got) {
+                    const int tt = std::min(ct, n);
+                    std::vector<float> wf(static_cast<std::size_t>(cr) * ncols);
+                    std::vector<std::uint16_t> wh(static_cast<std::size_t>(ncols));
+                    for (int r = 0; r < cr; ++r) {
+                        ref::dequantRowF16(m.type, m.data.data() + static_cast<std::size_t>(r) * m.row_bytes, ncols, wh.data());
+                        for (int q = 0; q < ncols; ++q) wf[static_cast<std::size_t>(r) * ncols + q] = h2f(wh[static_cast<std::size_t>(q)]);
+                    }
+                    std::vector<float> xf(static_cast<std::size_t>(tt) * ncols);
+                    for (std::size_t i = 0; i < xf.size(); ++i) xf[i] = h2f(xh[i]);
+                    std::vector<double> ry, rs;
+                    ref::gemvF64(wf, cr, ncols, xf.data(), tt, ncols, ry, rs);
+                    return cmpTol("vs CPU (" + std::to_string(cr) + " rows x " + std::to_string(tt) + " tokens)", got, ry, rs, 1e-4, 1e-6);
+                };
+                k.bitwise_b = [&c, &k, &y, n, nrows]() -> std::pair<std::size_t, std::size_t> {
+                    const std::size_t cnt = static_cast<std::size_t>(n) * nrows;
+                    y.fill(0xff);
+                    k.call(k.fa, 0);
+                    c.sync();
+                    const std::vector<float> ya = y.down<float>(cnt);
+                    y.fill(0x7f);  // a different fill: an output B never writes cannot match A by accident
+                    k.call_b(0);
+                    c.sync();
+                    const std::vector<float> yb = y.down<float>(cnt);
+                    std::size_t bad = 0;
+                    for (std::size_t i = 0; i < cnt; ++i) bad += std::memcmp(&ya[i], &yb[i], 4) != 0;
+                    return {cnt, bad};
+                };
+                runCell(e, k);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fdq8 (v0252-qwen4-8sdfq8 round 2, PLAN V1-174)
+// In-object A/B per dense Q8_0 prefill shape that GemmFlags::fq8_dense (WHIRL_DENSE_FQ8) can route on the 8060S: A = the
+// shipped dequant choice, dequant_f16_q8_0 into an f16 scratch then gemm_c2_f16 (RGP 876b: every one of these 121 calls is
+// c2); B = gemmfq8_<v>_q8_0 on the raw Q8_0 weights (c2g8x = the WHIRL_DENSE_FQ8=1 kernel, c2, t2). B must be bitwise == A
+// on the full output first (the kernel identity), then ABBA pairs in one process (Bench::runAB) with the geometric mean
+// of the paired ratios and its 95 % interval. Shapes (Qwen4-35B-A3B, synthetic Q8_0 blocks: the time does not depend on
+// the values): HC down_inject 260 x K 8192, shared-expert gate / up and attention k / v 512 x K 2048, shared-expert down
+// 2048 x K 512. Rows --fdq-n (default 2048 4096 8192: a 2k prompt, the 8k forward at WHIRL_PREFILL_CHUNK 4096, one 8k
+// forward), kernels --fdq-v (c2g8x, c2, t2; default all three).
+void benchFdq8(Env& e) {
+    Ctx& c = e.c;
+    c.rep.family = "fdq8";
+    if (c.mod.arch() != hip::Arch::gfx1151) {
+        c.rep.skip("fdq8", "bench fdq8", "gemmfq8 exists only in the gfx1151 code object");
+        return;
+    }
+    const int ti = static_cast<int>(QType::q8_0);
+    const hip::Function dq = c.k.dequant_f16[ti];
+    // round 3: --fdq-a picks A's gemm config (the shape's tuned dequant choice; RGP: HC down at 1024 rows takes c7)
+    const int acfg = e.o.fdq_a;
+    if (acfg < 0 || static_cast<std::size_t>(acfg) >= wk::kGemmCfgs.size()) {
+        Result r;
+        r.name = "bench fdq8: --fdq-a " + std::to_string(acfg) + " is not a kGemmCfgs index";
+        r.pass = false;
+        c.rep.add(r);
+        return;
+    }
+    const hip::Function ga = c.k.gemmc[static_cast<std::size_t>(acfg)][static_cast<int>(QType::f16)];
+    if (!dq || !ga) {
+        c.rep.skip("fdq8", "bench fdq8", "no dequant_f16_q8_0 / gemm_c" + std::to_string(acfg) + "_f16 in this code object");
+        return;
+    }
+    struct Fq8B {
+        std::string v;
+        wk::GemmCfg g;
+    };
+    const Fq8B all_b[] = {{"c2g8x", wk::kGemmFqCfgs[0]}, {"c2", wk::kGemmFqCfgs[0]}, {"t2", wk::kGemmFqCfgs[1]}};
+    std::vector<Fq8B> bs;
+    for (const Fq8B& b : all_b)
+        if (e.o.fdq_v.empty() || std::find(e.o.fdq_v.begin(), e.o.fdq_v.end(), b.v) != e.o.fdq_v.end()) bs.push_back(b);
+    for (const std::string& v : e.o.fdq_v) {
+        bool known = false;
+        for (const Fq8B& b : all_b) known = known || b.v == v;
+        if (!known) {
+            Result r;
+            r.name = "bench fdq8: --fdq-v " + v + " is not one of c2g8x / c2 / t2";
+            r.pass = false;
+            c.rep.add(r);
+        }
+    }
+    struct Shape {
+        const char* label;
+        int nrows, ncols;
+    };
+    const Shape shapes[] = {{"hc_down_inject", 260, 8192}, {"shexp_gu_attn_kv", 512, 2048}, {"shexp_down", 2048, 512}};
+    const std::vector<int> ns = !e.o.fdq_n.empty() ? e.o.fdq_n : std::vector<int>{2048, 4096, 8192};
+    const auto& ac = wk::kGemmCfgs[static_cast<std::size_t>(acfg)];
+    const std::string a_name = "dequant_f16_q8_0+gemm_c" + std::to_string(acfg) + "_f16";
+    for (const Shape& sh : shapes) {
+        const int nrows = sh.nrows, ncols = sh.ncols;
+        const HostMat m = randomMat(c, QType::q8_0, nrows, ncols);
+        const DevCopies wc = upload(e, m.data);
+        const std::uint64_t rb = m.row_bytes;
+        auto w16 = std::make_shared<Buf>(static_cast<std::size_t>(nrows) * ncols * 2);
+        const std::uint64_t groups = static_cast<std::uint64_t>(ncols / 8) * nrows;
+        const int cr = std::min(nrows, 64), ct = 8;
+        for (const int n : ns) {
+            if (n < 1) continue;
+            const std::vector<float> x = c.randn(static_cast<std::size_t>(n) * ncols);
+            std::vector<std::uint16_t> xh(x.size());
+            for (std::size_t i = 0; i < x.size(); ++i) xh[i] = f2h(x[i]);
+            Buf x16(xh), y(static_cast<std::size_t>(n) * nrows * 4);
+            for (const Fq8B& sb : bs) {
+                const std::string bname = "gemmfq8_" + sb.v + "_q8_0";
+                const hip::Function fb = c.fnOpt(bname);
+                if (!fb) {
+                    Result r;
+                    r.name = "bench fdq8: " + bname + " not in this code object";
+                    r.pass = false;  // a missing B is a failure, never a silent skip (the family exists to time it)
+                    c.rep.add(r);
+                    continue;
+                }
+                const wk::GemmCfg g = sb.g;
+                Cell k;
+                k.ci = e.info("fdq8", a_name, std::string(sh.label) + ".n" + std::to_string(n) + "." + sb.v, shapeStr(nrows, ncols));
+                k.ci.settings = e.settings(static_cast<std::uint64_t>(wc.n()) * m.data.size(), wc.n());
+                k.ci.flops = 2.0 * n * nrows * ncols;
+                k.kernel = a_name;
+                k.kernel_b = bname;
+                k.geo = true;
+                k.fa = ga;
+                k.call = [&c, &wc, &x16, &y, w16, dq, ac, groups, rb, ncols, nrows, n](hip::Function f, std::uint64_t r) {
+                    hip::launch(dq, {static_cast<unsigned>(std::min<std::uint64_t>((groups + 255) / 256, 65535)), 1, 1}, {256, 1, 1}, 0, c.s, wc.at(r),
+                                rb, w16->p(), ncols, nrows);
+                    hip::launch(f, {cdiv(n, ac.bn), cdiv(nrows, ac.bm), 1}, {static_cast<unsigned>(ac.nth), 1, 1}, 0, c.s, w16->p(),
+                                static_cast<std::uint64_t>(ncols) * 2, x16.p(), y.p(), ncols, nrows, n, 0);
+                };
+                k.call_b = [&c, &wc, &x16, &y, fb, g, rb, ncols, nrows, n](std::uint64_t r) {
+                    hip::launch(fb, {cdiv(n, g.bn), cdiv(nrows, g.bm), 1}, {static_cast<unsigned>(g.nth), 1, 1}, 0, c.s, wc.at(r), rb, x16.p(), y.p(),
+                                ncols, nrows, n, 0);
+                };
+                k.run = [&c, &k, &y, n, nrows, cr, ct](hip::Function f) {
+                    y.fill(0xff);
+                    k.call(f, 0);
+                    c.sync();
+                    const auto yall = y.down<float>(static_cast<std::size_t>(n) * nrows);
+                    std::vector<float> got;
+                    for (int t = 0; t < ct && t < n; ++t)
+                        got.insert(got.end(), yall.begin() + static_cast<std::ptrdiff_t>(t) * nrows,
+                                   yall.begin() + static_cast<std::ptrdiff_t>(t) * nrows + cr);
                     return got;
                 };
                 k.verify = [&m, &xh, cr, ct, ncols, n](const std::vector<float>& got) {
@@ -3529,7 +3677,7 @@ void benchHcn(Env& e) {
 
 }  // namespace
 
-const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq", "pleg", "hcn"};
+const char* const kBenchFamilies[] = {"gemv", "gemvh", "gemm", "attn", "moe", "gdn", "fdq", "ggemv", "ws4r", "silu", "lsplit", "argmax", "moepc", "dq4s", "ws4s", "w4a4p", "w4q", "headq", "pleg", "hcn", "fdq8"};
 
 bool benchFamilyKnown(const std::string& f) {
     for (const char* n : kBenchFamilies)
@@ -3582,7 +3730,7 @@ void runBench(Ctx& c, const BenchOpts& o) {
     const F fams[] = {{"gemv", benchGemv}, {"gemvh", benchGemvh}, {"gemm", benchGemm}, {"attn", benchAttnDecode}, {"moe", benchMoe}, {"gdn", benchGdn},
                       {"fdq", benchFdq}, {"ggemv", benchGGemv}, {"ws4r", benchWs4r}, {"silu", benchSilu}, {"lsplit", benchLsplit},
                       {"argmax", benchArgmax}, {"moepc", benchMoepc}, {"dq4s", benchDq4s}, {"ws4s", benchWs4s}, {"w4a4p", benchW4a4p}, {"w4q", benchW4q},
-                      {"headq", benchHeadq}, {"pleg", benchPleg}, {"hcn", benchHcn}};
+                      {"headq", benchHeadq}, {"pleg", benchPleg}, {"hcn", benchHcn}, {"fdq8", benchFdq8}};
     for (const F& f : fams) {
         if (!o.families.count(f.name)) continue;
         std::printf("== bench %s\n", f.name);
