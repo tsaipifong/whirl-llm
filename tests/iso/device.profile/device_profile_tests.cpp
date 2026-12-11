@@ -46,7 +46,8 @@ void testProfiles() {
     // v0252-qwen4-r97c0 (PLAN V1-169): the device-written QSA prefill rows: gfx1201 balance / fast on, gfx1151 off
     CHECK(a.qsa_pfdev_balance && a.qsa_pfdev_fast && !b.qsa_pfdev_balance && !b.qsa_pfdev_fast);
     // v0252-qwen4-pleg (PLAN V1-169): the parallel PLE gate kernel: gfx1201 off (no kernel), gfx1151 as screened
-    CHECK(!a.ple_gatep_balance && !a.ple_gatep_fast && b.ple_gatep_balance && b.ple_gatep_fast);
+    CHECK(a.ple_gatep_balance && a.ple_gatep_fast && b.ple_gatep_balance && b.ple_gatep_fast);  // v0252-qwen4-r97pleg: gfx1201 balance / fast on
+    CHECK(a.ple_gates && !b.ple_gates);  // v0252-qwen4-r97pleg: ple_gate_xs on gfx1201 (every mode), no kernel on gfx1151
     // v0252-qwen4-fastdmx (PLAN V1-174): the fast dense Q8_0 -> MXFP4 load: off on both rows until the paired screen decides
     CHECK(a.fast_dmx && b.fast_dmx);  // v0252-qwen4-fastdmx2: on for both cards (R9700 screen 12-11 05:04, 8060S 03:48)
     // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off

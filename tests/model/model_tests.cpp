@@ -2868,6 +2868,7 @@ void testEnvSnapshot() {
                                      "QSA_PFDEV",  // v0252-qwen4-r97c0: numerics loadFlags, not in the exec dump (unit testQsaPfdevDefault)
                                      "GEMMH16",  // v0252-qwen4-r97gemmo: numerics loadFlags, not in the exec dump (unit numerics_plan GEMMH16 cases)
                                      "PLE_GATEP",  // v0252-qwen4-pleg: numerics loadFlags, not in the exec dump (unit testPleGatepDefault)
+                                     "PLE_GATES",  // v0252-qwen4-r97pleg: numerics loadFlags, not in the exec dump (unit testPleGatesDefault)
                                      "FAST_KVQ8H",  // v0252-8sq4: Model::load -> numerics::fastKvQ8hMoe (contract testFastKvQ8hMoe)
                                      "DQ_FULL",  // v0252-kvlong2: Model::load -> allocScratch dq_ctx (iso model.scratch dq_copy_covers_context)
                                      "GEMM_TAIL",  // v0252-pp2k2: Model::load -> config::gemmTailEnv (iso env_snapshot, forward.dispatch gemm_tail_launches)
@@ -3432,6 +3433,8 @@ nu::Target targetOf(const q::Model& m) {
     t.k_ple_gatep = m.k.ple_gate_xp != nullptr;  // v0252-qwen4-pleg (tune.cpp numericsTarget)
     t.ple_gatep_balance = whirl::device::profile(m.arch).ple_gatep_balance;
     t.ple_gatep_fast = whirl::device::profile(m.arch).ple_gatep_fast;
+    t.k_ple_gates = m.k.ple_gate_xs != nullptr;  // v0252-qwen4-r97pleg (tune.cpp numericsTarget)
+    t.ple_gates_profile = whirl::device::profile(m.arch).ple_gates;
     t.attn_sxn_profile = whirl::device::profile(m.arch).attn_sx_nosel;  // v0252-attnsx
     t.moep_comb_fast_skip_profile = whirl::device::profile(m.arch).moep_comb_fast_skip;  // v0252-8smoe (A)
     t.moep_guw_profile = whirl::device::profile(m.arch).moep_guw;  // v0252-8smoe (B)
@@ -5552,6 +5555,7 @@ int main(int argc, char** argv) {
     testQwen4Ple();  // v0252-qwen4-ple
     testQwen4PleKernels();  // v0252-qwen4-pledev: the prefill PLE kernels' host twins vs applyRows, bit for bit
     testQwen4PleGatep();  // v0252-qwen4-pleg: ple_gate_xp's host twin vs ple_gate_x within the summation order
+    testQwen4PleGates();  // v0252-qwen4-r97pleg: ple_gate_xs's host twin vs ple_gate_x, bit for bit
     testQwen4Qsa();  // v0252-qwen4-qsa
     testQwen4QsaSparse();  // v0252-qwen4-sparse: the QSA kernels past 2051 tokens through their host twins
     testQwen4Load();  // v0252-qwen4-load

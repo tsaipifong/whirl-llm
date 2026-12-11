@@ -829,7 +829,8 @@ void loadMisc(MiscKernels& k, const Loader& L) {
         {&KernelTable::hc_up_gm_q8_0, "hc_up_gm_q8_0"},  // v0252-qwen4-prefill c4 (gfx1151 only): up GEMM + gate-mean epilogue
         {&KernelTable::ple_gate_x, "ple_gate_x"},  // v0252-qwen4-pledev (both sets): qwen4exp PLE injection of a prefill
         {&KernelTable::ple_conv_inject, "ple_conv_inject"},
-        {&KernelTable::ple_gate_xp, "ple_gate_xp"},  // v0252-qwen4-pleg (gfx1151 only): parallel ple_gate_x (flag ple_gatep)
+        {&KernelTable::ple_gate_xp, "ple_gate_xp"},  // v0252-qwen4-pleg (both sets since v0252-qwen4-r97pleg): parallel ple_gate_x (flag ple_gatep)
+        {&KernelTable::ple_gate_xs, "ple_gate_xs"},  // v0252-qwen4-r97pleg (gfx1201 only): ple_gate_x's bits, coalesced (flag ple_gates)
         {&KernelTable::hc_down_ps_q8_0, "hc_down_ps_q8_0"},  // v0252-qwen4-hcfuse (both sets): HC down split-K GEMM + lo
         {&KernelTable::hc_lo_ps, "hc_lo_ps"},
         {&KernelTable::hc_comb_norm_v4, "hc_comb_norm_v4"},  // v0252-qwen4-hcfuse (both sets): float4 hc_comb_norm (balance / fast prefill)

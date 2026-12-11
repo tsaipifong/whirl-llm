@@ -974,9 +974,12 @@ struct MiscKernels {
     // optional (v0252-qwen4-pledev, both sets, kernels/shared/ple_rows_kernels.h): the qwen4exp PLE injection of a prefill on the
     // device (Context::pleBlock, default on, WHIRL_PLE_DEV=0 = host; forward/ple.cpp; null: the host path)
     F ple_gate_x{}, ple_conv_inject{};
-    // optional (v0252-qwen4-pleg, gfx1151 object only, kernels/gfx1151/ple_rows.hip): ple_gate_x with one 256-thread block per
+    // optional (v0252-qwen4-pleg, both objects since v0252-qwen4-r97pleg, kernels/shared/ple_gatep_kernels.h): ple_gate_x with one 256-thread block per
     // (row, stream) and tree sums (balance / fast prefill, numerics flag ple_gatep; null: ple_gate_x)
     F ple_gate_xp{};
+    // optional (v0252-qwen4-r97pleg, gfx1201 object only, kernels/ple_rows.hip): ple_gate_x's bits with coalesced loads
+    // staged through LDS (32 (row, stream) items per 256-thread block; numerics flag ple_gates, every mode; null: ple_gate_x)
+    F ple_gate_xs{};
     // optional (v0252-qwen4-hcfuse, both sets, kernels/gfx1151/gemm_hcdn.hip + kernels/gemm_hcdn.hip): the HC down GEMM of a balance /
     // fast prefill as split-K partials read from f32 xn and hc_lo over the partials (forward/hc.cpp; null: the tuned GEMM); and
     // (kernels/shared/hc_rows2_kernels.h) hc_comb_norm with float4 accesses (other sum-of-squares order: balance / fast prefill only)
