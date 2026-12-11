@@ -253,6 +253,13 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
                          k.hc_up_gm2v_q8_0 != nullptr  ? "hc_up_gm2v_q8_0 on (balance / fast prefill)"
                          : k.hc_up_gmv_q8_0 != nullptr ? "hc_up_gmv_q8_0 / hc_up_gmv_q8_0h on (prefill, same bits)"
                                                        : "hc_up_gm2v_q8_0 / hc_up_gmv_q8_0 not in the code object: scalar epilogue kept");
+        // v0252-qwen4-8shcupo: say once which up GEMM the f16-xn path takes when flag hc_upocc8s is on (WHIRL_HC_UPOCC8S or the
+        // card's row), so a screen / capture can be checked against a stale code object
+        const u32 oc = nf().hc_upocc8s;
+        if (oc >= 1 && oc <= 4)
+            std::fprintf(stderr, "whirl: hc_upocc8s=%u: %s\n", static_cast<unsigned>(oc),
+                         k.hc_up_gmo_q8_0h[oc - 1] != nullptr ? "hc_up_gmo_q8_0h variant on where hc_up_gmv_q8_0h runs (f16-xn prefill, same bits)"
+                                                              : "hc_up_gmo_q8_0h variant not in the code object: hc_up_gmv_q8_0h kept");
     }
     const hip::Function g2 = hcb.upgm2_mode == 2 && k.hc_up_gm2b_q8_0 != nullptr ? k.hc_up_gm2b_q8_0
                              : hcb.upgm2_mode >= 1 && hcb.upepi_mode > 0 && k.hc_up_gm2v_q8_0 != nullptr ? k.hc_up_gm2v_q8_0
@@ -329,9 +336,14 @@ void Context::hcMixRows(const HcMixW& w, DevPtr res, u32 n, DevPtr out, bool kee
         if (g2_ok)
             hip::launch(k.hc_up_gm2vh_q8_0, D(E / 64, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
                         I(w.up.ncols), I(E), I(n), I(HC));
-        else if (upv && (x16 & 7) == 0)  // v0252-qwen4-8shcup (gfx1151): hc_up_gm_q8_0h's bits, 64 e x 128 tokens per block
-            hip::launch(k.hc_up_gmv_q8_0h, D(E / 64, (n + 127) / 128), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
-                        I(w.up.ncols), I(E), I(n), I(HC));
+        else if (upv && (x16 & 7) == 0) {  // v0252-qwen4-8shcup (gfx1151): hc_up_gm_q8_0h's bits, 64 e x 128 tokens per block
+            // v0252-qwen4-8shcupo (PLAN V1-175): flag hc_upocc8s = N (1..4) runs hc_up_gmo<N>_q8_0h - the same grid, block,
+            // arguments and bits, less LDS (more workgroups per WGP); needs ncols % 32 (BK 32; the up rank is a multiple of 64 here)
+            const u32 oc = nf().hc_upocc8s;
+            const hip::Function upk = oc >= 1 && oc <= 4 && k.hc_up_gmo_q8_0h[oc - 1] != nullptr ? k.hc_up_gmo_q8_0h[oc - 1] : k.hc_up_gmv_q8_0h;
+            hip::launch(upk, D(E / 64, (n + 127) / 128), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out, I(w.up.ncols), I(E),
+                        I(n), I(HC));
+        }
         else  // v0252-qwen4-xnh8s (gfx1151): hc_up_gm_q8_0's grid
             hip::launch(k.hc_up_gm_q8_0h, D(E / 16, (n + 63) / 64), D(256), 0, stream, w.up.ptr, w.up.row_bytes, hcb.xn, x16, out,
                         I(w.up.ncols), I(E), I(n), I(HC));

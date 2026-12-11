@@ -167,6 +167,7 @@ static const char* const k_fp_hashed[] = {
     "WHIRL_QSA_SCORE8",  // src/model/qwen35/forward/qsa.cpp (v0252-qwen4-qsaunion: 8-row indexer score tiles, the same scores; hashed to be safe)
     "WHIRL_QSA_SPARSE",  // src/config/env_snapshot.cpp (v0252-qwen4-sparse: qwen4exp block-sparse QSA past 2051 tokens, other attention and indexer-cache contents)
     "WHIRL_GEMMH16",  // src/common/numerics.cpp (v0252-qwen4-r97gemmo: plan flag gemmh16, the 16-wave gemmh twins; same bits, hashed to be safe)
+    "WHIRL_HC_UPOCC8S",  // src/common/numerics.cpp + src/model/qwen35/forward/hc.cpp (v0252-qwen4-8shcupo: plan flag hc_upocc8s, the less-LDS gfx1151 HC up GEMM; same bits, hashed to be safe)
     "WHIRL_GDN_SCSPLIT",  // src/common/numerics.cpp + src/model/qwen35/forward/gdn.cpp (v0252-qwen4-8sgdnsc: plan flag gdn_scsplit, the column-split strix scan; same bits, hashed to be safe)
     "WHIRL_PLE_GATEP",  // src/common/numerics.cpp + src/model/qwen35/forward/ple.cpp (v0252-qwen4-pleg: plan flag ple_gatep, parallel PLE gate kernel of a balance / fast prefill, gfx1151 only; other gate / norm bits, in bitsKey)
     "WHIRL_PLE_GATES",  // src/common/numerics.cpp + src/model/qwen35/forward/ple.cpp (v0252-qwen4-r97pleg: plan flag ple_gates, ple_gate_xs; same bits, hashed to be safe)

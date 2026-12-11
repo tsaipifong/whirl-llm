@@ -222,6 +222,7 @@ void testProfiles() {
     // v0252-qwen4-fastdmx (PLAN V1-174): the fast dense Q8_0 -> MXFP4 load: off on both rows until the paired screen decides
     CHECK(a.fast_dmx && b.fast_dmx);  // v0252-qwen4-fastdmx2: on for both cards (R9700 screen 12-11 05:04, 8060S 03:48)
     CHECK(!a.gdn_scan_rv && b.gdn_scan_rv);  // v0252-qwen4-8sgdnsc round 3: gfx1151 only (screen 12-11 17:26)
+    CHECK(a.hc_upocc8s == 0 && b.hc_upocc8s == 0);  // v0252-qwen4-8shcupo: no gmo kernels on gfx1201; gfx1151 off until the screen
     // v0252-qwen4-hcdnrdef (PLAN V1-169): the HC down split-K: gfx1201 balance "2f", gfx1201 fast off, gfx1151 off
     CHECK(std::string_view(a.hc_dnr_balance) == "2f" && std::string_view(a.hc_dnr_fast) == "0" &&
           std::string_view(b.hc_dnr_balance) == "0" && std::string_view(b.hc_dnr_fast) == "0");  // v0252-pp2k2 (F1): the GEMM token-tail split on the R9700 only (8060S unchanged)

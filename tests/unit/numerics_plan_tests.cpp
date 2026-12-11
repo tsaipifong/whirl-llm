@@ -117,6 +117,8 @@ nu::Target target(const CardFake& c, std::string_view model, bool kv_explicit) {
     t.ple_gates_profile = c.prof.ple_gates;
     t.k_gdn_scsplit = c.prof.numerics_8060s;  // v0252-qwen4-8sgdnsc (gfx1151 object)
     t.gdn_scan_rv_profile = c.prof.gdn_scan_rv;  // round 3 (tune.cpp numericsTarget)
+    t.k_hc_upocc8s = c.prof.numerics_8060s;  // v0252-qwen4-8shcupo (gfx1151 object: hc_up_gmo1..4_q8_0h)
+    t.hc_upocc8s_profile = c.prof.hc_upocc8s;  // (tune.cpp numericsTarget)
     t.moep_comb_fast_skip_profile = c.prof.moep_comb_fast_skip;  // v0252-8smoe (A, tune.cpp numericsTarget)
     t.moep_guw_profile = c.prof.moep_guw;  // v0252-8smoe (B, tune.cpp numericsTarget)
     t.moep_dhs_profile = c.prof.moep_dhs;  // v0252-8smoe2 (C, tune.cpp numericsTarget)
@@ -933,6 +935,7 @@ void testFastOnlyOverrides() {
         {"HC_XNH", 'L'},  // v0252-qwen4-xnhdef: HC xn as an f16 intermediate (item h16), balance / fast (testHcXnhDefault)
         {"HC_DNR", 'L'},  // v0252-qwen4-hcdnrdef: HC down split-K (another K sum order, item h16), balance / fast (testHcDnrDefault)
         {"GEMMH16", 'B'},  // v0252-qwen4-r97gemmo: 16-wave gemmh twins, the same WMMA chain per output (gemmobench SAME), every mode (testGemmh16Default)
+        {"HC_UPOCC8S", 'B'},  // v0252-qwen4-8shcupo: hc_up_gmo<N>_q8_0h, hc_up_gmv_q8_0h's WMMA chain and gate mean (hcb8o SAME), every mode (testHcUpocc8s)
         {"GDN_SCSPLIT", 'B'},  // v0252-qwen4-8sgdnsc: column-split strix scan, the same per-column chain (kt gdn_sx_scan_c*), every mode (testGdnScsplit)
         {"PLE_GATEP", 'L'},  // v0252-qwen4-pleg: parallel PLE gate kernel (tree sums), balance / fast (testPleGatepDefault)
         {"PLE_GATES", 'B'},  // v0252-qwen4-r97pleg: ple_gate_xs, ple_gate_x's serial sums with coalesced loads (kt plegs bitwise), every mode (testPleGatesDefault)
@@ -3470,6 +3473,70 @@ static void testGdnScsplit() {
     NCHECK(n_on > 0, "S5: no context takes the switch");
 }
 
+// v0252-qwen4-8shcupo (PLAN V1-175): flag hc_upocc8s (which gfx1151 HC up GEMM of the f16-xn prefill path runs; all bitwise
+// hc_up_gmv_q8_0h). U1 default: where the object has the kernels, the card's row (device::Profile::hc_upocc8s, 0 until the
+// screen), elsewhere 0. U2 WHIRL_HC_UPOCC8S = 0 / 1 / 2 / 3 / 4 sets exactly that there (any mode: a bitwise switch, no note),
+// moves bitsKey iff the value differs from the default, and changes no other flag. U3 any other value ("5" / "8" / "x" / "-1"
+// / "01") = the default plan. U4 no kernels (k_hc_upocc8s false) = 0 whatever the value. U5 the 8060S balance / fast plans
+// take the overrides (the test is not vacuous); a row value above 4 falls back to 0.
+static void testHcUpocc8s() {
+    auto pl = [](const nu::Target& t, const char* mode, const char* v) {
+        nu::Request r = nu::parseMode(mode, "t");
+        r.load_overrides = true;
+        if (v != nullptr) *r.env.find("HC_UPOCC8S") = std::string(v);
+        return nu::plan(r, t);
+    };
+    NCHECK(nu::EnvValues{}.find("HC_UPOCC8S") != nullptr, "U0 env field");
+    int n_on = 0;
+    for (const CardFake& c : k_cards) {
+        for (const char* model : {"swift", "moe"}) {
+            nu::Target t = target(c, model, false);
+            NCHECK(t.k_hc_upocc8s == c.prof.numerics_8060s, "U0 {} {}: k_hc_upocc8s only with the gfx1151 object", c.name, model);
+            NCHECK(t.hc_upocc8s_profile == c.prof.hc_upocc8s, "U0 {} {}: profile row", c.name, model);
+            for (const char* mode : {"precise", "balance", "fast"}) {
+                const nu::Plan d = pl(t, mode, nullptr);
+                const std::uint32_t def = t.k_hc_upocc8s && t.hc_upocc8s_profile <= 4 ? t.hc_upocc8s_profile : 0u;
+                NCHECK(d.flags.hc_upocc8s == def, "U1 {} {} {}: default", c.name, model, mode);
+                nu::Flags d0 = d.flags;
+                d0.hc_upocc8s = 0;
+                const std::pair<const char*, std::uint32_t> vals[] = {{"0", 0u}, {"1", 1u}, {"2", 2u}, {"3", 3u}, {"4", 4u}};
+                for (const auto& [vs, n] : vals) {
+                    const nu::Plan p = pl(t, mode, vs);
+                    const std::uint32_t want = t.k_hc_upocc8s ? n : 0u;
+                    NCHECK(p.flags.hc_upocc8s == want, "U2 {} {} {} ={}: flag", c.name, model, mode, vs);
+                    NCHECK(p.ignored == d.ignored, "U2 {} {} {} ={}: a note", c.name, model, mode, vs);
+                    nu::Flags rest = p.flags;
+                    rest.hc_upocc8s = 0;
+                    NCHECK(rest == d0, "U2 {} {} {} ={}: another flag moved", c.name, model, mode, vs);
+                    if (want != def) {
+                        ++n_on;
+                        NCHECK(p.bitsKey() != d.bitsKey() && p.bitsKey().find("hc_upocc8s=" + std::to_string(want) + ";") != std::string::npos,
+                               "U2 {} {} {} ={}: not in bitsKey", c.name, model, mode, vs);
+                    } else {
+                        NCHECK(p.bitsKey() == d.bitsKey(), "U2 {} {} {} ={}: bitsKey moved at the default", c.name, model, mode, vs);
+                    }
+                }
+                for (const char* v : {"5", "8", "x", "-1", "01"}) NCHECK(pl(t, mode, v).flags == d.flags, "U3 {} {} {} ={}", c.name, model, mode, v);
+            }
+            if (c.prof.numerics_8060s) {
+                for (const char* mode : {"balance", "fast"})
+                    NCHECK(pl(t, mode, "1").flags.hc_upocc8s == 1 && pl(t, mode, "3").flags.hc_upocc8s == 3 && pl(t, mode, "0").flags.hc_upocc8s == 0,
+                           "U5 {} {} {}: overrides not taken", c.name, model, mode);
+                nu::Target t9 = t;
+                t9.hc_upocc8s_profile = 9;
+                NCHECK(pl(t9, "balance", nullptr).flags.hc_upocc8s == 0, "U5 {} {}: row 9 not 0", c.name, model);
+            } else {
+                NCHECK(c.prof.hc_upocc8s == 0, "U5 {} {}: gfx1201 row on without the kernels", c.name, model);
+            }
+            t.k_hc_upocc8s = false;
+            for (const char* mode : {"precise", "balance", "fast"})
+                for (const char* v : {"1", "4"})
+                    NCHECK(pl(t, mode, v).flags.hc_upocc8s == 0 && pl(t, mode, nullptr).flags.hc_upocc8s == 0, "U4 {} {} {} ={}: on without the kernels", c.name, model, mode, v);
+        }
+    }
+    NCHECK(n_on > 0, "U5: no context takes the switch");
+}
+
 static void testQsaPfdevDefault() {
     auto pl = [](const nu::Target& t, const char* mode, const char* v) {
         nu::Request r = nu::parseMode(mode, "t");
@@ -3616,6 +3683,7 @@ void testNumericsPlan(int& pass, int& fail) {
     testHeadqPlan();  // v0252-headq (fails to build before the change: no Target::k_head_q4k / EnvValues::headq)
     testHcXnhDefault();  // v0252-qwen4-xnhdef (fails to build before the change: no Flags::hc_xnh / Target::k_hc_xnh)
     testGdnScsplit();  // v0252-qwen4-8sgdnsc (fails to build before the change: no Flags::gdn_scsplit / Target::k_gdn_scsplit)
+    testHcUpocc8s();  // v0252-qwen4-8shcupo (fails to build before the change: no Flags::hc_upocc8s / Target::k_hc_upocc8s)
     testGemmh16Default();  // v0252-qwen4-r97gemmo (fails to build before the change: no Flags::gemmh16 / Profile::gemmh16)
     testPleGatesDefault();  // v0252-qwen4-r97pleg (fails to build before the change: no Flags::ple_gates / Target::k_ple_gates)
     testPleGatepDefault();  // v0252-qwen4-pleg (fails to build before the change: no Flags::ple_gatep / Target::k_ple_gatep)

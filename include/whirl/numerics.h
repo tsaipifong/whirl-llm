@@ -213,6 +213,11 @@ struct EnvValues {
     // gdn_sx_scan; bitwise equal, so every mode - only where flag gdn_strix is on); round 2: "r" / "rv" the spill-trimmed
     // unsplit scans gdn_sx_scan_r / gdn_sx_scan_rv (flag values gdn_scsplit_r / gdn_scsplit_rv)
     Raw gdn_scsplit;
+    // v0252-qwen4-8shcupo (PLAN V1-175): hc_upocc8s (WHIRL_HC_UPOCC8S: "1" / "2" / "3" / "4" run the gfx1151 HC up GEMM of
+    // the f16-xn prefill path as hc_up_gmo<N>_q8_0h instead of hc_up_gmv_q8_0h - less LDS so more workgroups fit a WGP; the
+    // same WMMA chain and gate mean, bitwise equal, so every mode; "0" = hc_up_gmv_q8_0h, unset or another value = the card's
+    // default Target::hc_upocc8s_profile)
+    Raw hc_upocc8s;
     // numerics::noteSwitches (k_numerics_switches, same order): recorded as overrides only
     std::array<Raw, 13> switches{};
 
@@ -220,7 +225,7 @@ struct EnvValues {
         const char* name;  // without the WHIRL_ prefix
         Raw EnvValues::* field;
     };
-    static constexpr std::size_t n_fields = 62;  // merge r97pleg + 8sgdnsc: ple_gates, gdn_scsplit (60 -> 62)  // v0252-qwen4-r97pleg: + ple_gates (60 -> 61)  // v0252-qwen4-8sgdnsc: + gdn_scsplit (60 -> 61)  // v0252-qwen4-r97gemmo: + gemmh16 (59 -> 60)  // v0252-qwen4-pleg: + ple_gatep (58 -> 59)  // v0252-qwen4-r97c0: + qsa_pfdev (57 -> 58)  // v0252-qwen4-hcdnrdef: + hc_dnr (56 -> 57)  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
+    static constexpr std::size_t n_fields = 63;  // v0252-qwen4-8shcupo: + hc_upocc8s (62 -> 63)  // merge r97pleg + 8sgdnsc: ple_gates, gdn_scsplit (60 -> 62)  // v0252-qwen4-r97pleg: + ple_gates (60 -> 61)  // v0252-qwen4-8sgdnsc: + gdn_scsplit (60 -> 61)  // v0252-qwen4-r97gemmo: + gemmh16 (59 -> 60)  // v0252-qwen4-pleg: + ple_gatep (58 -> 59)  // v0252-qwen4-r97c0: + qsa_pfdev (57 -> 58)  // v0252-qwen4-hcdnrdef: + hc_dnr (56 -> 57)  // v0252-qwen4-xnhdef: + hc_xnh (55 -> 56)  // merge v0252-gemvlds + v0252-kvlong: + headq (54 -> 55)  // merge v0252-w4a4 + v0252-kvlong: attn_pfx, attn_sxn (52 -> 54)  // v0252-w4a4p: + w4a4 (51 -> 52)  // v0252-w4a4k2: + w4a4_sim (50 -> 51)  // v0252-8sq5: + dq4_splits (49 -> 50)  // v0252-8sattn3: + attn_i4pf (48 -> 49)  // v0252-8sq4: + dq4_order, dq4_min_keys (46 -> 48)  // v0252-8smoe2: + moep_dhs, moep_dna, moep_fq (43 -> 46)  // v0252-8smoe: + moep_guw (41 -> 42; merge: add other branches' rows); v0252-mrg2: + v0252-8sdec gemvh_grp (42 -> 43)
     // every Raw field once (switches are k_numerics_switches); the reflection test checks the count against sizeof
     static const std::array<Entry, n_fields>& names();
     // by name, switches included (nullptr for an unknown name)
@@ -402,6 +407,10 @@ struct Target {
     bool k_gdn_scsplit = false;
     // round 3: gdn_scan_rv_profile = device::Profile::gdn_scan_rv (the card's default of flag gdn_scsplit: gdn_scsplit_rv)
     bool gdn_scan_rv_profile = false;
+    // v0252-qwen4-8shcupo (PLAN V1-175): k_hc_upocc8s = the code object has hc_up_gmo1..4_q8_0h (gfx1151); hc_upocc8s_profile =
+    // device::Profile::hc_upocc8s (the card's default of flag hc_upocc8s, 0 = hc_up_gmv_q8_0h)
+    bool k_hc_upocc8s = false;
+    std::uint32_t hc_upocc8s_profile = 0;
 };
 
 // ---- v0252-f2: the fast MoE relaxacc arms (the G3a / G4a screen arms) and the shipped default per GPU.
@@ -580,7 +589,8 @@ struct ItemState {
     X(U, gemmh16, 0, "")                                     \
     X(B, ple_gatep, false, "")                                   \
     X(B, ple_gates, false, "")                                   \
-    X(U, gdn_scsplit, 0, "")
+    X(U, gdn_scsplit, 0, "")                                  \
+    X(U, hc_upocc8s, 0, "")
 
 // v0252-w4a4k2 (PLAN V1-144 K2): Flags::w4a4_sim bits (WHIRL_W4A4_SIM): w = the weights re-quantized per 32 to the int4 grid
 // (MatmulKernels::w4s_dq), a = the activations round-tripped per 32 through int4 with step amax / 7, am = the same with the

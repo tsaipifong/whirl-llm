@@ -115,6 +115,7 @@ constexpr std::array<S::Entry, S::n_names> k_names{{
     {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (numerics loadFlags: parallel PLE gate kernel of a prefill, per-card per-mode default)
     {"PLE_GATES", &S::ple_gates},  // v0252-qwen4-r97pleg (numerics loadFlags: coalesced PLE gate kernel, same bits, per-card default)
     {"GDN_SCSPLIT", &S::gdn_scsplit},  // v0252-qwen4-8sgdnsc (numerics loadFlags: strix chunked scan split over value-column groups, same bits)
+    {"HC_UPOCC8S", &S::hc_upocc8s},  // v0252-qwen4-8shcupo (numerics loadFlags: gfx1151 HC up GEMM with less LDS, same bits)
 }};
 // every field is in the table (a field added without an entry would never be read)
 static_assert(sizeof(EnvSnapshot) == S::n_names * sizeof(S::Value));

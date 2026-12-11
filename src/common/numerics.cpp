@@ -256,6 +256,7 @@ const std::array<EnvValues::Entry, EnvValues::n_fields>& EnvValues::names() {
         {"PLE_GATEP", &S::ple_gatep},  // v0252-qwen4-pleg (parallel PLE gate kernel of a prefill, per-card per-mode default)
         {"PLE_GATES", &S::ple_gates},  // v0252-qwen4-r97pleg (coalesced PLE gate kernel, same bits, per-card default)
         {"GDN_SCSPLIT", &S::gdn_scsplit},  // v0252-qwen4-8sgdnsc (strix chunked scan split over value-column groups, same bits)
+        {"HC_UPOCC8S", &S::hc_upocc8s},  // v0252-qwen4-8shcupo (gfx1151 HC up GEMM with less LDS, same bits)
     }};
     return t;
 }
@@ -761,6 +762,17 @@ void loadFlags(const Request& r, const Target& t, Flags& F) {
         const std::string v = e.gdn_scsplit ? *e.gdn_scsplit : std::string();
         F.gdn_scsplit = v == "0" ? 0u : v == "1" ? 1u : v == "2" ? 2u : v == "4" ? 4u : v == "8" ? 8u
                         : v == "r" ? gdn_scsplit_r : v == "rv" ? gdn_scsplit_rv : def;  // round 2: r / rv
+    }
+    // v0252-qwen4-8shcupo (PLAN V1-175): the gfx1151 HC up GEMM of the f16-xn prefill path (hc_up_gmv_q8_0h) as
+    // hc_up_gmo<N>_q8_0h: BK 32 and the gate stage sharing the K-stage LDS (55296 -> 32768 / 34816 B), so more workgroups fit a
+    // WGP; the same WMMA chain over k and the same gate mean, bitwise equal, so every mode. Needs the kernels
+    // (Target::k_hc_upocc8s: gfx1151 object only). WHIRL_HC_UPOCC8S = 1 / 2 / 3 / 4 picks the variant, 0 = hc_up_gmv_q8_0h,
+    // unset / other = the card's default (Target::hc_upocc8s_profile, 0 until the screen).
+    F.hc_upocc8s = 0;
+    if (t.k_hc_upocc8s) {
+        const std::uint32_t def = t.hc_upocc8s_profile <= 4 ? t.hc_upocc8s_profile : 0u;
+        const std::string v = e.hc_upocc8s ? *e.hc_upocc8s : std::string();
+        F.hc_upocc8s = v == "0" ? 0u : v == "1" ? 1u : v == "2" ? 2u : v == "3" ? 3u : v == "4" ? 4u : def;
     }
 }
 

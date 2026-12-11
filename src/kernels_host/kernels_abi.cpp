@@ -855,6 +855,11 @@ void loadMisc(MiscKernels& k, const Loader& L) {
     };
     for (const Named& n : optional) k.*(n.f) = L.opt(n.name);
     {
+        // v0252-qwen4-8shcupo (gfx1151 only): hc_up_gmv_q8_0h with less LDS (flag hc_upocc8s, WHIRL_HC_UPOCC8S)
+        static constexpr const char* go[4] = {"hc_up_gmo1_q8_0h", "hc_up_gmo2_q8_0h", "hc_up_gmo3_q8_0h", "hc_up_gmo4_q8_0h"};
+        for (int i = 0; i < 4; ++i) k.hc_up_gmo_q8_0h[i] = L.opt(go[i]);
+    }
+    {
         static constexpr const char* qa[4] = {"qsa_attn", "qsa_attn_q8", "qsa_attn_q8v", "qsa_attn_q4"};  // v0252-qwen4-sparse
         for (int i = 0; i < 4; ++i) k.qsa_attn[i] = L.opt(qa[i]);
         k.qsa_vis = L.opt("qsa_vis");  // v0252-qwen4-qsagpu

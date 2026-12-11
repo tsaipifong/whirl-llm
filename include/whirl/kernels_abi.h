@@ -1013,6 +1013,9 @@ struct MiscKernels {
     // optional (v0252-qwen4-8shcup, gfx1151 only, kernels/gfx1151/gemm_hcupv.hip; WHIRL_HC_UPEPI): hc_up_gm_q8_0 / hc_up_gm_q8_0h
     // as the gfx1201 hc_up_gm2v_q8_0 epilogue on 64 e x 128 tokens per block (float4 xn / out via LDS); same bits (null: hc_up_gm_q8_0 / _h)
     F hc_up_gmv_q8_0{}, hc_up_gmv_q8_0h{};
+    // optional (v0252-qwen4-8shcupo, gfx1151 only, kernels/gfx1151/gemm_hcupv.hip; flag hc_upocc8s, WHIRL_HC_UPOCC8S): hc_up_gmv_q8_0h
+    // with less LDS (BK 32, gate stage sharing the K-stage buffer) so more workgroups fit a WGP; same bits. [v - 1] = hc_up_gmo<v>_q8_0h
+    F hc_up_gmo_q8_0h[4]{};
 };
 
 struct KernelTable : MatmulKernels, AttnKernels, MoeKernels, DeltaNetKernels, MiscKernels {

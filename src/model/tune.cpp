@@ -904,6 +904,10 @@ whirl::numerics::Target numericsTarget(const Model& m) {
     t.k_gdn_sx = m.k.gdn_sx_prep != nullptr && m.k.gdn_sx_scan != nullptr;
     // v0252-qwen4-8sgdnsc: the column-split scans (flag gdn_scsplit); round 3: the card's default gdn_sx_scan_rv
     t.gdn_scan_rv_profile = prof.gdn_scan_rv;
+    // v0252-qwen4-8shcupo: the less-LDS HC up GEMMs hc_up_gmo1..4_q8_0h (flag hc_upocc8s)
+    t.k_hc_upocc8s = m.k.hc_up_gmo_q8_0h[0] != nullptr && m.k.hc_up_gmo_q8_0h[1] != nullptr && m.k.hc_up_gmo_q8_0h[2] != nullptr &&
+                     m.k.hc_up_gmo_q8_0h[3] != nullptr;
+    t.hc_upocc8s_profile = prof.hc_upocc8s;
     t.k_gdn_scsplit = m.k.gdn_sx_scan_c1 != nullptr && m.k.gdn_sx_scan_c2 != nullptr && m.k.gdn_sx_scan_c4 != nullptr &&
                       m.k.gdn_sx_scan_c8 != nullptr && m.k.gdn_sx_scan_r != nullptr && m.k.gdn_sx_scan_rv != nullptr;
     t.gdn_strix_shape = m.cfg.d_state == 128 && m.cfg.headV() == 128 && m.cfg.n_k_heads > 0 && m.cfg.n_v_heads % m.cfg.n_k_heads == 0 &&

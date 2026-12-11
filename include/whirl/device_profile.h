@@ -348,6 +348,9 @@ struct Profile {
     // (numerics::Target::gdn_scan_rv_profile -> flag gdn_scsplit = numerics::gdn_scsplit_rv wherever the strix prefill runs;
     // bitwise gdn_sx_scan, so every mode). WHIRL_GDN_SCSPLIT overrides it (0 = gdn_sx_scan). gfx1151 object only.
     bool gdn_scan_rv;
+    // v0252-qwen4-8shcupo (PLAN V1-175): the default of flag hc_upocc8s (numerics::Target::hc_upocc8s_profile): 0 =
+    // hc_up_gmv_q8_0h, 1..4 = hc_up_gmo<N>_q8_0h (bitwise equal, so every mode). WHIRL_HC_UPOCC8S overrides it. gfx1151 object only.
+    std::uint8_t hc_upocc8s;
 };
 
 inline constexpr Profile k_profile_gfx1201{
@@ -462,6 +465,7 @@ inline constexpr Profile k_profile_gfx1201{
     .ple_gates = true,  // v0252-qwen4-r97pleg: ple_gate_xs, bitwise == ple_gate_x (kt plegs), every mode where ple_gatep is off (precise on gfx1201): precise 8k pp +0.79 % +-0.11 GAIN, 2k +0.49 % +-1.09 OPEN, tg OPEN
     .fast_dmx = true,  // v0252-qwen4-fastdmx2 (copies after all weights): screen 12-11 05:04 tg 2k +11.77 % +-1.06, 8k +11.10 % +-0.67 GAIN; pp 2k +0.03 % +-0.58 OPEN, 8k +0.16 % +-0.14 GAIN
     .gdn_scan_rv = false,  // v0252-qwen4-8sgdnsc: no gdn_sx_scan_rv in the gfx1201 object
+    .hc_upocc8s = 0,  // v0252-qwen4-8shcupo: no hc_up_gmo*_q8_0h in the gfx1201 object
 };
 
 inline constexpr Profile k_profile_gfx1151{
@@ -640,6 +644,7 @@ inline constexpr Profile k_profile_gfx1151{
     .ple_gates = false,  // v0252-qwen4-r97pleg: no ple_gate_xs in the gfx1151 object
     .fast_dmx = true,  // v0252-qwen4-fastdmx: screen 12-11 03:48 tg 2k +20.51 % +-1.92, 8k +19.65 % +-1.75 GAIN; pp 2k +0.05 % +-0.71 OPEN, 8k +0.01 % +-0.12 FLAT
     .gdn_scan_rv = true,  // v0252-qwen4-8sgdnsc: screen 12-11 17:26 (rv vs gdn_sx_scan, ABBA 8): balance pp 2k +1.94 % +-0.53, 8k +1.50 % +-0.15; fast pp 2k +1.64 % +-0.31, 8k +1.59 % +-0.20 GAIN; tg OPEN; speed_defaults row gdn-scan-rv-gfx1151
+    .hc_upocc8s = 0,  // v0252-qwen4-8shcupo: off until the screen (scratch/qwen4_8shcupo/screen.ps1)
 };
 
 // The profile of a code-object family (the one arch test outside src/hip). REVIEW-ARCH3 P3-3: a switch with no

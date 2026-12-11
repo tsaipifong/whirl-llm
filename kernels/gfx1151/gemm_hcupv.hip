@@ -140,6 +140,119 @@ extern "C" __global__ void __launch_bounds__(256)
     hc_up_gmv_body<4, false, _Float16>(W, row_bytes, X, xn, out, ncols, E, n_tok, hc);
 }
 
+// v0252-qwen4-8shcupo (PLAN V1-175; WHIRL_HC_UPOCC8S): hc_up_gmv_q8_0h with a smaller LDS footprint so more workgroups fit a
+// WGP (128 KB LDS). hc_up_gmv_q8_0h: As [256][72] + Bs [128][72] f16 = 55296 B -> 2 workgroups per WGP (4 waves / SIMD, 25 %).
+// Here BK 32 (As [256][40] + Bs [128][40] = 30720 B) and the gate stage G [4][32][64] f32 = 32768 B shares the same buffer;
+// SWZ: G's column is XORed with 4 x (row % 16) (a permutation of the 16 float4 slots of a row, so the float4 reads stay contiguous
+// and the 16 rows a wave writes per column land in different banks without the +4 padding). Same block (64 e x 4 streams x 128
+// tokens), same waves (8; wave w: e group w % 4, 4 stream row tiles x 4 token tiles), the same WMMA chain over k from 0 in steps of
+// 16 per output tile (BK only moves where the barriers fall), the same hcr_gate_mean on the same four values: bit for bit
+// hc_up_gmv_q8_0h. NV: amdgpu_num_vgpr cap (256 = none; 192 lets 4 workgroups fit by VGPR as well; amdgpu_waves_per_eu(8)
+// was not honored: 196 VGPRs).
+template <int BK, bool SWZ, typename XT>
+__device__ __forceinline__ void hc_up_gmo_body(const uint8_t *__restrict__ W, uint64_t row_bytes, const _Float16 *__restrict__ X,
+                                               const XT *__restrict__ xn, float *__restrict__ out, int ncols, int E, int n_tok,
+                                               int hc) {
+    constexpr int TT = 4, HCN = 4, EB = 64, BM = HCN * EB, BN = 2 * 16 * TT, LD = BK + 8, GPR = BK / 8;
+    constexpr int GR = 32, GLD = SWZ ? EB : EB + 4;
+    constexpr int AB = (BM + BN) * LD * 2, GB = HCN * GR * GLD * 4, SB = AB > GB ? AB : GB;
+    __shared__ __attribute__((aligned(16))) unsigned char smem[SB];
+    _Float16(*As)[LD] = (_Float16(*)[LD])smem;
+    _Float16(*Bs)[LD] = (_Float16(*)[LD])(smem + BM * LD * 2);
+    const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
+    const int e0 = blockIdx.x * EB, t0 = blockIdx.y * BN;
+    const int eg = wid % 4, tg = (wid / 4) * TT;
+    const int er = threadIdx.x / 16, ec = (threadIdx.x % 16) * 4;
+    float8 acc[HCN][TT];
+#pragma unroll
+    for (int s = 0; s < HCN; ++s)
+#pragma unroll
+        for (int p = 0; p < TT; ++p) acc[s][p] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < ncols; k0 += BK) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < BM * GPR; i += 256) {
+            const int r = i / GPR, gg = i % GPR;
+            const size_t wrow = (size_t)(r / EB) * E + e0 + (r % EB);
+            *(half8 *)&As[r][gg * 8] = dec_group_h<QT_Q8_0>(W + wrow * row_bytes, k0 / 8 + gg);
+        }
+        for (int i = threadIdx.x; i < BN * GPR; i += 256) {
+            const int t = i / GPR, gg = i % GPR;
+            half8 h;
+            if (t0 + t < n_tok) {
+                h = *(const half8 *)(X + (size_t)(t0 + t) * ncols + k0 + gg * 8);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) h[e] = (_Float16)0.f;
+            }
+            *(half8 *)&Bs[t][gg * 8] = h;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            half16 b[TT];
+#pragma unroll
+            for (int p = 0; p < TT; ++p) b[p] = ld_frag16(&Bs[(tg + p) * 16 + lane % 16][kk]);
+#pragma unroll
+            for (int s = 0; s < HCN; ++s) {
+                const half16 a = ld_frag16(&As[s * EB + eg * 16 + lane % 16][kk]);
+#pragma unroll
+                for (int p = 0; p < TT; ++p) acc[s][p] = WMMA16(a, b[p], acc[s][p]);
+            }
+        }
+    }
+    float *G = (float *)smem;  // [HCN][GR][GLD], column swizzled when SWZ
+    const int gr = (wid / 4) * 16 + lane % 16;
+#pragma unroll
+    for (int p = 0; p < TT; ++p) {
+        __syncthreads();
+#pragma unroll
+        for (int s = 0; s < HCN; ++s)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int c = eg * 16 + CROW(lane, v);
+                G[(s * GR + gr) * GLD + (SWZ ? c ^ ((gr & 15) << 2) : c)] = acc[s][p][v];
+            }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int t = t0 + (q * TT + p) * 16 + er;
+            if (t >= n_tok) continue;
+            float4 xs4[HCN];
+#pragma unroll
+            for (int s = 0; s < HCN; ++s) xs4[s] = hcv_load_xn4<XT>(xn + (size_t)t * HCN * E + (size_t)s * E + e0 + ec);
+            const int grow = q * 16 + er;
+            const int gc = SWZ ? ec ^ ((grow & 15) << 2) : ec;
+            float4 gs[HCN];
+#pragma unroll
+            for (int s = 0; s < HCN; ++s) gs[s] = *(const float4 *)(G + (s * GR + grow) * GLD + gc);
+            float r4[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float xv[HCN], gv[HCN];
+#pragma unroll
+                for (int s = 0; s < HCN; ++s) {
+                    xv[s] = c == 0 ? xs4[s].x : c == 1 ? xs4[s].y : c == 2 ? xs4[s].z : xs4[s].w;
+                    gv[s] = c == 0 ? gs[s].x : c == 1 ? gs[s].y : c == 2 ? gs[s].z : gs[s].w;
+                }
+                r4[c] = hcr_gate_mean(xv, gv, hc, 1, 0);
+            }
+            *(float4 *)(out + (size_t)t * E + e0 + ec) = make_float4(r4[0], r4[1], r4[2], r4[3]);
+        }
+    }
+}
+#define HC_UPO_K(NAME, BK, SWZ, NV)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(NV)))                                   \
+        NAME(const uint8_t *__restrict__ W, uint64_t row_bytes, const _Float16 *__restrict__ X, const _Float16 *__restrict__ xn,  \
+             float *__restrict__ out, int ncols, int E, int n_tok, int hc) {                                                     \
+        hc_up_gmo_body<BK, SWZ, _Float16>(W, row_bytes, X, xn, out, ncols, E, n_tok, hc);                                         \
+    }
+// o1: BK 32, swizzled G (32768 B LDS: 4 workgroups by LDS); o2: o1 capped at 192 VGPRs (8 waves / SIMD); o3: BK 32,
+// padded G (34816 B: 3 workgroups); o4: BK 64, swizzled G (55296 B, LDS as today: control for the swizzle / union alone)
+HC_UPO_K(hc_up_gmo1_q8_0h, 32, true, 256)
+HC_UPO_K(hc_up_gmo2_q8_0h, 32, true, 192)
+HC_UPO_K(hc_up_gmo3_q8_0h, 32, false, 256)
+HC_UPO_K(hc_up_gmo4_q8_0h, 64, true, 256)
+
 #if defined(HCV_BENCH_VARIANTS)  // v0252-qwen4-8shcup microbenchmark only (scratch/qwen4_8shcup/mini_tu.hip): the arms that lost or
 // were not chosen on the 8060S (bench_8s_n*.v*.txt): hc_up_gm_q8_0's 16-e tile with a float4 epilogue (gm16v: xn early, gm16vl: late,
 // gmp: scalar layout, xn early) and the 64-token staged epilogue (gm2v8 late / gm2v8e early / gm2v8h)
